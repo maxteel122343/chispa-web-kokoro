@@ -6,6 +6,8 @@ plugins {
     alias(libs.plugins.secrets)
 }
 
+val isCodemagicBuild = !System.getenv("CM_BUILD_ID").isNullOrBlank()
+
 android {
     namespace = "com.example"
     compileSdk = 36
@@ -25,6 +27,23 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        create("releaseConfig") {
+            if (isCodemagicBuild) {
+                storeFile = file(
+                    requireNotNull(System.getenv("CM_KEYSTORE_PATH")) {
+                        "Configure an Android keystore in Codemagic code signing identities."
+                    },
+                )
+                storePassword = requireNotNull(System.getenv("CM_KEYSTORE_PASSWORD"))
+                keyAlias = requireNotNull(System.getenv("CM_KEY_ALIAS"))
+                keyPassword = requireNotNull(System.getenv("CM_KEY_PASSWORD"))
+            } else {
+                storeFile = file("${rootDir}/debug.keystore")
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
@@ -33,7 +52,7 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debugConfig")
+            signingConfig = signingConfigs.getByName("releaseConfig")
         }
     }
 

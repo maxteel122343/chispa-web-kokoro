@@ -1,0 +1,34 @@
+workflows:
+  chispa-android-release:
+    name: Chispa Android release APK
+    max_build_duration: 60
+    instance_type: linux_x2
+    environment:
+      java: 17
+      android_signing:
+        - chispa_test_release
+      groups:
+        - chispa_android_test
+    scripts:
+      - name: Set Android SDK location
+        script: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
+      - name: Prepare Android build configuration
+        script: |
+          set -euo pipefail
+          : "${QWEN_API_KEY:?Add QWEN_API_KEY to the chispa_android_test environment group}"
+          : "${CHISPA_TTS_URL:?Add CHISPA_TTS_URL to the chispa_android_test environment group}"
+          awk '
+            /^QWEN_API_KEY=/ { print "QWEN_API_KEY=" ENVIRON["QWEN_API_KEY"]; found_qwen=1; next }
+            /^CHISPA_TTS_URL=/ { print "CHISPA_TTS_URL=" ENVIRON["CHISPA_TTS_URL"]; found_tts=1; next }
+            { print }
+            END {
+              if (!found_qwen || !found_tts) exit 1
+            }
+          ' .env.example > .env
+      - name: Build signed release APK
+        script: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon clean assembleRelease
+    artifacts:
+      - app/build/outputs/apk/release/*.apk

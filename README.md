@@ -19,14 +19,18 @@ Native Kotlin / Jetpack Compose language tutor paired with a companion Next.js P
 ### 1. Supabase database schema
 Run `supabase/schema.sql` in your Supabase project's **SQL Editor** to create all 7 tables with **Row Level Security (RLS)** enabled (`auth.uid() = user_id`): `tutor_memories`, `language_progress`, `game_sessions`, `grammar_topics`, `grammar_practice_sessions`, `phrasebook_entries`, and `situation_history`.
 
-### 2. Android secrets (AI Studio Secrets panel)
-Open the **Secrets panel in AI Studio** and configure:
+### 2. Android configuration
+For local builds, configure these values through the **Secrets panel in AI Studio**:
 - `QWEN_API_KEY`: Bearer token for `https://api.uncensoredllm.ai/v1/chat/completions` (`qwen4-35b-a3b-uncensored`). If omitted, Chispa automatically falls back to `LocalPlaceholderTutorAiRepository`.
 - `SUPABASE_URL`: Your Supabase project URL (`https://<ref>.supabase.co`).
 - `SUPABASE_ANON_KEY`: Your Supabase **public anon key** (never use `service_role` in Android or web clients).
 - `CHISPA_TTS_URL`: Public URL for the companion web `/api/tts` endpoint (for example, `https://your-chispa-app.example/api/tts`). If omitted or unavailable, Android reports the Kokoro-FastAPI error; select **Voz do sistema** in Settings to use native TextToSpeech.
 
-Secrets are injected into `.env` and exposed via `BuildConfig` using the Secrets Gradle Plugin. Placeholder defaults live in `.env.example`.
+The Codemagic release build reads `QWEN_API_KEY` and `CHISPA_TTS_URL` from its
+`chispa_android_test` environment group. Qwen's key is compiled into this app's
+`BuildConfig`, so it is extractable from the APK; only use a restricted test key
+and do not distribute the APK. Kokoro's provider key stays server-side.
+Placeholder defaults live in `.env.example`.
 
 ## Running the Web Version (`/web`)
 
@@ -41,12 +45,37 @@ npm run dev
 
 On the web app, `QWEN_API_KEY` stays strictly server-side inside `/web/src/app/api/chat/route.ts`. When omitted, the web app also falls back to offline example responses.
 
-### Downloading an Android APK
+### Building an Android release APK with Codemagic
 
-The GitHub Actions workflow builds a temporary-key-signed debug APK on pushes to
-`main`, pull requests, and manual runs. Open the successful workflow run under
-**Actions** and download the `chispa-debug-apk-<commit>` artifact. It is intended
-for testing and expires after seven days; it is not a Play Store release.
+The root `codemagic.yaml` defines a manual-only release APK build. To set it up:
+
+1. Add this repository to Codemagic and scan the branch containing `codemagic.yaml`.
+2. Create a test Android keystore locally, keep a secure backup, then upload it in
+   **Team settings → codemagic.yaml settings → Code signing identities → Android
+   keystores** with the reference name `chispa_test_release`. Codemagic does not
+   let you download an uploaded keystore later; keep your own backup and reuse the
+   same keystore for updates to this APK.
+
+   For example:
+
+   ```sh
+   keytool -genkey -v -keystore chispa-test.keystore -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 -alias chispa_test
+   ```
+
+   Save the passwords you choose; Codemagic needs the keystore password, alias,
+   and key password when you upload it.
+3. Add an environment variable group named `chispa_android_test` with
+   `QWEN_API_KEY` (secret) and `CHISPA_TTS_URL` (the public URL of the deployed
+   Chispa `/api/tts` route). Do not use the Kokoro provider key here; that key
+   remains server-side.
+4. In Codemagic, start **Chispa Android release APK** manually on the test branch
+   and download the generated APK from build artifacts.
+
+The `linux_x2` build machine requires Codemagic billing to be enabled. Builds are
+manual; this workflow does not deploy to Vercel or publish to Google Play.
+
+A server-side Qwen proxy is required before distributing the APK. Uninstall a
+previously installed APK if its signing key differs.
 
 ### 3. Kokoro-FastAPI TTS
 
