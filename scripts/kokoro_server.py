@@ -1,5 +1,14 @@
 import io
+import gc
+import os
+import threading
 from functools import lru_cache
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import numpy as np
 import soundfile
@@ -10,6 +19,11 @@ from kokoro import KPipeline
 from pydantic import BaseModel
 
 app = FastAPI(title="Chispa Kokoro TTS")
+generation_lock = threading.Lock()
+
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
+torch.backends.mkldnn.enabled = False
 
 LANGUAGE_CODES = {
     "en-US": "a",
@@ -46,16 +60,21 @@ def render_audio(text: str, voice: str, language: str) -> np.ndarray:
             detail=f"Idioma não suportado pelo Kokoro: {language}",
         )
 
-    pipeline = get_pipeline(lang_code)
-    chunks = []
-    for result in pipeline(text, voice=voice, speed=1.0, split_pattern=r"\n+"):
-        if result.audio is not None:
-            chunks.append(result.audio.detach().cpu())
+    with generation_lock:
+        pipeline = get_pipeline(lang_code)
+        chunks = []
+        with torch.inference_mode():
+            for result in pipeline(text, voice=voice, speed=1.0, split_pattern=r"\n+"):
+                if result.audio is not None:
+                    chunks.append(result.audio.detach().cpu())
 
-    if not chunks:
-        raise HTTPException(status_code=502, detail="Kokoro não gerou áudio.")
+        if not chunks:
+            raise HTTPException(status_code=502, detail="Kokoro não gerou áudio.")
 
-    return torch.cat(chunks).numpy()
+        audio = torch.cat(chunks).numpy()
+        del chunks
+        gc.collect()
+        return audio
 
 
 @app.post("/v1/audio/speech")

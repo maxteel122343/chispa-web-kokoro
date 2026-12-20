@@ -14,6 +14,12 @@ if (-not (Test-Path -LiteralPath $PythonPath)) {
 }
 
 $env:PYTHONUTF8 = '1'
+$env:OMP_NUM_THREADS = '1'
+$env:MKL_NUM_THREADS = '1'
+$env:OPENBLAS_NUM_THREADS = '1'
+$env:NUMEXPR_NUM_THREADS = '1'
+$env:TORCH_NUM_THREADS = '1'
+$env:KMP_DUPLICATE_LIB_OK = 'TRUE'
 New-Item -ItemType Directory -Force -Path 'D:\chispa-kokoro-python\cache\hub' | Out-Null
 $env:HF_HOME = 'D:\chispa-kokoro-python\cache'
 $env:HF_HUB_CACHE = 'D:\chispa-kokoro-python\cache\hub'
