@@ -16,18 +16,20 @@ data class UserPreferences(
     val roastIntensity: RoastIntensity = RoastIntensity.SPICY,
     val autoSpeakEnabled: Boolean = true,
     val conversationModeEnabled: Boolean = false,
-    val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO,
+    val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val onboardingCompleted: Boolean = false,
 )
 
 enum class TtsVoiceMode {
-    KOKORO,
+    KOKORO_FASTAPI,
     SYSTEM,
     ;
 
     companion object {
-        fun fromName(name: String): TtsVoiceMode =
-            entries.firstOrNull { it.name == name } ?: KOKORO
+        fun fromName(name: String): TtsVoiceMode = when (name) {
+            "KOKORO" -> KOKORO_FASTAPI
+            else -> entries.firstOrNull { it.name == name } ?: KOKORO_FASTAPI
+        }
     }
 }
 
@@ -47,7 +49,9 @@ class PreferencesStore(private val context: Context) {
             roastIntensity = RoastIntensity.fromName(prefs[Keys.ROAST_INTENSITY] ?: RoastIntensity.SPICY.name),
             autoSpeakEnabled = prefs[Keys.AUTO_SPEAK] ?: true,
             conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: false,
-            ttsVoiceMode = TtsVoiceMode.fromName(prefs[Keys.TTS_VOICE_MODE] ?: TtsVoiceMode.KOKORO.name),
+            ttsVoiceMode = TtsVoiceMode.fromName(
+                prefs[Keys.TTS_VOICE_MODE] ?: TtsVoiceMode.KOKORO_FASTAPI.name,
+            ),
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
         )
     }

@@ -28,7 +28,7 @@ class VoiceController(
     private val onError: (String) -> Unit,
     private val onSpeakingChanged: (Boolean) -> Unit,
     private val onSilenceTimeout: () -> Unit = {},
-    private val useKokoro: () -> Boolean,
+    private val useKokoroFastApi: () -> Boolean,
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -180,7 +180,11 @@ class VoiceController(
                 .trim()
                 .let { it.startsWith("http://") || it.startsWith("https://") } &&
                 !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
-            if (useKokoro() && canUseKokoro) {
+            if (useKokoroFastApi() && !canUseKokoro) {
+                onError("Kokoro-FastAPI URL is not configured. Choose Voz do sistema to speak offline.")
+                return@post
+            }
+            if (useKokoroFastApi()) {
                 kokoroTtsPlayer.speak(
                     text = text,
                     voice = if (bcp47Language.startsWith("en-GB")) "bf_emma" else "af_heart",
@@ -188,8 +192,8 @@ class VoiceController(
                     onStarted = { onSpeakingChanged(true) },
                     onFinished = { onSpeakingChanged(false) },
                     onFailed = { error ->
-                        Log.w(TAG, "Kokoro failed; falling back to Android TTS", error)
-                        speakNative(text, bcp47Language)
+                        Log.w(TAG, "Kokoro-FastAPI failed; automatic fallback is disabled", error)
+                        onError("Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline.")
                     },
                 )
             } else {

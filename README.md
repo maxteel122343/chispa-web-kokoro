@@ -4,7 +4,7 @@ Native Kotlin / Jetpack Compose language tutor paired with a companion Next.js P
 
 ## Highlights
 
-- **Voice-First Coaching + Modo Conversa Contínua**: Animated Chispa mascot with **Hold to Speak** mode and an optional **Modo Conversa** toggle (persisted in DataStore). Chispa prefers Kokoro-82M audio, falls back to Android TTS offline, and supports instant barge-in interruption. When continuous mode is enabled, the mic reopens after playback ends.
+- **Voice-First Coaching + Modo Conversa Contínua**: Animated Chispa mascot with **Hold to Speak** mode and an optional **Modo Conversa** toggle (persisted in DataStore). Kokoro-FastAPI is the default voice; failures are reported without automatically switching voices. Android TTS remains available as a manual offline choice, and barge-in interruption is supported.
 - **Games (Offline-First + 45 XP Daily Cap)**: Play **Error Detective**, **Sentence Order**, and **Vocabulary Pairs** with instant feedback, TTS playback, session history, and XP sync.
 - **Grammar Practice + Phrasebook**: Interactive grammar library with 5-question quizzes (3 MCQ + 2 fill-in-the-blank), **Continuar em voz com Chispa** context handoff, and a personal searchable phrasebook.
 - **50 Everyday Situations + Progress Dashboard**: Enhanced situations list with category counts, practiced badges, and role-play history; plus a dedicated **Progress** dashboard showing streak, daily/total XP, skills bars, recurring errors, and recent activity.
@@ -23,7 +23,7 @@ Open the **Secrets panel in AI Studio** and configure:
 - `QWEN_API_KEY`: Bearer token for `https://api.uncensoredllm.ai/v1/chat/completions` (`qwen4-35b-a3b-uncensored`). If omitted, Chispa automatically falls back to `LocalPlaceholderTutorAiRepository`.
 - `SUPABASE_URL`: Your Supabase project URL (`https://<ref>.supabase.co`).
 - `SUPABASE_ANON_KEY`: Your Supabase **public anon key** (never use `service_role` in Android or web clients).
-- `CHISPA_TTS_URL`: Public URL for the companion web `/api/tts` endpoint (for example, `https://your-chispa-app.example/api/tts`). If omitted or unavailable, Android automatically uses the native TextToSpeech engine.
+- `CHISPA_TTS_URL`: Public URL for the companion web `/api/tts` endpoint (for example, `https://your-chispa-app.example/api/tts`). If omitted or unavailable, Android reports the Kokoro-FastAPI error; select **Voz do sistema** in Settings to use native TextToSpeech.
 
 Secrets are injected into `.env` and exposed via `BuildConfig` using the Secrets Gradle Plugin. Placeholder defaults live in `.env.example`.
 
@@ -32,7 +32,7 @@ Secrets are injected into `.env` and exposed via `BuildConfig` using the Secrets
 ```bash
 cd web
 cp .env.example .env.local
-# Fill in server-only QWEN_API_KEY, KOKORO_TTS_ENDPOINT, NEXT_PUBLIC_SUPABASE_URL,
+# Fill in server-only QWEN_API_KEY, KOKORO_FASTAPI_TTS_ENDPOINT, NEXT_PUBLIC_SUPABASE_URL,
 # and NEXT_PUBLIC_SUPABASE_ANON_KEY
 npm install
 npm run dev
@@ -40,18 +40,19 @@ npm run dev
 
 On the web app, `QWEN_API_KEY` stays strictly server-side inside `/web/src/app/api/chat/route.ts`. When omitted, the web app also falls back to offline example responses.
 
-### 3. Kokoro-82M TTS
+### 3. Kokoro-FastAPI TTS
 
-The web `/api/tts` route is a server-side bridge to a Kokoro-82M OpenAI-compatible audio endpoint. It accepts `{ "text": "...", "voice": "af_heart", "language": "en-US" }` and returns `audio/mpeg`.
+The web `/api/tts` route proxies requests to the OpenAI-compatible Kokoro-FastAPI endpoint and returns generated audio. The app defaults to **Kokoro-FastAPI** on Android and web. If it is unavailable, the app displays an error; it does not switch voices automatically. Users can select **Voz do sistema** to use Android TextToSpeech or the browser Web Speech API, including offline where the platform voice is installed.
 
-- Set `KOKORO_TTS_ENDPOINT` to your Kokoro audio endpoint, normally `http://localhost:8880/v1/audio/speech`.
-- Set `KOKORO_TTS_MODEL` to the model name expected by your server (`kokoro` by default).
-- Set `KOKORO_TTS_API_KEY` only if your Kokoro server requires authentication.
-- For Android, set `CHISPA_TTS_URL` to the deployed web `/api/tts` URL. The Android app downloads the generated audio and plays it with `MediaPlayer`; no model is bundled in the APK.
-- The Android Settings screen defaults to **Voz Kokoro** and can switch to **Voz do sistema**. If the endpoint is offline or fails, Android TTS is used.
-- The web version uses `/api/tts` first and falls back to the browser Web Speech API.
+- Set the server-only `KOKORO_FASTAPI_TTS_ENDPOINT` to the FastAPI `/v1/audio/speech` URL. For the Hugging Face Space used by this project, the URL is `https://seeker-zone-70-lindu.hf.space/v1/audio/speech`.
+- `KOKORO_TTS_ENDPOINT` and `KOKORO_TTS_URL` remain supported as compatibility aliases when `KOKORO_FASTAPI_TTS_ENDPOINT` is empty.
+- Set `KOKORO_TTS_MODEL` to the model name expected by the server (`kokoro` by default).
+- Set `KOKORO_TTS_API_KEY` as a server-side secret when the Space requires authentication. Do not put this key in Android or browser configuration.
+- Set Android `CHISPA_TTS_URL` to the deployed web `/api/tts` URL. Android downloads generated audio and plays it with `MediaPlayer`; no model is bundled in the APK.
+- Previous saved `KOKORO` preferences migrate to **Kokoro-FastAPI**. The system voice remains a separate, manual option.
+- The Hugging Face CPU Space may sleep when idle, so the first request can have a cold-start delay. Use a continuously available instance if the product requires predictable low latency.
 
-For local development, run a Kokoro-82M-compatible container on port 8880 and keep `KOKORO_TTS_ENDPOINT` pointed to its `/v1/audio/speech` route. Kokoro-82M is Apache 2.0 licensed, but the container image and its runtime dependencies are not copied into the Android APK.
+For local development, run Kokoro-FastAPI on port 8880 and point `KOKORO_FASTAPI_TTS_ENDPOINT` to its `/v1/audio/speech` route. Kokoro-82M is Apache 2.0 licensed; the container image and model are not copied into the Android APK.
 
 ## Tech Stack
 

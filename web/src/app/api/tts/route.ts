@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 const DEFAULT_KOKORO_URL = 'http://localhost:8880/v1/audio/speech'
 const DEFAULT_KOKORO_MODEL = 'kokoro'
 const MAX_TEXT_LENGTH = 1200
+const KOKORO_FASTAPI_PROVIDER = 'kokoro_fastapi'
 
 function isValidVoice(value: string): boolean {
   return /^[A-Za-z0-9_-]{1,64}$/.test(value)
@@ -30,9 +31,14 @@ export async function POST(req: NextRequest) {
     typeof body.language === 'string' && body.language.trim()
       ? body.language.trim()
       : 'en-US'
+  const provider =
+    body.provider === undefined ? KOKORO_FASTAPI_PROVIDER : body.provider
 
   if (!text) {
     return NextResponse.json({ error: 'Envie um texto não vazio.' }, { status: 400 })
+  }
+  if (provider !== KOKORO_FASTAPI_PROVIDER) {
+    return NextResponse.json({ error: 'Provedor TTS inválido.' }, { status: 400 })
   }
   if (!isValidVoice(voice)) {
     return NextResponse.json({ error: 'Voz inválida.' }, { status: 400 })
@@ -42,6 +48,7 @@ export async function POST(req: NextRequest) {
   }
 
   const upstreamUrl =
+    process.env.KOKORO_FASTAPI_TTS_ENDPOINT?.trim() ||
     process.env.KOKORO_TTS_ENDPOINT?.trim() ||
     process.env.KOKORO_TTS_URL?.trim() ||
     DEFAULT_KOKORO_URL
@@ -68,20 +75,20 @@ export async function POST(req: NextRequest) {
 
     if (!upstream.ok) {
       console.error(
-        `[tts] Kokoro returned HTTP ${upstream.status} for voice=${voice}`,
+        `[tts] Kokoro-FastAPI returned HTTP ${upstream.status} for voice=${voice}`,
       )
       return NextResponse.json(
         {
-          error: `Kokoro TTS indisponível (HTTP ${upstream.status}).`,
+          error: `Kokoro-FastAPI indisponível (HTTP ${upstream.status}).`,
         },
         { status: 502 },
       )
     }
 
     if (!upstream.body) {
-      console.error('[tts] Kokoro returned an empty audio response')
+      console.error('[tts] Kokoro-FastAPI returned an empty audio response')
       return NextResponse.json(
-        { error: 'Kokoro TTS retornou áudio vazio.' },
+        { error: 'Kokoro-FastAPI retornou áudio vazio.' },
         { status: 502 },
       )
     }
@@ -103,7 +110,7 @@ export async function POST(req: NextRequest) {
   } catch (error) {
     console.error('[tts] Kokoro request failed', error)
     return NextResponse.json(
-      { error: 'Kokoro TTS indisponível. Use o fallback local.' },
+      { error: 'Kokoro-FastAPI indisponível.' },
       { status: 502 },
     )
   }

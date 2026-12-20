@@ -86,7 +86,7 @@ interface WebSpeechRecognition {
 }
 
 type SpeechCtor = new () => WebSpeechRecognition
-type TtsVoiceMode = 'kokoro' | 'system'
+type TtsVoiceMode = 'kokoro_fastapi' | 'system'
 
 const WEB_PREFERENCES_STORAGE_KEY = 'chispa_web_preferences'
 const PRONUNCIATION_ATTEMPTS_STORAGE_KEY = 'chispa_pronunciation_attempts'
@@ -132,7 +132,7 @@ export function ChispaWebApp() {
   const [sending, setSending] = useState(false)
   const [isListening, setIsListening] = useState(false)
   const [continuousVoice, setContinuousVoice] = useState(false)
-  const [ttsVoiceMode, setTtsVoiceMode] = useState<TtsVoiceMode>('kokoro')
+  const [ttsVoiceMode, setTtsVoiceMode] = useState<TtsVoiceMode>('kokoro_fastapi')
   const [preferencesLoaded, setPreferencesLoaded] = useState(false)
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null)
   const recognitionRef = useRef<WebSpeechRecognition | null>(null)
@@ -162,11 +162,13 @@ export function ChispaWebApp() {
         if (typeof preferences.continuousVoice === 'boolean') {
           setContinuousVoice(preferences.continuousVoice)
         }
-        if (
+        if (preferences.ttsVoiceMode === 'system') {
+          setTtsVoiceMode('system')
+        } else if (
           preferences.ttsVoiceMode === 'kokoro' ||
-          preferences.ttsVoiceMode === 'system'
+          preferences.ttsVoiceMode === 'kokoro_fastapi'
         ) {
-          setTtsVoiceMode(preferences.ttsVoiceMode)
+          setTtsVoiceMode('kokoro_fastapi')
         }
         if (
           typeof preferences.cefrLevel === 'string' &&
@@ -383,12 +385,27 @@ export function ChispaWebApp() {
     if (typeof window === 'undefined') return
 
     stopSpeaking()
+    setVoiceNotice(null)
     const requestId = ttsRequestRef.current
     const language = getLanguageByCode(targetLang).bcp47
 
     if (ttsVoiceMode === 'system') {
       speakWithWebSpeech(text, language, requestId)
       return
+    }
+
+    let failureHandled = false
+    const handleKokoroFailure = (error: unknown) => {
+      if (failureHandled || ttsRequestRef.current !== requestId) return
+      failureHandled = true
+      console.error('[tts] Kokoro-FastAPI playback failed', error)
+      const details = error instanceof Error ? ` (${error.message})` : ''
+      setVoiceNotice(
+        `Kokoro-FastAPI indisponível${details}. A voz do sistema não foi acionada automaticamente; selecione-a nas configurações.`,
+      )
+      if (continuousVoice) {
+        startListening()
+      }
     }
 
     try {
@@ -399,10 +416,18 @@ export function ChispaWebApp() {
           text,
           voice: language.startsWith('en-GB') ? 'bf_emma' : 'af_heart',
           language,
+          provider: 'kokoro_fastapi',
         }),
       })
       if (!response.ok) {
-        throw new Error(`Kokoro TTS returned HTTP ${response.status}`)
+        const errorBody = (await response.json().catch(() => null)) as
+          | { error?: unknown }
+          | null
+        const message =
+          errorBody && typeof errorBody.error === 'string'
+            ? errorBody.error
+            : `HTTP ${response.status}`
+        throw new Error(message)
       }
 
       const blob = await response.blob()
@@ -425,14 +450,12 @@ export function ChispaWebApp() {
         audioRef.current = null
         URL.revokeObjectURL(url)
         audioUrlRef.current = null
-        speakWithWebSpeech(text, language, requestId)
+        handleKokoroFailure(new Error('o áudio recebido não pôde ser reproduzido'))
       }
       await audio.play()
       audio.muted = false
-    } catch {
-      if (ttsRequestRef.current === requestId) {
-        speakWithWebSpeech(text, language, requestId)
-      }
+    } catch (error) {
+      handleKokoroFailure(error)
     }
   }
 
@@ -1135,14 +1158,17 @@ export function ChispaWebApp() {
                 <span className="text-sm font-semibold text-gray-700">Voz de leitura</span>
                 <select
                   value={ttsVoiceMode}
-                  onChange={(e) => setTtsVoiceMode(e.target.value as TtsVoiceMode)}
+                  onChange={(e) => {
+                    setTtsVoiceMode(e.target.value as TtsVoiceMode)
+                    setVoiceNotice(null)
+                  }}
                   className="w-full rounded-xl border border-[#EADFCE] bg-white px-3 py-2.5 text-sm"
                 >
-                  <option value="kokoro">Voz Kokoro</option>
+                  <option value="kokoro_fastapi">Kokoro-FastAPI</option>
                   <option value="system">Voz do sistema</option>
                 </select>
                 <span className="block text-xs text-gray-500">
-                  Kokoro usa o endpoint /api/tts; em caso de falha, o navegador usa a voz do sistema.
+                  Kokoro-FastAPI é a opção padrão e não troca de voz automaticamente. Para usar voz offline, selecione Voz do sistema.
                 </span>
               </label>
 

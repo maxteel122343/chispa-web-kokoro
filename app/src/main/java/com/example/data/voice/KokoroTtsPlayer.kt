@@ -71,7 +71,14 @@ class KokoroTtsPlayer(
             try {
                 val response: HttpResponse = httpClient.post(endpointUrl) {
                     contentType(ContentType.Application.Json)
-                    setBody(KokoroTtsRequest(text = text, voice = voice, language = language))
+                    setBody(
+                        KokoroTtsRequest(
+                            text = text,
+                            voice = voice,
+                            language = language,
+                            provider = "kokoro_fastapi",
+                        ),
+                    )
                 }
                 if (response.status.value !in 200..299) {
                     throw IOException("Kokoro TTS returned HTTP ${response.status.value}")
@@ -213,6 +220,7 @@ class KokoroTtsPlayer(
         val text: String,
         val voice: String,
         val language: String,
+        val provider: String,
     )
 
     companion object {

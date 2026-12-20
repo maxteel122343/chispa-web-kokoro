@@ -363,7 +363,7 @@ fun SettingsScreen(
                             ) {
                                 Text(
                                     text = when (mode) {
-                                        TtsVoiceMode.KOKORO -> "Voz Kokoro"
+                                        TtsVoiceMode.KOKORO_FASTAPI -> "Kokoro-FastAPI"
                                         TtsVoiceMode.SYSTEM -> "Voz do sistema"
                                     },
                                     style = MaterialTheme.typography.labelLarge.copy(

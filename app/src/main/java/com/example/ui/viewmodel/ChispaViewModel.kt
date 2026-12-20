@@ -217,7 +217,9 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
             }
         },
-        useKokoro = { preferences.value.ttsVoiceMode == TtsVoiceMode.KOKORO },
+        useKokoroFastApi = {
+            preferences.value.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI
+        },
     )
 
     init {

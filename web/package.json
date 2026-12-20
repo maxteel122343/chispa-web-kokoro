@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:tts": "node scripts/test-tts-route.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.4",

@@ -2,162 +2,123 @@
 
 ## Objetivo
 
-Disponibilizar Kokoro-82M aos usuários do Chispa na web e no Android, sem remover a
-voz do sistema nem o fallback offline. O seletor pretendido tem três opções:
-
-1. **Kokoro atual** — serviço Python do Chispa (`scripts/kokoro_server.py`).
-2. **Kokoro-FastAPI** — serviço compatível com a API de áudio da OpenAI.
-3. **Voz do sistema** — síntese do sistema operacional ou do navegador.
-
-As duas opções Kokoro usam a mesma família de modelo, mas serviços diferentes. Elas
-só devem aparecer como escolhas separadas se ambos os serviços forem mantidos,
-hospedados e testados. Kokoro-FastAPI não é, por si só, um segundo modelo ou uma voz
-de qualidade diferente.
+Usar Kokoro-FastAPI como a voz padrão do Chispa na web e no Android, mantendo a voz
+do sistema como escolha manual para uso offline. Uma falha do Kokoro-FastAPI deve
+ser apresentada ao usuário e nunca deve trocar automaticamente para outra voz.
 
 ## Estado conhecido
 
-- O Android persiste atualmente `KOKORO` ou `SYSTEM` em DataStore. A web persiste
-  `kokoro` ou `system`.
-- Ambos já têm um caminho para selecionar Kokoro e recorrer à voz do sistema quando
-  necessário. O modo contínuo e o barge-in devem ser preservados.
-- A rota web `/api/tts` encaminha para um único endpoint configurado por
-  `KOKORO_TTS_ENDPOINT` (ou `KOKORO_TTS_URL`), com modelo e chave opcionais.
+- Android e web oferecem Kokoro-FastAPI e Voz do sistema. Preferências antigas
+  (`KOKORO` e `kokoro`) migram para Kokoro-FastAPI.
+- Uma falha de síntese ou reprodução mostra um erro; não aciona automaticamente
+  Android TextToSpeech nem Web Speech API. A voz do sistema continua selecionável.
+- A rota web `/api/tts` encaminha somente o provedor `kokoro_fastapi`. Prefere
+  `KOKORO_FASTAPI_TTS_ENDPOINT` e mantém `KOKORO_TTS_ENDPOINT` e `KOKORO_TTS_URL`
+  como aliases de compatibilidade.
 - O Android chama a URL configurada em `CHISPA_TTS_URL`, normalmente a rota web
   `/api/tts`; não deve chamar diretamente um provedor público.
-- `scripts/kokoro_server.py` fornece `/v1/audio/speech`, gera WAV em CPU e serializa
-  a inferência. O Kokoro-FastAPI testado localmente forneceu MP3.
-- O Kokoro-FastAPI está confirmado apenas no Docker local. Seu endereço
-  `127.0.0.1:8880` não é acessível pela Vercel nem pelos aparelhos dos usuários.
-- Ainda falta um endpoint público de produção configurado e validado de ponta a
-  ponta. A execução local não equivale a uma integração de produção.
-- O player Android grava a resposta em um arquivo com extensão `.mp3`; antes de
-  disponibilizar dois provedores, alinhar os formatos aceitos ou escolher a extensão
-  pelo `Content-Type`.
+- O Space Hugging Face `seeker-zone-70/Lindu` usa a imagem oficial
+  `ghcr.io/remsky/kokoro-fastapi-cpu:v0.10.0` e expõe
+  `https://seeker-zone-70-lindu.hf.space/v1/audio/speech`. Seu hardware atual é
+  CPU Basic; pode haver cold start após períodos sem uso.
+- O Space `/health` respondeu como saudável e uma requisição sem autenticação foi
+  recusada. Ainda não foi possível validar geração de áudio através do deploy
+  protegido da Vercel; o caminho completo web/Android continua pendente.
+- A chave é mantida como Secret no Space e como variável server-only na Vercel. Não
+  incluí-la no APK, no browser ou no Git.
 
 ## Decisões de produto e operação
 
-Antes de provisionar infraestrutura, confirmar:
+Decisões atuais:
 
-- Se as três opções acima devem realmente aparecer no seletor. Se apenas um serviço
-  Kokoro for operar em produção, oferecer uma opção **Voz Kokoro** e manter os dois
-  serviços como alternativas internas é mais simples para o usuário.
-- Qual opção Kokoro será o padrão. Recomendação: definir o padrão somente depois de
-  o provedor escolhido cumprir os critérios de latência e disponibilidade.
-- Quantos pedidos simultâneos são esperados e qual é o orçamento mensal. Esses
-  valores determinam o tamanho e o custo da instância; este plano não fixa SKU ou
-  preço sem consultar disponibilidade atual.
-- Se os dois serviços Kokoro terão endpoints de produção separados. Uma escolha
-  disponível no app não pode apontar para um serviço local, desligado ou sem
-  capacidade.
+- O seletor contém **Kokoro-FastAPI** (padrão) e **Voz do sistema**. Não há um
+  terceiro modo Kokoro: não existe um segundo endpoint público distinto.
+- Kokoro-FastAPI é uma única opção de serviço, não um segundo modelo ou uma promessa
+  de qualidade diferente.
+- O Space CPU existente é adequado para integração inicial, mas sua latência e
+  disponibilidade precisam ser avaliadas antes de assumir requisitos de produção.
 
 ## Arquitetura proposta
 
 ### Fluxo da web
 
-1. A preferência do usuário seleciona um modo Kokoro; o cliente envia texto, voz,
-   idioma e identificador do provedor para `/api/tts`. No modo Voz do sistema, usa
-   Web Speech API diretamente, sem chamar a rota.
-2. A rota valida texto, voz, idioma e provedor. Ela escolhe o endpoint usando uma
-   lista fixa de provedores configurada no servidor; nunca aceita uma URL arbitrária
-   enviada pelo cliente.
-3. A rota encaminha a solicitação ao Kokoro selecionado e devolve áudio com o
-   `Content-Type` correto.
-4. Se Kokoro estiver indisponível, a interface usa Web Speech API, preserva a
-   preferência escolhida e apresenta um aviso não bloqueante. Não registra o texto
-   falado em logs.
+1. Kokoro-FastAPI envia texto, voz, idioma e identificador do provedor para
+   `/api/tts`. No modo Voz do sistema, usa Web Speech API diretamente, sem chamar a
+   rota.
+2. A rota valida texto, voz, idioma e provedor; o endpoint vem de configuração
+   server-side e nunca de uma URL arbitrária enviada pelo cliente.
+3. A rota encaminha a solicitação ao Kokoro-FastAPI e devolve o áudio com o
+   `Content-Type` recebido.
+4. Se a chamada ou reprodução falhar, a interface mostra um aviso e não chama Web
+   Speech API automaticamente. Não registra o texto falado em logs.
 
 ### Fluxo do Android
 
-1. DataStore persiste o modo selecionado.
-2. Para qualquer um dos dois modos Kokoro, o app chama o endpoint HTTPS do Chispa
+1. DataStore persiste o modo selecionado; valores antigos `KOKORO` são migrados para
+   `KOKORO_FASTAPI`.
+2. No modo Kokoro-FastAPI, o app chama o endpoint HTTPS do Chispa
    (`CHISPA_TTS_URL`), que encaminha ao serviço configurado.
-3. O app reproduz o áudio e interrompe imediatamente geração/reprodução no barge-in.
-   O Modo Conversa contínua permanece funcional.
-4. Sem rede, com timeout, resposta inválida ou falha de reprodução, o Android usa
-   `TextToSpeech`. A seleção do usuário não é alterada silenciosamente.
+3. O app reproduz o áudio e interrompe geração/reprodução no barge-in. O Modo
+   Conversa contínua permanece funcional.
+4. Sem rede, com timeout, resposta inválida ou falha de reprodução, o app mostra um
+   erro e não inicia `TextToSpeech`. A seleção não muda silenciosamente.
 5. A opção Voz do sistema usa `TextToSpeech` diretamente e não faz chamada de rede.
 
 ### Contrato comum
 
 - Usar HTTPS entre Vercel e os serviços de TTS.
-- Restringir a rota `/api/tts` a identificadores conhecidos dos dois provedores
-  remotos, por exemplo `kokoro_python` e `kokoro_fastapi`. O modo `system` é tratado
-  localmente pelos clientes e não chama essa rota.
-- Padronizar a resposta dos dois serviços Kokoro em MP3, ou tratar corretamente WAV
-  e MP3 em todos os clientes.
+- Restringir a rota `/api/tts` ao provedor `kokoro_fastapi`. O modo `system` é
+  tratado localmente pelos clientes e não chama essa rota.
+- Pedir resposta MP3 ao FastAPI e manter o `Content-Type` correto na resposta.
 - Manter seleção de voz e idioma explícita, validada e compatível com as vozes
-  realmente instaladas. Idiomas não suportados devem produzir erro claro e acionar
-  o fallback.
+  realmente instaladas. Idiomas não suportados devem produzir erro claro, sem
+  fallback automático.
 - O servidor não deve colocar modelo no APK nem expor chave de serviço ao cliente.
 
-## Hospedagem recomendada
+## Hospedagem atual
 
-Para a primeira implantação, usar **um RunPod Pod em Secure Cloud com GPU** para o
-provedor Kokoro escolhido como principal, mantendo o serviço aquecido. Essa é a
-opção inicial recomendada porque a API HTTP já funciona em um processo persistente e
-a experiência de conversa se beneficia de baixa latência e ausência de cold start.
-O Pod será cobrado enquanto estiver ligado, inclusive ocioso.
+O Kokoro-FastAPI está no Space Hugging Face `seeker-zone-70/Lindu`, usando CPU
+Basic. A imagem oficial é fixada em `v0.10.0`, e a API requer autenticação. O Space
+pode dormir quando ocioso; a primeira síntese após esse período pode demorar.
 
-O Pod deve:
-
-- Executar a imagem de produção fixada por digest, nunca depender de `latest` sem
-  controle de versão.
-- Expor somente a porta necessária e aceitar tráfego apenas por uma entrada HTTPS
-  protegida. A porta da aplicação não deve ficar aberta sem autenticação.
-- Manter o modelo aquecido, limitar concorrência e memória, reiniciar com política
-  controlada e publicar health check.
-- Usar disco suficiente para imagem, modelo, logs operacionais e atualizações; não
-  armazenar áudio ou texto de usuários sem necessidade.
-- Começar com um único worker. Escolher o tipo exato de GPU depois de medir a
-  latência e verificar preço e disponibilidade atuais.
-
-Serverless pode ser reavaliado se o tráfego for muito irregular e o custo ocioso do
-Pod for alto. Scale-to-zero pode adicionar cold start; para voz em conversação, a
-decisão deve ser tomada após um teste real. Um endpoint load-balanced exige
-confirmar o health check e o contrato HTTP do FastAPI antes de escolhê-lo.
-
-Se as duas opções Kokoro forem exibidas aos usuários, ambas precisam ter um destino
-de produção saudável. Não presumir que um Pod atende os dois serviços: antes de
-oferecer ambos, decidir entre Pods separados ou uma implantação conjunta validada,
-medir consumo de memória e concorrência, e aprovar o custo correspondente.
+Antes de depender deste serviço para conversas em produção, medir cold start,
+latência, concorrência e disponibilidade com tráfego real. Se esses limites não
+forem aceitáveis, selecionar uma instância persistente ou GPU após comparar custo e
+capacidade; não provisionar outra infraestrutura sem aprovação.
 
 ## Plano de execução
 
-### Fase 1 — fechar requisitos e contratos
+### Fase 1 — contrato e preferências
 
-- Confirmar as três opções, rótulos e padrão.
-- Definir lista de vozes e idiomas suportados por cada serviço.
-- Definir orçamento, concorrência de pico e metas de latência.
-- Documentar respostas aceitas, formato de áudio, timeout e fallback.
-- Confirmar licenças do modelo, imagem e dependências usadas na implantação.
+- Manter Kokoro-FastAPI como padrão e Voz do sistema como opção manual.
+- Preservar a migração de preferências antigas para Kokoro-FastAPI.
+- Manter vozes/idiomas explícitos, validação de entrada, MP3 e timeout documentado.
+- Não registrar texto, credenciais ou áudio dos usuários.
 
 ### Fase 2 — adaptar a aplicação
 
-- Expandir `TtsVoiceMode` e a preferência web para representar os dois provedores
-  Kokoro e a voz do sistema.
-- Migrar valores persistidos antigos (`KOKORO` / `kokoro`) sem perder a preferência
-  dos usuários. A regra de migração depende da decisão sobre o padrão.
-- Atualizar Android Settings e o seletor web com os três rótulos aprovados.
+- Persistir `KOKORO_FASTAPI` ou `SYSTEM` no Android e `kokoro_fastapi` ou `system`
+  na web.
+- Migrar valores persistidos antigos (`KOKORO` / `kokoro`) para Kokoro-FastAPI.
+- Mostrar apenas Kokoro-FastAPI e Voz do sistema nos seletores.
 - Encaminhar todos os botões de ouvir, reprodução de conteúdo e conversa contínua
   pelo mesmo modo selecionado.
-- Atualizar `/api/tts` para mapear cada provedor a uma configuração de servidor
-  própria, validar entradas e falhar claramente quando a configuração estiver
-  ausente.
-- Fazer o cliente Android tratar MP3 e WAV pelo tipo real de mídia.
-- Preservar barge-in, cancelamento de requisições, mensagens de erro e fallbacks.
+- Atualizar `/api/tts` para validar o provedor e encaminhar ao endpoint
+  `KOKORO_FASTAPI_TTS_ENDPOINT`.
+- Verificar a reprodução do MP3 no cliente Android.
+- Preservar barge-in, cancelamento de requisições e mensagens de erro; não executar
+  fallback automático para outra voz.
 
 ### Fase 3 — proteger e preparar infraestrutura
 
-- Provisionar a instância somente após aprovação do orçamento e SKU.
-- Implantar o serviço por imagem versionada e digest imutável; manter configuração
-  e segredos fora do Git.
+- Manter a configuração atual do Space e seus segredos fora do Git.
 - Configurar HTTPS, autenticação entre `/api/tts` e o serviço, health check e
   limites de requisições e concorrência.
 - Exigir autenticação/limites adequados na rota do app para evitar abuso e custos
   inesperados. Não confiar apenas em controles da interface.
-- Configurar na Vercel, em ambiente Preview primeiro, as URLs dos provedores,
-  modelo e chaves necessárias. Configurar `CHISPA_TTS_URL` no build Android para
-  apontar ao endpoint publicado do Chispa.
+- Configurar `KOKORO_FASTAPI_TTS_ENDPOINT`, modelo e chave na Vercel. O antigo
+  `KOKORO_TTS_ENDPOINT` continua aceito como alias. Configurar `CHISPA_TTS_URL` no
+  build Android para apontar ao endpoint público `/api/tts` do Chispa.
 - Não usar `localhost` ou `127.0.0.1` em configuração de produção.
 
 ### Fase 4 — validar em staging
@@ -168,12 +129,12 @@ medir consumo de memória e concorrência, e aprovar o custo correspondente.
 - Testar todos os botões de ouvir e a conversa contínua.
 - Testar barge-in durante geração e reprodução, texto vazio, texto no limite,
   timeout, serviço fora do ar, rede offline e resposta de áudio corrompida.
-- Confirmar que os fallbacks usam Web Speech API/Android TTS e que a preferência
-  continua a mesma depois do fallback.
+- Confirmar que falhas exibem erro sem acionar outra voz e que a Voz do sistema
+  pode ser selecionada manualmente.
 - Fazer teste de carga concorrente e medir latência P50/P95, memória, CPU/GPU,
   erros e custo; reduzir limites se a instância saturar.
 - Não passar à produção se houver resposta vazia, incompatibilidade de áudio,
-  fallback que interrompa o Modo Conversa ou erros sem diagnóstico.
+  interrupção do Modo Conversa ou erros sem diagnóstico.
 
 ### Fase 5 — publicação gradual e operação
 
@@ -192,12 +153,12 @@ medir consumo de memória e concorrência, e aprovar o custo correspondente.
 
 ## Critérios de aceite para produção
 
-- O seletor apresenta exatamente as opções aprovadas e mantém a escolha entre
-  reinicializações.
-- Cada opção Kokoro gera áudio válido em todos os fluxos suportados; Voz do sistema
-  funciona sem rede.
-- Erros e indisponibilidade de qualquer Kokoro acionam fallback sem travar a
-  interface nem quebrar barge-in ou conversa contínua.
+- O seletor apresenta Kokoro-FastAPI como padrão e Voz do sistema como escolha
+  manual; a seleção persiste após reinicializações.
+- Kokoro-FastAPI gera áudio válido nos fluxos suportados; Voz do sistema funciona
+  sem rede quando a voz está instalada.
+- Erros do FastAPI são mostrados sem fallback automático e sem quebrar barge-in ou
+  conversa contínua.
 - Nenhum segredo ou endpoint interno fica exposto no APK ou no JavaScript entregue
   ao navegador.
 - A rota rejeita entrada inválida, limita o texto, protege o serviço contra abuso e
