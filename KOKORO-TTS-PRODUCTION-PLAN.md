@@ -13,7 +13,8 @@ ser apresentada ao usuário e nunca deve trocar automaticamente para outra voz.
 - Uma falha de síntese ou reprodução mostra um erro; não aciona automaticamente
   Android TextToSpeech nem Web Speech API. A voz do sistema continua selecionável.
 - Android e web carregam o catálogo de vozes do Kokoro pelo proxy server-side
-  `/api/tts`. O Space atual oferece 54 vozes em 8 idiomas; o usuário pode escolher
+  `/api/tts`. O catálogo é dinâmico: a lista base do modelo contém 54 vozes, e o
+  Space atual retornou 72 entradas instaladas em 8 idiomas. O usuário pode escolher
   qualquer uma e a preferência é salva separadamente por idioma de estudo.
 - `pf_dora` é a voz recomendada para português brasileiro e também a recomendação
   para `pt-PT`, pois as vozes portuguesas disponíveis têm pronúncia brasileira.
