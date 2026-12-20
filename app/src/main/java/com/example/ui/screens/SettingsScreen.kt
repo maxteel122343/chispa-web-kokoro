@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +41,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +60,8 @@ import com.example.data.model.MemoryCategory
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SupportedLanguages
 import com.example.data.remote.AuthUiState
+import com.example.data.voice.KokoroVoice
+import com.example.data.voice.KokoroVoiceCatalog
 import com.example.ui.components.AiPlaceholderNotice
 import com.example.ui.components.LanguagePickerSheet
 import com.example.ui.theme.ChispaBorder
@@ -75,6 +80,9 @@ fun SettingsScreen(
     activeLanguage: UserLanguageEntity?,
     userLanguages: List<UserLanguageEntity>,
     preferences: UserPreferences,
+    kokoroVoices: List<KokoroVoice>,
+    isLoadingKokoroVoices: Boolean,
+    kokoroVoicesError: String?,
     memories: List<TutorMemoryEntity>,
     authState: AuthUiState,
     isSyncing: Boolean,
@@ -88,6 +96,9 @@ fun SettingsScreen(
     onSetRoastIntensity: (RoastIntensity) -> Unit,
     onSetAutoSpeak: (Boolean) -> Unit,
     onSetTtsVoiceMode: (TtsVoiceMode) -> Unit,
+    onSetKokoroVoiceId: (String, String) -> Unit,
+    onLoadKokoroVoices: () -> Unit,
+    onRetryLoadKokoroVoices: () -> Unit,
     onAddMemory: (content: String, category: MemoryCategory) -> Unit,
     onDeleteMemory: (Long) -> Unit,
     modifier: Modifier = Modifier,
@@ -97,6 +108,19 @@ fun SettingsScreen(
     var showAddLanguageSheet by rememberSaveable { mutableStateOf(false) }
     var showNativePicker by rememberSaveable { mutableStateOf(false) }
     var showAddMemoryDialog by rememberSaveable { mutableStateOf(false) }
+    var showKokoroVoicePicker by rememberSaveable { mutableStateOf(false) }
+    val activeLanguageCode = activeLanguage?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+    val activeLanguageName = SupportedLanguages.byCode(activeLanguageCode).name
+    val recommendedVoiceId = KokoroVoiceCatalog.recommendedVoice(activeLanguageCode)
+    val selectedKokoroVoiceId =
+        preferences.kokoroVoiceIds[activeLanguageCode] ?: recommendedVoiceId
+    val selectedKokoroVoice = kokoroVoices.firstOrNull { it.id == selectedKokoroVoiceId }
+
+    LaunchedEffect(preferences.ttsVoiceMode) {
+        if (preferences.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+            onLoadKokoroVoices()
+        }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -375,6 +399,85 @@ fun SettingsScreen(
                         }
                     }
 
+                    if (preferences.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                        Text(
+                            text = "Voz Kokoro para $activeLanguageName",
+                            style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
+                        )
+                        TextButton(
+                            onClick = { showKokoroVoicePicker = true },
+                            enabled = kokoroVoices.isNotEmpty(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = selectedKokoroVoice?.let {
+                                            KokoroVoiceCatalog.displayName(it)
+                                        }
+                                            ?: selectedKokoroVoiceId
+                                            ?: "Selecione uma voz Kokoro",
+                                        color = InkPrimary,
+                                    )
+                                    Text(
+                                        text = if (selectedKokoroVoiceId == null) {
+                                            "Recomendada automaticamente para este idioma"
+                                        } else {
+                                            "Escolhida para este idioma"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Escolher voz Kokoro",
+                                )
+                            }
+                        }
+                        if (kokoroVoices.isNotEmpty()) {
+                            Text(
+                                text = "${kokoroVoices.size} vozes disponíveis em 8 idiomas.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
+                            )
+                        }
+                        if (isLoadingKokoroVoices) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = SparkOrange,
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                        kokoroVoicesError?.let { error ->
+                            Text(
+                                text = error,
+                                style = MaterialTheme.typography.bodySmall.copy(color = ErrorRed),
+                            )
+                            TextButton(
+                                onClick = onRetryLoadKokoroVoices,
+                                enabled = !isLoadingKokoroVoices,
+                            ) {
+                                Text("Tentar carregar novamente", color = SparkOrangeDark)
+                            }
+                        }
+                        if (activeLanguageCode == "pt-PT") {
+                            Text(
+                                text = "O Kokoro oferece vozes em português brasileiro; a voz recomendada para pt-PT também terá pronúncia brasileira.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
+                            )
+                        }
+                        if (recommendedVoiceId == null &&
+                            preferences.kokoroVoiceIds[activeLanguageCode] == null
+                        ) {
+                            Text(
+                                text = "O Kokoro não tem uma voz nativa recomendada para este idioma. Escolha uma das vozes disponíveis ou use Voz do sistema.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -494,6 +597,62 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    if (showKokoroVoicePicker) {
+        AlertDialog(
+            onDismissRequest = { showKokoroVoicePicker = false },
+            title = { Text("Voz Kokoro · $activeLanguageName") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                    item(key = "recommended") {
+                        TextButton(
+                            onClick = {
+                                onSetKokoroVoiceId(activeLanguageCode, "")
+                                showKokoroVoicePicker = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Voz recomendada${recommendedVoiceId?.let { " ($it)" } ?: ""}",
+                                    color = InkPrimary,
+                                )
+                                Text(
+                                    text = "Usa a recomendação para $activeLanguageName",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
+                                )
+                            }
+                        }
+                    }
+                    items(kokoroVoices, key = { it.id }) { voice ->
+                        TextButton(
+                            onClick = {
+                                onSetKokoroVoiceId(activeLanguageCode, voice.id)
+                                showKokoroVoicePicker = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = voice.name,
+                                    color = InkPrimary,
+                                )
+                                Text(
+                                    text = "${KokoroVoiceCatalog.languageName(voice.id)} · ${voice.id}",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showKokoroVoicePicker = false }) {
+                    Text("Fechar", color = SparkOrangeDark)
+                }
+            },
+        )
     }
 
     if (showAddLanguageSheet) {

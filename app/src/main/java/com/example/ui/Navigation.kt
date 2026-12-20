@@ -134,6 +134,9 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val phrasebookEntries by viewModel.phrasebookEntries.collectAsStateWithLifecycle()
     val situationHistory by viewModel.situationHistory.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val kokoroVoices by viewModel.kokoroVoices.collectAsStateWithLifecycle()
+    val isLoadingKokoroVoices by viewModel.isLoadingKokoroVoices.collectAsStateWithLifecycle()
+    val kokoroVoicesError by viewModel.kokoroVoicesError.collectAsStateWithLifecycle()
     val isChatSending by viewModel.isChatSending.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val authState by viewModel.authState.collectAsStateWithLifecycle()
@@ -398,6 +401,9 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             activeLanguage = activeLanguage,
                             userLanguages = languages,
                             preferences = preferences,
+                            kokoroVoices = kokoroVoices,
+                            isLoadingKokoroVoices = isLoadingKokoroVoices,
+                            kokoroVoicesError = kokoroVoicesError,
                             memories = memories,
                             authState = authState,
                             isSyncing = isSyncing,
@@ -414,6 +420,9 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             onSetRoastIntensity = viewModel::setRoastIntensity,
                             onSetAutoSpeak = viewModel::setAutoSpeak,
                             onSetTtsVoiceMode = viewModel::setTtsVoiceMode,
+                            onSetKokoroVoiceId = viewModel::setKokoroVoiceId,
+                            onLoadKokoroVoices = { viewModel.loadKokoroVoices() },
+                            onRetryLoadKokoroVoices = { viewModel.loadKokoroVoices(force = true) },
                             onAddMemory = viewModel::addMemory,
                             onDeleteMemory = viewModel::deleteMemory,
                         )

@@ -9,6 +9,7 @@ import io.ktor.client.call.body
 import io.ktor.client.engine.android.Android
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
@@ -50,6 +51,23 @@ class KokoroTtsPlayer(
     private var mediaPlayer: MediaPlayer? = null
     private var tempAudioFile: File? = null
     private var activeRequestId = 0L
+
+    suspend fun fetchVoices(): List<KokoroVoice> = withContext(Dispatchers.IO) {
+        if (!isEndpointConfigured()) {
+            throw IOException("Kokoro TTS endpoint isn't configured")
+        }
+
+        val response = httpClient.get(endpointUrl)
+        if (response.status.value !in 200..299) {
+            throw IOException("Kokoro voice catalog returned HTTP ${response.status.value}")
+        }
+
+        val voices = response.body<List<KokoroVoice>>()
+        if (voices.isEmpty() || voices.any { it.id.isBlank() || it.name.isBlank() }) {
+            throw IOException("Kokoro returned an empty or invalid voice catalog")
+        }
+        voices
+    }
 
     fun speak(
         text: String,

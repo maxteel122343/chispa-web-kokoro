@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.LocalPlaceholderTutorAiRepository
@@ -35,7 +36,10 @@ import com.example.data.model.VoicePhase
 import com.example.data.remote.AuthUiState
 import com.example.data.remote.SupabaseRepository
 import com.example.data.repository.ChispaRepository
+import com.example.data.voice.KokoroVoice
+import com.example.data.voice.KokoroVoiceCatalog
 import com.example.data.voice.VoiceController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,6 +52,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+private const val TAG = "ChispaViewModel"
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChispaViewModel(application: Application) : AndroidViewModel(application) {
@@ -147,6 +153,15 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _voiceState = MutableStateFlow(VoiceInteractionState())
     val voiceState: StateFlow<VoiceInteractionState> = _voiceState.asStateFlow()
+
+    private val _kokoroVoices = MutableStateFlow<List<KokoroVoice>>(emptyList())
+    val kokoroVoices: StateFlow<List<KokoroVoice>> = _kokoroVoices.asStateFlow()
+
+    private val _isLoadingKokoroVoices = MutableStateFlow(false)
+    val isLoadingKokoroVoices: StateFlow<Boolean> = _isLoadingKokoroVoices.asStateFlow()
+
+    private val _kokoroVoicesError = MutableStateFlow<String?>(null)
+    val kokoroVoicesError: StateFlow<String?> = _kokoroVoicesError.asStateFlow()
 
     private val _isChatSending = MutableStateFlow(false)
     val isChatSending: StateFlow<Boolean> = _isChatSending.asStateFlow()
@@ -469,7 +484,9 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     fun speakText(text: String, languageCode: String? = null) {
         val code = languageCode ?: activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         val bcp47 = SupportedLanguages.byCode(code).bcp47
-        voiceController.speak(text, bcp47)
+        val voiceId = preferences.value.kokoroVoiceIds[code]
+            ?: KokoroVoiceCatalog.recommendedVoice(code)
+        voiceController.speak(text, bcp47, voiceId)
     }
 
     fun stopSpeaking() {
@@ -620,6 +637,30 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setTtsVoiceMode(mode: TtsVoiceMode) {
         viewModelScope.launch { repository.setTtsVoiceMode(mode) }
+    }
+
+    fun setKokoroVoiceId(languageCode: String, voiceId: String) {
+        viewModelScope.launch { repository.setKokoroVoiceId(languageCode, voiceId) }
+    }
+
+    fun loadKokoroVoices(force: Boolean = false) {
+        if (_isLoadingKokoroVoices.value || (!force && _kokoroVoices.value.isNotEmpty())) return
+
+        viewModelScope.launch {
+            _isLoadingKokoroVoices.value = true
+            _kokoroVoicesError.value = null
+            try {
+                _kokoroVoices.value = voiceController.fetchKokoroVoices()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Failed to load Kokoro voice catalog", error)
+                _kokoroVoicesError.value =
+                    "Não foi possível carregar as vozes Kokoro. Verifique a conexão e tente novamente."
+            } finally {
+                _isLoadingKokoroVoices.value = false
+            }
+        }
     }
 
     fun clearAuthMessages() {

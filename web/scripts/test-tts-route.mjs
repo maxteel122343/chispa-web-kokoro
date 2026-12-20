@@ -8,12 +8,28 @@ import { fileURLToPath } from 'node:url'
 const webDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const nextCli = path.join(webDirectory, 'node_modules', 'next', 'dist', 'bin', 'next')
 const requests = []
+const availableVoices = Array.from({ length: 54 }, (_, index) => ({
+  id: `voice_${index + 1}`,
+  name: `Voice ${index + 1}`,
+}))
 let upstreamFailure = false
 
 const upstream = createServer((request, response) => {
   const chunks = []
   request.on('data', (chunk) => chunks.push(chunk))
   request.on('end', () => {
+    if (request.method === 'GET' && request.url === '/v1/audio/voices') {
+      response.writeHead(upstreamFailure ? 503 : 200, {
+        'Content-Type': 'application/json',
+      })
+      response.end(
+        JSON.stringify(
+          upstreamFailure ? { error: 'mock upstream failure' } : availableVoices,
+        ),
+      )
+      return
+    }
+
     requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
     if (upstreamFailure) {
       response.writeHead(503, { 'Content-Type': 'application/json' })
@@ -86,7 +102,8 @@ try {
     }
     try {
       const response = await fetch(`${baseUrl}/api/tts`)
-      if (response.status === 405) {
+      if (response.status === 200) {
+        assert.equal((await response.json()).length, 54)
         ready = true
         break
       }
@@ -96,6 +113,10 @@ try {
     await delay(500)
   }
   assert(ready, `Next.js did not become ready in time.\n${nextOutput}`)
+
+  const voiceCatalog = await fetch(`${baseUrl}/api/tts`)
+  assert.equal(voiceCatalog.status, 200)
+  assert.deepEqual(await voiceCatalog.json(), availableVoices)
 
   const success = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
@@ -125,6 +146,22 @@ try {
   })
   assert.equal(compatibilityRequest.status, 200)
   assert.equal(requests.at(-1).input, 'Request without a provider field')
+  assert.equal(requests.at(-1).voice, 'af_heart')
+
+  const portugueseDefault = await fetch(`${baseUrl}/api/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Olá', language: 'pt-BR' }),
+  })
+  assert.equal(portugueseDefault.status, 200)
+  assert.equal(requests.at(-1).voice, 'pf_dora')
+
+  const unsupportedDefault = await fetch(`${baseUrl}/api/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Hallo', language: 'de-DE' }),
+  })
+  assert.equal(unsupportedDefault.status, 400)
 
   const countBeforeInvalidProvider = requests.length
   const invalidProvider = await fetch(`${baseUrl}/api/tts`, {

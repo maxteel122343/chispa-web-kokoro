@@ -680,6 +680,8 @@ class ChispaRepository(
     suspend fun setAutoSpeak(enabled: Boolean) = preferencesStore.setAutoSpeak(enabled)
     suspend fun setConversationMode(enabled: Boolean) = preferencesStore.setConversationMode(enabled)
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) = preferencesStore.setTtsVoiceMode(mode)
+    suspend fun setKokoroVoiceId(languageCode: String, voiceId: String) =
+        preferencesStore.setKokoroVoiceId(languageCode, voiceId)
 
     /**
      * Deterministic adaptive placement score matching FreeLingo's CEFR banding.

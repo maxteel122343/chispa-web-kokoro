@@ -34,6 +34,11 @@ import {
   PronunciationPanel,
 } from '@/components/PronunciationPanel'
 import { calculateGameXp, DAILY_GAME_XP_CAP } from '@/lib/practiceCatalog'
+import {
+  defaultKokoroVoiceForLanguage,
+  formatKokoroVoice,
+} from '@/lib/kokoroVoices'
+import type { KokoroVoiceOption } from '@/lib/kokoroVoices'
 import { getSupabaseBrowserClient, isSupabaseConfigured } from '@/lib/supabase'
 import { buildPlaceholderReply } from '@/lib/tutorPrompt'
 import {
@@ -91,6 +96,44 @@ type TtsVoiceMode = 'kokoro_fastapi' | 'system'
 const WEB_PREFERENCES_STORAGE_KEY = 'chispa_web_preferences'
 const PRONUNCIATION_ATTEMPTS_STORAGE_KEY = 'chispa_pronunciation_attempts'
 
+function parseKokoroVoiceIds(value: unknown): Record<string, string> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === 'string' &&
+        SUPPORTED_LANGUAGES.some((language) => language.code === entry[0]),
+    ),
+  )
+}
+
+function parseKokoroVoiceOptions(value: unknown): KokoroVoiceOption[] {
+  const entries = Array.isArray(value)
+    ? value
+    : typeof value === 'object' &&
+        value !== null &&
+        'voices' in value &&
+        Array.isArray(value.voices)
+      ? value.voices
+      : []
+
+  return entries.flatMap((entry) => {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      !('id' in entry) ||
+      !('name' in entry)
+    ) {
+      return []
+    }
+    if (typeof entry.id !== 'string' || typeof entry.name !== 'string') {
+      return []
+    }
+    return [{ id: entry.id, name: entry.name }]
+  })
+}
+
 export function ChispaWebApp() {
   const [tab, setTab] = useState<ActiveTab>('home')
   const [session, setSession] = useState<Session | null>(null)
@@ -133,6 +176,10 @@ export function ChispaWebApp() {
   const [isListening, setIsListening] = useState(false)
   const [continuousVoice, setContinuousVoice] = useState(false)
   const [ttsVoiceMode, setTtsVoiceMode] = useState<TtsVoiceMode>('kokoro_fastapi')
+  const [kokoroVoiceIds, setKokoroVoiceIds] = useState<Record<string, string>>({})
+  const [kokoroVoices, setKokoroVoices] = useState<KokoroVoiceOption[]>([])
+  const [kokoroVoicesLoading, setKokoroVoicesLoading] = useState(true)
+  const [kokoroVoicesError, setKokoroVoicesError] = useState<string | null>(null)
   const [preferencesLoaded, setPreferencesLoaded] = useState(false)
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null)
   const recognitionRef = useRef<WebSpeechRecognition | null>(null)
@@ -151,6 +198,7 @@ export function ChispaWebApp() {
           targetLang?: unknown
           continuousVoice?: unknown
           ttsVoiceMode?: unknown
+          kokoroVoiceIds?: unknown
           cefrLevel?: unknown
         }
         if (
@@ -162,6 +210,7 @@ export function ChispaWebApp() {
         if (typeof preferences.continuousVoice === 'boolean') {
           setContinuousVoice(preferences.continuousVoice)
         }
+        setKokoroVoiceIds(parseKokoroVoiceIds(preferences.kokoroVoiceIds))
         if (preferences.ttsVoiceMode === 'system') {
           setTtsVoiceMode('system')
         } else if (
@@ -181,6 +230,41 @@ export function ChispaWebApp() {
       window.localStorage.removeItem(WEB_PREFERENCES_STORAGE_KEY)
     } finally {
       setPreferencesLoaded(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+
+    async function loadKokoroVoices() {
+      try {
+        const response = await fetch('/api/tts')
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`)
+        }
+        const voices = parseKokoroVoiceOptions(await response.json())
+        if (voices.length === 0) {
+          throw new Error('O catálogo não contém vozes válidas.')
+        }
+        if (active) {
+          setKokoroVoices(voices)
+          setKokoroVoicesError(null)
+        }
+      } catch (error) {
+        console.error('[tts] Failed to load Kokoro voices', error)
+        if (active) {
+          setKokoroVoicesError(
+            'Não foi possível carregar as vozes Kokoro. Verifique a conexão e recarregue a página.',
+          )
+        }
+      } finally {
+        if (active) setKokoroVoicesLoading(false)
+      }
+    }
+
+    void loadKokoroVoices()
+    return () => {
+      active = false
     }
   }, [])
 
@@ -209,9 +293,22 @@ export function ChispaWebApp() {
     if (!preferencesLoaded) return
     window.localStorage.setItem(
       WEB_PREFERENCES_STORAGE_KEY,
-      JSON.stringify({ targetLang, continuousVoice, ttsVoiceMode, cefrLevel }),
+      JSON.stringify({
+        targetLang,
+        continuousVoice,
+        ttsVoiceMode,
+        kokoroVoiceIds,
+        cefrLevel,
+      }),
     )
-  }, [cefrLevel, continuousVoice, preferencesLoaded, targetLang, ttsVoiceMode])
+  }, [
+    cefrLevel,
+    continuousVoice,
+    kokoroVoiceIds,
+    preferencesLoaded,
+    targetLang,
+    ttsVoiceMode,
+  ])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -394,6 +491,16 @@ export function ChispaWebApp() {
       return
     }
 
+    const voice =
+      kokoroVoiceIds[targetLang] ?? defaultKokoroVoiceForLanguage(targetLang)
+    if (!voice) {
+      setVoiceNotice(
+        `Kokoro não tem uma voz recomendada para ${getLanguageByCode(targetLang).name}. Escolha uma voz nas configurações ou selecione Voz do sistema.`,
+      )
+      if (continuousVoice) startListening()
+      return
+    }
+
     let failureHandled = false
     const handleKokoroFailure = (error: unknown) => {
       if (failureHandled || ttsRequestRef.current !== requestId) return
@@ -414,7 +521,7 @@ export function ChispaWebApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text,
-          voice: language.startsWith('en-GB') ? 'bf_emma' : 'af_heart',
+          voice,
           language,
           provider: 'kokoro_fastapi',
         }),
@@ -1171,6 +1278,72 @@ export function ChispaWebApp() {
                   Kokoro-FastAPI é a opção padrão e não troca de voz automaticamente. Para usar voz offline, selecione Voz do sistema.
                 </span>
               </label>
+
+              {ttsVoiceMode === 'kokoro_fastapi' && (
+                <label className="block space-y-1">
+                  <span className="text-sm font-semibold text-gray-700">
+                    Voz Kokoro para {getLanguageByCode(targetLang).name}
+                  </span>
+                  <select
+                    value={kokoroVoiceIds[targetLang] ?? ''}
+                    onChange={(event) => {
+                      const voiceId = event.target.value
+                      setKokoroVoiceIds((current) => {
+                        const next = { ...current }
+                        if (voiceId) {
+                          next[targetLang] = voiceId
+                        } else {
+                          delete next[targetLang]
+                        }
+                        return next
+                      })
+                      setVoiceNotice(null)
+                    }}
+                    className="w-full rounded-xl border border-[#EADFCE] bg-white px-3 py-2.5 text-sm"
+                  >
+                    <option value="">
+                      Voz recomendada
+                      {defaultKokoroVoiceForLanguage(targetLang)
+                        ? ` (${defaultKokoroVoiceForLanguage(targetLang)})`
+                        : ' (selecione uma voz)'}
+                    </option>
+                    {kokoroVoiceIds[targetLang] &&
+                      !kokoroVoices.some(
+                        (voice) => voice.id === kokoroVoiceIds[targetLang],
+                      ) && (
+                        <option value={kokoroVoiceIds[targetLang]}>
+                          Voz salva ({kokoroVoiceIds[targetLang]})
+                        </option>
+                      )}
+                    {kokoroVoices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {formatKokoroVoice(voice)}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="block text-xs text-gray-500">
+                    {kokoroVoicesLoading
+                      ? 'Carregando vozes Kokoro…'
+                      : `${kokoroVoices.length} vozes disponíveis em 8 idiomas.`}
+                  </span>
+                  {kokoroVoicesError && (
+                    <span className="block text-xs text-amber-700">
+                      {kokoroVoicesError}
+                    </span>
+                  )}
+                  {targetLang === 'pt-PT' && (
+                    <span className="block text-xs text-amber-700">
+                      O Kokoro oferece vozes em português brasileiro; em pt-PT a pronúncia também será brasileira.
+                    </span>
+                  )}
+                  {!defaultKokoroVoiceForLanguage(targetLang) &&
+                    !kokoroVoiceIds[targetLang] && (
+                      <span className="block text-xs text-amber-700">
+                        Este idioma não tem voz nativa no Kokoro. Você pode testar uma das vozes disponíveis ou escolher Voz do sistema.
+                      </span>
+                    )}
+                </label>
+              )}
 
               <label className="flex items-center justify-between gap-3 rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-3 py-3">
                 <span>

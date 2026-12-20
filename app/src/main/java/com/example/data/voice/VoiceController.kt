@@ -169,7 +169,9 @@ class VoiceController(
         }
     }
 
-    fun speak(text: String, bcp47Language: String) {
+    suspend fun fetchKokoroVoices(): List<KokoroVoice> = kokoroTtsPlayer.fetchVoices()
+
+    fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
         mainHandler.post {
             stopSpeakingInternal()
             if (text.isBlank()) {
@@ -185,9 +187,13 @@ class VoiceController(
                 return@post
             }
             if (useKokoroFastApi()) {
+                if (kokoroVoiceId.isNullOrBlank()) {
+                    onError("No Kokoro voice is selected for this language. Choose a voice or use Voz do sistema.")
+                    return@post
+                }
                 kokoroTtsPlayer.speak(
                     text = text,
-                    voice = if (bcp47Language.startsWith("en-GB")) "bf_emma" else "af_heart",
+                    voice = kokoroVoiceId,
                     language = bcp47Language,
                     onStarted = { onSpeakingChanged(true) },
                     onFinished = { onSpeakingChanged(false) },

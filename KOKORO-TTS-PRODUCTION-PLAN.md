@@ -12,6 +12,12 @@ ser apresentada ao usuário e nunca deve trocar automaticamente para outra voz.
   (`KOKORO` e `kokoro`) migram para Kokoro-FastAPI.
 - Uma falha de síntese ou reprodução mostra um erro; não aciona automaticamente
   Android TextToSpeech nem Web Speech API. A voz do sistema continua selecionável.
+- Android e web carregam o catálogo de vozes do Kokoro pelo proxy server-side
+  `/api/tts`. O Space atual oferece 54 vozes em 8 idiomas; o usuário pode escolher
+  qualquer uma e a preferência é salva separadamente por idioma de estudo.
+- `pf_dora` é a voz recomendada para português brasileiro e também a recomendação
+  para `pt-PT`, pois as vozes portuguesas disponíveis têm pronúncia brasileira.
+  Idiomas sem uma voz Kokoro nativa não recebem uma voz inglesa automática.
 - A rota web `/api/tts` encaminha somente o provedor `kokoro_fastapi`. Prefere
   `KOKORO_FASTAPI_TTS_ENDPOINT` e mantém `KOKORO_TTS_ENDPOINT` e `KOKORO_TTS_URL`
   como aliases de compatibilidade.
@@ -22,8 +28,9 @@ ser apresentada ao usuário e nunca deve trocar automaticamente para outra voz.
   `https://seeker-zone-70-lindu.hf.space/v1/audio/speech`. Seu hardware atual é
   CPU Basic; pode haver cold start após períodos sem uso.
 - O Space `/health` respondeu como saudável e uma requisição sem autenticação foi
-  recusada. Ainda não foi possível validar geração de áudio através do deploy
-  protegido da Vercel; o caminho completo web/Android continua pendente.
+  recusada. A rota de síntese da Vercel já foi validada com uma resposta MP3 real.
+  A nova lista de vozes e os seletores desta alteração precisam ser implantados
+  antes de ficarem disponíveis aos usuários.
 - A chave é mantida como Secret no Space e como variável server-only na Vercel. Não
   incluí-la no APK, no browser ou no Git.
 
@@ -33,6 +40,9 @@ Decisões atuais:
 
 - O seletor contém **Kokoro-FastAPI** (padrão) e **Voz do sistema**. Não há um
   terceiro modo Kokoro: não existe um segundo endpoint público distinto.
+- O seletor de voz Kokoro lista o catálogo retornado pelo servidor, incluindo
+  todas as vozes disponíveis, e persiste uma escolha independente para cada idioma
+  de estudo. A voz recomendada é específica ao idioma quando há uma voz nativa.
 - Kokoro-FastAPI é uma única opção de serviço, não um segundo modelo ou uma promessa
   de qualidade diferente.
 - O Space CPU existente é adequado para integração inicial, mas sua latência e
@@ -42,22 +52,25 @@ Decisões atuais:
 
 ### Fluxo da web
 
-1. Kokoro-FastAPI envia texto, voz, idioma e identificador do provedor para
-   `/api/tts`. No modo Voz do sistema, usa Web Speech API diretamente, sem chamar a
-   rota.
+1. A web obtém as opções de voz por `GET /api/tts`; o proxy consulta
+   `/v1/audio/voices` com a chave mantida no servidor. A síntese envia texto, voz,
+   idioma e identificador do provedor para `POST /api/tts`. No modo Voz do sistema,
+   usa Web Speech API diretamente, sem chamar a rota.
 2. A rota valida texto, voz, idioma e provedor; o endpoint vem de configuração
    server-side e nunca de uma URL arbitrária enviada pelo cliente.
 3. A rota encaminha a solicitação ao Kokoro-FastAPI e devolve o áudio com o
    `Content-Type` recebido.
-4. Se a chamada ou reprodução falhar, a interface mostra um aviso e não chama Web
-   Speech API automaticamente. Não registra o texto falado em logs.
+4. A escolha de voz fica salva por idioma neste navegador. Se a chamada ou
+   reprodução falhar, a interface mostra um aviso e não chama Web Speech API
+   automaticamente. Não registra o texto falado em logs.
 
 ### Fluxo do Android
 
-1. DataStore persiste o modo selecionado; valores antigos `KOKORO` são migrados para
-   `KOKORO_FASTAPI`.
-2. No modo Kokoro-FastAPI, o app chama o endpoint HTTPS do Chispa
-   (`CHISPA_TTS_URL`), que encaminha ao serviço configurado.
+1. DataStore persiste o modo selecionado e o ID da voz por idioma; valores antigos
+   `KOKORO` são migrados para `KOKORO_FASTAPI`.
+2. Nas configurações, o app carrega as vozes por `GET CHISPA_TTS_URL`; no modo
+   Kokoro-FastAPI, envia o ID escolhido ao endpoint HTTPS do Chispa, que encaminha
+   ao serviço configurado.
 3. O app reproduz o áudio e interrompe geração/reprodução no barge-in. O Modo
    Conversa contínua permanece funcional.
 4. Sem rede, com timeout, resposta inválida ou falha de reprodução, o app mostra um
@@ -71,8 +84,10 @@ Decisões atuais:
   tratado localmente pelos clientes e não chama essa rota.
 - Pedir resposta MP3 ao FastAPI e manter o `Content-Type` correto na resposta.
 - Manter seleção de voz e idioma explícita, validada e compatível com as vozes
-  realmente instaladas. Idiomas não suportados devem produzir erro claro, sem
-  fallback automático.
+  retornadas pelo catálogo. Recomendar vozes nativas por idioma; não aplicar voz
+  inglesa automaticamente a idiomas sem suporte.
+- O catálogo pode incluir vozes brasileiras, mas não vozes de português europeu;
+  informar essa limitação ao usuário de `pt-PT`.
 - O servidor não deve colocar modelo no APK nem expor chave de serviço ao cliente.
 
 ## Hospedagem atual
@@ -100,7 +115,10 @@ capacidade; não provisionar outra infraestrutura sem aprovação.
 - Persistir `KOKORO_FASTAPI` ou `SYSTEM` no Android e `kokoro_fastapi` ou `system`
   na web.
 - Migrar valores persistidos antigos (`KOKORO` / `kokoro`) para Kokoro-FastAPI.
-- Mostrar apenas Kokoro-FastAPI e Voz do sistema nos seletores.
+- Mostrar apenas Kokoro-FastAPI e Voz do sistema no seletor de modo; carregar e
+  permitir escolher as vozes retornadas por `/v1/audio/voices`.
+- Salvar separadamente a voz escolhida para cada idioma de estudo e definir
+  recomendações próprias para os idiomas com voz nativa.
 - Encaminhar todos os botões de ouvir, reprodução de conteúdo e conversa contínua
   pelo mesmo modo selecionado.
 - Atualizar `/api/tts` para validar o provedor e encaminhar ao endpoint
@@ -124,6 +142,11 @@ capacidade; não provisionar outra infraestrutura sem aprovação.
 ### Fase 4 — validar em staging
 
 - Fazer teste real de geração para cada voz e idioma que será anunciado.
+- Confirmar que todas as 54 vozes retornadas pelo Space aparecem nos seletores web
+  e Android e que as escolhas são independentes por idioma.
+- Confirmar que português usa uma voz brasileira por padrão e que `pt-PT` informa
+  sobre a pronúncia brasileira; idiomas sem voz nativa não escolhem inglês
+  automaticamente.
 - Verificar status HTTP, formato e decodificação do áudio na web e no Android.
 - Confirmar seleção e persistência de cada modo após reiniciar o app.
 - Testar todos os botões de ouvir e a conversa contínua.

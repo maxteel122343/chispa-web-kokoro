@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { defaultKokoroVoiceForLanguage } from '@/lib/kokoroVoices'
 
 const DEFAULT_KOKORO_URL = 'http://localhost:8880/v1/audio/speech'
 const DEFAULT_KOKORO_MODEL = 'kokoro'
@@ -13,6 +14,74 @@ function isValidLanguage(value: string): boolean {
   return /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/.test(value)
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+function getVoicesEndpoint(upstreamUrl: string): string {
+  const url = new URL(upstreamUrl)
+  url.pathname = '/v1/audio/voices'
+  url.search = ''
+  return url.toString()
+}
+
+export async function GET() {
+  const upstreamUrl =
+    process.env.KOKORO_FASTAPI_TTS_ENDPOINT?.trim() ||
+    process.env.KOKORO_TTS_ENDPOINT?.trim() ||
+    process.env.KOKORO_TTS_URL?.trim() ||
+    DEFAULT_KOKORO_URL
+  const apiKey = process.env.KOKORO_TTS_API_KEY?.trim()
+
+  try {
+    const upstream = await fetch(getVoicesEndpoint(upstreamUrl), {
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      signal: AbortSignal.timeout(30_000),
+    })
+
+    if (!upstream.ok) {
+      console.error(`[tts] Kokoro-FastAPI voices returned HTTP ${upstream.status}`)
+      return NextResponse.json(
+        { error: `Não foi possível carregar as vozes Kokoro (HTTP ${upstream.status}).` },
+        { status: 502 },
+      )
+    }
+
+    const payload: unknown = await upstream.json()
+    const entries = Array.isArray(payload)
+      ? payload
+      : isRecord(payload) && Array.isArray(payload.voices)
+        ? payload.voices
+        : null
+    const voices = entries
+      ?.filter(isRecord)
+      .flatMap((entry) => {
+        const id = typeof entry.id === 'string' ? entry.id : ''
+        if (!isValidVoice(id)) return []
+        const name = typeof entry.name === 'string' ? entry.name : id
+        return [{ id, name }]
+      })
+
+    if (!voices?.length) {
+      console.error('[tts] Kokoro-FastAPI returned an invalid voice catalog')
+      return NextResponse.json(
+        { error: 'O catálogo de vozes Kokoro está vazio ou inválido.' },
+        { status: 502 },
+      )
+    }
+
+    return NextResponse.json(voices, {
+      headers: { 'Cache-Control': 'no-store' },
+    })
+  } catch (error) {
+    console.error('[tts] Failed to load Kokoro voice catalog', error)
+    return NextResponse.json(
+      { error: 'Não foi possível carregar as vozes Kokoro.' },
+      { status: 502 },
+    )
+  }
+}
+
 export async function POST(req: NextRequest) {
   let body: Record<string, unknown>
   try {
@@ -23,14 +92,15 @@ export async function POST(req: NextRequest) {
 
   const text =
     typeof body.text === 'string' ? body.text.trim().slice(0, MAX_TEXT_LENGTH) : ''
-  const voice =
+  const requestedVoice =
     typeof body.voice === 'string' && body.voice.trim()
       ? body.voice.trim()
-      : 'af_heart'
+      : null
   const language =
     typeof body.language === 'string' && body.language.trim()
       ? body.language.trim()
       : 'en-US'
+  const voice = requestedVoice ?? defaultKokoroVoiceForLanguage(language) ?? ''
   const provider =
     body.provider === undefined ? KOKORO_FASTAPI_PROVIDER : body.provider
 
@@ -41,7 +111,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Provedor TTS inválido.' }, { status: 400 })
   }
   if (!isValidVoice(voice)) {
-    return NextResponse.json({ error: 'Voz inválida.' }, { status: 400 })
+    return NextResponse.json(
+      { error: 'Voz inválida ou não disponível para este idioma.' },
+      { status: 400 },
+    )
   }
   if (!isValidLanguage(language)) {
     return NextResponse.json({ error: 'Idioma inválido.' }, { status: 400 })
