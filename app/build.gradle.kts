@@ -16,6 +16,34 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
+
+        val envTtsUrl = System.getenv("CHISPA_TTS_URL")
+            ?.trim()
+            ?.trim('"', '\'')
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val fileTtsUrl = listOf(
+            rootProject.file(".env"),
+            rootProject.file(".env.example"),
+        ).firstNotNullOfOrNull { envFile ->
+            if (!envFile.isFile) null
+            else envFile.useLines { lines ->
+                lines.map { it.trim() }
+                    .firstOrNull { it.startsWith("CHISPA_TTS_URL=") }
+                    ?.substringAfter("=")
+                    ?.trim()
+                    ?.trim('"', '\'')
+                    ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            }
+        }
+        val resolvedChispaTtsUrl = envTtsUrl
+            ?: fileTtsUrl
+            ?: "https://web-tau-seven-t7yuo47lw8.vercel.app/api/tts"
+
+        buildConfigField(
+            "String",
+            "CHISPA_TTS_URL",
+            "\"${resolvedChispaTtsUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
     }
 
     signingConfigs {
@@ -59,6 +87,8 @@ secrets {
     // Placeholder defaults live in .env.example (committed without real keys).
     propertiesFileName = ".env"
     defaultPropertiesFileName = ".env.example"
+    // Handled explicitly in defaultConfig so an empty entry in .env doesn't emit invalid Java syntax.
+    ignoreList.add("CHISPA_TTS_URL")
 }
 
 dependencies {

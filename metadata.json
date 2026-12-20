@@ -1,8 +1,6 @@
 {
-  "name": "Remix freelingo 725 arquvios correto",
-  "description": "Imported from GitHub: maxteel122343/freelingo",
+  "name": "Chispa",
+  "description": "Voice-first AI language tutor with spaced-repetition flashcards, grammar practice, games, 50 situations, and optional Supabase sync.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": []
 }
