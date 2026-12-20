@@ -1,0 +1,20 @@
+@import "tailwindcss";
+
+:root {
+  --chispa-cream: #fff8f1;
+  --chispa-white: #ffffff;
+  --chispa-border: #eadfce;
+  --chispa-orange: #f97316;
+  --chispa-orange-dark: #c2410c;
+  --chispa-orange-soft: #ffedd5;
+  --ink-primary: #1f2937;
+  --ink-secondary: #4b5563;
+  --ink-muted: #6b7280;
+}
+
+html,
+body {
+  background-color: var(--chispa-cream);
+  color: var(--ink-primary);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}

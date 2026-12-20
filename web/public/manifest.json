@@ -1,0 +1,11 @@
+{
+  "name": "Chispa — Tutor de Idiomas",
+  "short_name": "Chispa",
+  "description": "Tutor de idiomas com correção, roast calibrado e desafio usando Qwen + Supabase.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFF8F1",
+  "theme_color": "#F97316",
+  "lang": "pt-BR",
+  "orientation": "portrait"
+}
