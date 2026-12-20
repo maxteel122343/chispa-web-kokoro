@@ -18,7 +18,7 @@ import java.util.UUID
 /**
  * Coordinates Android SpeechRecognizer (STT) and TextToSpeech (TTS) with
  * explicit BCP-47 language selection, optional continuous hands-free mode
- * (auto-submit after ~1.8s silence), and instant barge-in interruption.
+ * (auto-submit after 1.2s silence), and instant barge-in interruption.
  */
 class VoiceController(
     context: Context,
@@ -35,6 +35,8 @@ class VoiceController(
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private val kokoroTtsPlayer = KokoroTtsPlayer(appContext, BuildConfig.CHISPA_TTS_URL)
+    private var activeNativeUtteranceId: String? = null
+    private var activeNativeCompletion: ((Throwable?) -> Unit)? = null
     private var ttsReady = false
     private var isListening = false
     private var isContinuousSession = false
@@ -67,12 +69,21 @@ class VoiceController(
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        mainHandler.post { onSpeakingChanged(false) }
+                        mainHandler.post {
+                            onSpeakingChanged(false)
+                            finishNativeUtterance(utteranceId, null)
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        mainHandler.post { onSpeakingChanged(false) }
+                        mainHandler.post {
+                            onSpeakingChanged(false)
+                            finishNativeUtterance(
+                                utteranceId,
+                                IllegalStateException("Android TextToSpeech failed"),
+                            )
+                        }
                     }
                 })
             }
@@ -122,7 +133,7 @@ class VoiceController(
                         )
                         putExtra(
                             RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                            1500L,
+                            CONTINUOUS_SILENCE_MS - 300L,
                         )
                     }
                 }
@@ -171,11 +182,17 @@ class VoiceController(
 
     suspend fun fetchKokoroVoices(): List<KokoroVoice> = kokoroTtsPlayer.fetchVoices()
 
-    fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
+    fun speak(
+        text: String,
+        bcp47Language: String,
+        kokoroVoiceId: String?,
+        onComplete: (Throwable?) -> Unit = {},
+    ) {
         mainHandler.post {
             stopSpeakingInternal()
             if (text.isBlank()) {
                 onSpeakingChanged(false)
+                onComplete(null)
                 return@post
             }
             val canUseKokoro = BuildConfig.CHISPA_TTS_URL
@@ -183,12 +200,15 @@ class VoiceController(
                 .let { it.startsWith("http://") || it.startsWith("https://") } &&
                 !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
             if (useKokoroFastApi() && !canUseKokoro) {
+                val error = IllegalStateException("Kokoro-FastAPI URL is not configured")
                 onError("Kokoro-FastAPI URL is not configured. Choose Voz do sistema to speak offline.")
+                onComplete(error)
                 return@post
             }
             if (useKokoroFastApi()) {
                 if (kokoroVoiceId.isNullOrBlank()) {
                     onError("No Kokoro voice is selected for this language. Choose a voice or use Voz do sistema.")
+                    onComplete(IllegalStateException("No Kokoro voice selected"))
                     return@post
                 }
                 kokoroTtsPlayer.speak(
@@ -196,21 +216,30 @@ class VoiceController(
                     voice = kokoroVoiceId,
                     language = bcp47Language,
                     onStarted = { onSpeakingChanged(true) },
-                    onFinished = { onSpeakingChanged(false) },
+                    onFinished = {
+                        onSpeakingChanged(false)
+                        onComplete(null)
+                    },
                     onFailed = { error ->
                         Log.w(TAG, "Kokoro-FastAPI failed; automatic fallback is disabled", error)
                         onError("Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline.")
+                        onComplete(error)
                     },
                 )
             } else {
-                speakNative(text, bcp47Language)
+                speakNative(text, bcp47Language, onComplete)
             }
         }
     }
 
-    private fun speakNative(text: String, bcp47Language: String) {
+    private fun speakNative(
+        text: String,
+        bcp47Language: String,
+        onComplete: (Throwable?) -> Unit,
+    ) {
         if (!ttsReady) {
             onSpeakingChanged(false)
+            onComplete(IllegalStateException("Android TextToSpeech isn't ready"))
             return
         }
         try {
@@ -222,16 +251,36 @@ class VoiceController(
             tts?.setSpeechRate(0.98f)
             tts?.setPitch(1.04f)
             val utteranceId = UUID.randomUUID().toString()
+            activeNativeUtteranceId = utteranceId
+            activeNativeCompletion = onComplete
             onSpeakingChanged(true)
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (result == TextToSpeech.ERROR) {
+                onSpeakingChanged(false)
+                finishNativeUtterance(
+                    utteranceId,
+                    IllegalStateException("Android TextToSpeech rejected the utterance"),
+                )
+            }
         } catch (error: Exception) {
             Log.w(TAG, "Android TTS failed", error)
             onSpeakingChanged(false)
+            onComplete(error)
         }
+    }
+
+    private fun finishNativeUtterance(utteranceId: String?, error: Throwable?) {
+        if (utteranceId == null || utteranceId != activeNativeUtteranceId) return
+        val completion = activeNativeCompletion
+        activeNativeUtteranceId = null
+        activeNativeCompletion = null
+        completion?.invoke(error)
     }
 
     private fun stopSpeakingInternal() {
         kokoroTtsPlayer.stop()
+        activeNativeUtteranceId = null
+        activeNativeCompletion = null
         try {
             tts?.stop()
         } catch (_: Throwable) {
@@ -364,6 +413,6 @@ class VoiceController(
 
     companion object {
         private const val TAG = "VoiceController"
-        const val CONTINUOUS_SILENCE_MS = 1800L
+        const val CONTINUOUS_SILENCE_MS = 1200L
     }
 }

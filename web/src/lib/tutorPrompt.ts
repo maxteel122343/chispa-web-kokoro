@@ -10,6 +10,13 @@ export const QWEN_BASE_URL = 'https://api.uncensoredllm.ai/v1'
 export const QWEN_MODEL = 'qwen4-35b-a3b-uncensored'
 export const QWEN_CHAT_ENDPOINT = `${QWEN_BASE_URL}/chat/completions`
 
+export interface CompletedTutorSection {
+  key: 'correction' | 'roast' | 'challenge'
+  text: string
+}
+
+const SECTION_MARKER_RE =
+  /\[(CORRE(?:ÇÃO|CAO|CTION)|ROAST|DESAFIO|CHALLENGE)]\s*:?\s*/gi
 const CORRECTION_RE =
   /\[CORRE(?:ÇÃO|CAO|CTION)]\s*:?\s*([\s\S]*?)(?=\s*\[(?:ROAST|DESAFIO|CHALLENGE)]|$)/i
 const ROAST_RE =
@@ -33,7 +40,7 @@ export function buildSystemPrompt(params: {
         ? 'Surgical — sharp, direct, candid coaching focused on precision and fluency.'
         : 'Spicy — witty banter, crisp honesty, playful sarcasm aimed at habits (never personal insults).'
 
-  const recentMemories = params.memories.slice(0, 10)
+  const recentMemories = params.memories.slice(0, 5)
   const memoriesSection =
     recentMemories.length > 0
       ? `Relevant tutor memories from previous sessions:\n${recentMemories
@@ -53,13 +60,41 @@ export function buildSystemPrompt(params: {
     memoriesSection,
     '',
     'Instructions:',
-    '- Give concise, natural coaching suitable to be read aloud by text-to-speech.',
+    '- Keep each section to 1–2 short sentences, natural and suitable for text-to-speech.',
     `- Use ${params.nativeLanguageCode} when clarifying subtle grammar errors, and keep examples/challenges focused on ${targetLang.name}.`,
     '- You MUST respond using EXACTLY these three sections in order, with no extra preamble or closing text:',
     '[CORREÇÃO] Concise correction of the learner phrasing/grammar and a natural rewrite.',
     '[ROAST] Witty roast calibrated to the roast intensity and CEFR level.',
     '[DESAFIO] One clear next speaking challenge or prompt to answer right away.',
   ].join('\n')
+}
+
+export function extractCompletedTutorSections(
+  rawContent: string,
+  isFinal = false,
+): CompletedTutorSection[] {
+  const markers = [...rawContent.matchAll(SECTION_MARKER_RE)]
+  if (markers.length === 0) {
+    return isFinal && rawContent.trim()
+      ? [{ key: 'correction', text: rawContent.trim() }]
+      : []
+  }
+
+  return markers.flatMap((marker, index) => {
+    const nextMarker = markers[index + 1]
+    if (!nextMarker && !isFinal) return []
+
+    const start = (marker.index ?? 0) + marker[0].length
+    const end = nextMarker?.index ?? rawContent.length
+    const text = rawContent.slice(start, end).trim()
+    if (!text) return []
+
+    const label = marker[1].toUpperCase()
+    const key: CompletedTutorSection['key'] =
+      label.startsWith('CORRE') ? 'correction' :
+      label === 'ROAST' ? 'roast' : 'challenge'
+    return [{ key, text }]
+  })
 }
 
 export function parseTutorReply(rawContent: string, userText: string): TutorReply {

@@ -68,6 +68,7 @@ fun ChatScreen(
     selectedChatId: Long?,
     messages: List<MessageEntity>,
     isSending: Boolean,
+    streamingReply: String,
     onSelectConversation: (Long?) -> Unit,
     onNewChat: () -> Unit,
     onDeleteConversation: (Long) -> Unit,
@@ -80,9 +81,10 @@ fun ChatScreen(
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, streamingReply.length / 40, isSending) {
+        val lastItemIndex = listState.layoutInfo.totalItemsCount - 1
+        if (lastItemIndex >= 0) {
+            listState.animateScrollToItem(lastItemIndex)
         }
     }
 
@@ -209,6 +211,9 @@ fun ChatScreen(
                             text = "Write a sentence in ${language.name} below. Chispa replies with Correction, Roast, and Next Challenge.",
                             style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
                         )
+                        if (isSending) {
+                            StreamingTutorReply(streamingReply)
+                        }
                     }
                 }
             } else {
@@ -296,6 +301,11 @@ fun ChatScreen(
                             }
                         }
                     }
+                    if (isSending) {
+                        item(key = "streaming-tutor-reply") {
+                            StreamingTutorReply(streamingReply)
+                        }
+                    }
                 }
             }
 
@@ -352,6 +362,32 @@ fun ChatScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingTutorReply(text: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = ChispaWhite,
+        border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.4f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = if (text.isBlank()) "Chispa is thinking…" else "Chispa is replying…",
+                style = MaterialTheme.typography.labelLarge.copy(color = SparkOrangeDark),
+            )
+            if (text.isNotBlank()) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
+                )
             }
         }
     }

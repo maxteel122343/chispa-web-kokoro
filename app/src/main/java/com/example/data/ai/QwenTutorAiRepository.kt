@@ -17,12 +17,15 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -63,6 +66,7 @@ class QwenTutorAiRepository(
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext?,
+        onStreamUpdate: (String, Boolean) -> Unit,
     ): TutorReply {
         if (!isApiKeyConfigured(apiKey)) {
             return fallbackRepository.replyToMessage(
@@ -74,6 +78,7 @@ class QwenTutorAiRepository(
                 activeSituation = activeSituation,
                 memories = memories,
                 grammarContext = grammarContext,
+                onStreamUpdate = onStreamUpdate,
             )
         }
 
@@ -87,7 +92,7 @@ class QwenTutorAiRepository(
             grammarContext = grammarContext,
         )
 
-        val rawContent = requestChatCompletion(
+        val rawContent = requestStreamingChatCompletion(
             messages = listOf(
                 ChatMessage(role = "system", content = systemPrompt),
                 ChatMessage(role = "user", content = userText.trim()),
@@ -97,6 +102,7 @@ class QwenTutorAiRepository(
                 RoastIntensity.SPICY -> 0.85
                 RoastIntensity.SURGICAL -> 0.65
             },
+            onStreamUpdate = onStreamUpdate,
         )
 
         if (rawContent.isNullOrBlank()) {
@@ -109,6 +115,7 @@ class QwenTutorAiRepository(
                 activeSituation = activeSituation,
                 memories = memories,
                 grammarContext = grammarContext,
+                onStreamUpdate = onStreamUpdate,
             )
         }
 
@@ -212,6 +219,68 @@ class QwenTutorAiRepository(
             )
     }
 
+    private suspend fun requestStreamingChatCompletion(
+        messages: List<ChatMessage>,
+        temperature: Double,
+        onStreamUpdate: (String, Boolean) -> Unit,
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            httpClient.preparePost(CHAT_COMPLETIONS_ENDPOINT) {
+                header(HttpHeaders.Authorization, "Bearer ${apiKey.trim()}")
+                contentType(ContentType.Application.Json)
+                setBody(
+                    StreamingChatCompletionRequest(
+                        model = MODEL,
+                        messages = messages,
+                        temperature = temperature,
+                    ),
+                )
+            }.execute { response ->
+                if (!response.status.isSuccess()) {
+                    Log.w(
+                        TAG,
+                        "Qwen streaming API returned HTTP ${response.status.value}; falling back to placeholder.",
+                    )
+                    return@execute null
+                }
+
+                val rawContent = StringBuilder()
+                val channel = response.bodyAsChannel()
+                while (true) {
+                    val line = channel.readUTF8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val data = line.substringAfter("data:").trim()
+                    if (data.isEmpty()) continue
+                    if (data == "[DONE]") break
+
+                    val event = json.decodeFromString<ChatCompletionStreamResponse>(data)
+                    val delta = event.choices.firstOrNull()?.delta?.content
+                    if (!delta.isNullOrEmpty()) {
+                        rawContent.append(delta)
+                        onStreamUpdate(rawContent.toString(), false)
+                    }
+                }
+
+                val completed = rawContent.toString()
+                if (completed.isBlank()) {
+                    Log.w(TAG, "Qwen streaming API returned no content; falling back to placeholder.")
+                    null
+                } else {
+                    onStreamUpdate(completed, true)
+                    completed
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ex: Exception) {
+            Log.w(
+                TAG,
+                "Qwen streaming request failed (${ex::class.simpleName}); falling back to placeholder.",
+            )
+            null
+        }
+    }
+
     private suspend fun requestChatCompletion(
         messages: List<ChatMessage>,
         temperature: Double,
@@ -262,7 +331,7 @@ class QwenTutorAiRepository(
 
         // Matches the default placeholder in .env.example.
         private const val PLACEHOLDER_API_KEY = "QWEN_API_KEY_DEFAULT_VALUE"
-        private const val MAX_MEMORIES_IN_PROMPT = 10
+        private const val MAX_MEMORIES_IN_PROMPT = 5
 
         private val json = Json {
             ignoreUnknownKeys = true
@@ -376,7 +445,7 @@ class QwenTutorAiRepository(
                 $memoriesSection
 
                 Instructions:
-                - Give concise, punchy coaching suitable to be read aloud by text-to-speech.
+                - Keep each section to 1–2 short sentences, natural and suitable for text-to-speech.
                 - Use $nativeLabel when clarifying subtle grammar errors, and keep examples/challenges focused on ${targetLang.name}.
                 - Never skip the roast or the challenge; make the learner smile while actually improving.
                 - You MUST respond using EXACTLY these three sections in order, with no extra preamble or closing text:
@@ -471,6 +540,15 @@ private data class ChatCompletionRequest(
 )
 
 @Serializable
+private data class StreamingChatCompletionRequest(
+    val model: String,
+    val messages: List<ChatMessage>,
+    val temperature: Double,
+    val stream: Boolean = true,
+    @SerialName("max_tokens") val maxTokens: Int = 280,
+)
+
+@Serializable
 private data class ChatMessage(
     val role: String,
     val content: String,
@@ -484,6 +562,21 @@ private data class ChatCompletionResponse(
 @Serializable
 private data class ChatChoice(
     val message: ChatMessage? = null,
+)
+
+@Serializable
+private data class ChatCompletionStreamResponse(
+    val choices: List<ChatStreamChoice> = emptyList(),
+)
+
+@Serializable
+private data class ChatStreamChoice(
+    val delta: ChatDelta? = null,
+)
+
+@Serializable
+private data class ChatDelta(
+    val content: String? = null,
 )
 
 @Serializable

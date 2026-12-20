@@ -7,7 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ai.LocalPlaceholderTutorAiRepository
 import com.example.data.ai.QwenTutorAiRepository
 import com.example.data.ai.TutorAiRepository
-import java.io.Closeable
+import com.example.data.ai.extractCompletedTutorSections
 import com.example.data.local.ChispaDatabase
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
@@ -31,6 +31,7 @@ import com.example.data.model.MemoryCategory
 import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
+import com.example.data.model.TutorReply
 import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
 import com.example.data.remote.AuthUiState
@@ -52,8 +53,11 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.Closeable
+import java.util.ArrayDeque
 
 private const val TAG = "ChispaViewModel"
+private const val CONTINUOUS_RESTART_DELAY_MS = 180L
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChispaViewModel(application: Application) : AndroidViewModel(application) {
@@ -154,6 +158,9 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     private val _voiceState = MutableStateFlow(VoiceInteractionState())
     val voiceState: StateFlow<VoiceInteractionState> = _voiceState.asStateFlow()
 
+    private val _streamingTutorText = MutableStateFlow("")
+    val streamingTutorText: StateFlow<String> = _streamingTutorText.asStateFlow()
+
     private val _kokoroVoices = MutableStateFlow<List<KokoroVoice>>(emptyList())
     val kokoroVoices: StateFlow<List<KokoroVoice>> = _kokoroVoices.asStateFlow()
 
@@ -185,9 +192,23 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     val authInfo: StateFlow<String?> = _authInfo.asStateFlow()
 
     private var voiceConversationId: Long? = null
+    private var voiceTutorJob: Job? = null
+    @Volatile
+    private var voiceTutorRequestId = 0L
     private var continuousRestartJob: Job? = null
-    private var pendingContinuousRestart = false
     private var isVoiceScreenActive = true
+    private val progressiveSpeechLock = Any()
+    private val progressiveSpeechQueue = ArrayDeque<Pair<String, String>>()
+    private var progressiveSectionCount = 0
+    private var progressiveSpeechActive = false
+    @Volatile
+    private var progressiveSpeechFailed = false
+    @Volatile
+    private var progressiveAutoSpeak = false
+    @Volatile
+    private var tutorStreamOpen = false
+    private var tutorStreamFinalized = false
+    private var restartAfterTutorStream = false
 
     private val voiceController = VoiceController(
         context = application,
@@ -214,20 +235,18 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
             _voiceState.update { current ->
                 if (speaking) {
                     current.copy(phase = VoicePhase.SPEAKING)
+                } else if (tutorStreamOpen || progressiveSpeechActive) {
+                    current.copy(phase = VoicePhase.THINKING)
                 } else if (current.phase == VoicePhase.SPEAKING) {
                     current.copy(phase = VoicePhase.IDLE)
                 } else {
                     current
                 }
             }
-            if (!speaking && pendingContinuousRestart && preferences.value.conversationModeEnabled && isVoiceScreenActive) {
-                pendingContinuousRestart = false
-                scheduleContinuousRestart(delayMs = 350L)
-            }
         },
         onSilenceTimeout = {
             if (preferences.value.conversationModeEnabled && isVoiceScreenActive) {
-                scheduleContinuousRestart(delayMs = 250L)
+                scheduleContinuousRestart(delayMs = CONTINUOUS_RESTART_DELAY_MS)
             } else {
                 _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
             }
@@ -299,10 +318,203 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun beginTutorStream(autoSpeak: Boolean, restartContinuous: Boolean) {
+        synchronized(progressiveSpeechLock) {
+            progressiveSpeechQueue.clear()
+            progressiveSectionCount = 0
+        }
+        progressiveSpeechActive = false
+        progressiveSpeechFailed = false
+        progressiveAutoSpeak = autoSpeak
+        tutorStreamOpen = true
+        tutorStreamFinalized = false
+        restartAfterTutorStream = restartContinuous
+        _streamingTutorText.value = ""
+        voiceController.stopSpeaking()
+    }
+
+    private fun receiveTutorStreamUpdate(
+        rawContent: String,
+        isFinal: Boolean,
+        languageCode: String,
+    ) {
+        _streamingTutorText.value = rawContent
+        _voiceState.update { current ->
+            current.copy(
+                phase = when (current.phase) {
+                    VoicePhase.LISTENING -> VoicePhase.LISTENING
+                    VoicePhase.SPEAKING -> VoicePhase.SPEAKING
+                    else -> VoicePhase.THINKING
+                },
+                partialTutorResponse = rawContent,
+            )
+        }
+
+        var addedSection = false
+        synchronized(progressiveSpeechLock) {
+            if (!progressiveSpeechFailed) {
+                val sections = extractCompletedTutorSections(rawContent, isFinal)
+                while (progressiveSectionCount < sections.size) {
+                    progressiveSpeechQueue.addLast(
+                        sections[progressiveSectionCount].text to languageCode,
+                    )
+                    progressiveSectionCount += 1
+                    addedSection = true
+                }
+            }
+        }
+        if (addedSection && progressiveAutoSpeak) {
+            viewModelScope.launch { playNextProgressiveSection() }
+        }
+    }
+
+    private fun finishTutorStream(
+        reply: TutorReply,
+        languageCode: String,
+        autoSpeak: Boolean,
+        restartContinuous: Boolean,
+    ) {
+        tutorStreamOpen = false
+        tutorStreamFinalized = true
+        progressiveAutoSpeak = autoSpeak
+        restartAfterTutorStream = restartContinuous
+        _streamingTutorText.value = ""
+        _voiceState.update {
+            it.copy(
+                phase = when {
+                    progressiveSpeechActive -> VoicePhase.SPEAKING
+                    it.phase == VoicePhase.LISTENING && progressiveSpeechFailed -> VoicePhase.LISTENING
+                    else -> VoicePhase.IDLE
+                },
+                partialTutorResponse = "",
+                lastReply = reply,
+                audioLevel = 0f,
+            )
+        }
+
+        if (autoSpeak) {
+            val streamedSections = synchronized(progressiveSpeechLock) {
+                progressiveSectionCount
+            }
+            if (reply.isPlaceholder) {
+                synchronized(progressiveSpeechLock) {
+                    listOf(reply.correction, reply.roast, reply.nextChallenge)
+                        .drop(streamedSections)
+                        .filter { it.isNotBlank() }
+                        .forEach { progressiveSpeechQueue.addLast(it to languageCode) }
+                }
+            }
+            playNextProgressiveSection()
+        }
+        finishProgressiveSpeechIfReady()
+    }
+
+    private fun playNextProgressiveSection() {
+        if (!progressiveAutoSpeak || progressiveSpeechActive || progressiveSpeechFailed) return
+        val next = synchronized(progressiveSpeechLock) {
+            if (progressiveSpeechQueue.isEmpty()) null else progressiveSpeechQueue.removeFirst()
+        }
+        if (next == null) {
+            finishProgressiveSpeechIfReady()
+            return
+        }
+
+        progressiveSpeechActive = true
+        val (text, languageCode) = next
+        val bcp47 = SupportedLanguages.byCode(languageCode).bcp47
+        val voiceId = preferences.value.kokoroVoiceIds[languageCode]
+            ?: KokoroVoiceCatalog.recommendedVoice(languageCode)
+        voiceController.speak(text, bcp47, voiceId) { error ->
+            progressiveSpeechActive = false
+            if (error != null) {
+                progressiveSpeechFailed = true
+                synchronized(progressiveSpeechLock) {
+                    progressiveSpeechQueue.clear()
+                }
+            }
+            if (!progressiveSpeechFailed) {
+                playNextProgressiveSection()
+            } else {
+                finishProgressiveSpeechIfReady()
+            }
+        }
+    }
+
+    private fun finishProgressiveSpeechIfReady() {
+        if (!tutorStreamFinalized || progressiveSpeechActive) return
+        val hasQueuedSections = synchronized(progressiveSpeechLock) {
+            progressiveSpeechQueue.isNotEmpty()
+        }
+        if (hasQueuedSections) {
+            playNextProgressiveSection()
+            return
+        }
+
+        _voiceState.update {
+            if (it.phase == VoicePhase.THINKING || it.phase == VoicePhase.SPEAKING) {
+                it.copy(phase = VoicePhase.IDLE)
+            } else {
+                it
+            }
+        }
+        if (restartAfterTutorStream &&
+            preferences.value.conversationModeEnabled &&
+            isVoiceScreenActive
+        ) {
+            restartAfterTutorStream = false
+            scheduleContinuousRestart(delayMs = CONTINUOUS_RESTART_DELAY_MS)
+        }
+    }
+
+    private fun cancelProgressiveSpeech() {
+        synchronized(progressiveSpeechLock) {
+            progressiveSpeechQueue.clear()
+        }
+        progressiveSpeechFailed = true
+        progressiveSpeechActive = false
+        restartAfterTutorStream = false
+    }
+
+    private fun cancelVoiceTutorRequest() {
+        val activeJob = voiceTutorJob?.takeIf { it.isActive } ?: return
+        voiceTutorRequestId += 1
+        activeJob.cancel()
+        voiceTutorJob = null
+        if (tutorStreamOpen) {
+            tutorStreamOpen = false
+            _streamingTutorText.value = ""
+            _voiceState.update {
+                it.copy(
+                    phase = if (it.phase == VoicePhase.THINKING) VoicePhase.IDLE else it.phase,
+                    partialTutorResponse = "",
+                )
+            }
+        }
+    }
+
+    private fun failTutorStream(message: String) {
+        tutorStreamOpen = false
+        tutorStreamFinalized = true
+        progressiveAutoSpeak = false
+        restartAfterTutorStream = false
+        cancelProgressiveSpeech()
+        _streamingTutorText.value = ""
+        voiceController.stopSpeaking()
+        _voiceState.update {
+            it.copy(
+                phase = VoicePhase.IDLE,
+                partialTutorResponse = "",
+                audioLevel = 0f,
+                errorMessage = message,
+            )
+        }
+    }
+
     fun setVoiceScreenActive(active: Boolean) {
         isVoiceScreenActive = active
         if (!active) {
-            pendingContinuousRestart = false
+            cancelVoiceTutorRequest()
+            cancelProgressiveSpeech()
             continuousRestartJob?.cancel()
             if (_voiceState.value.phase == VoicePhase.LISTENING) {
                 voiceController.cancelListening()
@@ -320,7 +532,8 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                     startVoiceListening()
                 }
             } else {
-                pendingContinuousRestart = false
+                cancelVoiceTutorRequest()
+                cancelProgressiveSpeech()
                 continuousRestartJob?.cancel()
                 voiceController.cancelListening()
                 _voiceState.update {
@@ -336,7 +549,8 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startVoiceListening() {
         continuousRestartJob?.cancel()
-        pendingContinuousRestart = false
+        cancelVoiceTutorRequest()
+        cancelProgressiveSpeech()
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         val bcp47 = SupportedLanguages.byCode(code).bcp47
         val continuous = preferences.value.conversationModeEnabled
@@ -354,10 +568,11 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopVoiceListening() {
         continuousRestartJob?.cancel()
-        pendingContinuousRestart = false
         if (preferences.value.conversationModeEnabled) {
+            cancelProgressiveSpeech()
             voiceController.cancelListening()
         } else {
+            cancelProgressiveSpeech()
             voiceController.stopListening()
         }
         _voiceState.update { current ->
@@ -377,7 +592,11 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         val situation = _voiceState.value.activeSituation
         val grammarContext = _voiceState.value.activeGrammarContext
         val keepLooping = preferences.value.conversationModeEnabled && isVoiceScreenActive
-        viewModelScope.launch {
+        val autoSpeak = preferences.value.autoSpeakEnabled
+        cancelVoiceTutorRequest()
+        val requestId = voiceTutorRequestId
+        voiceTutorJob = viewModelScope.launch {
+            beginTutorStream(autoSpeak, keepLooping)
             _voiceState.update {
                 it.copy(
                     phase = VoicePhase.THINKING,
@@ -386,27 +605,35 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                     errorMessage = null,
                 )
             }
-            val (convId, reply) = repository.sendTutorTurn(
-                conversationId = voiceConversationId,
-                languageCode = code,
-                userText = clean,
-                source = "voice",
-                situation = situation,
-                grammarContext = grammarContext,
-            )
-            voiceConversationId = convId
-            _voiceState.update {
-                it.copy(
-                    phase = VoicePhase.IDLE,
-                    lastReply = reply,
-                    audioLevel = 0f,
+            try {
+                val (convId, reply) = repository.sendTutorTurn(
+                    conversationId = voiceConversationId,
+                    languageCode = code,
+                    userText = clean,
+                    source = "voice",
+                    situation = situation,
+                    grammarContext = grammarContext,
+                    onStreamUpdate = { rawContent, isFinal ->
+                        if (requestId == voiceTutorRequestId) {
+                            receiveTutorStreamUpdate(rawContent, isFinal, code)
+                        }
+                    },
                 )
-            }
-            if (preferences.value.autoSpeakEnabled) {
-                pendingContinuousRestart = keepLooping
-                speakText(reply.spokenText, code)
-            } else if (keepLooping) {
-                scheduleContinuousRestart(delayMs = 350L)
+                if (requestId == voiceTutorRequestId) {
+                    voiceConversationId = convId
+                    finishTutorStream(reply, code, autoSpeak, keepLooping)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(TAG, "Failed to process voice tutor response", error)
+                if (requestId == voiceTutorRequestId) {
+                    failTutorStream(error.message ?: "Não foi possível concluir a resposta.")
+                }
+            } finally {
+                if (requestId == voiceTutorRequestId) {
+                    voiceTutorJob = null
+                }
             }
         }
     }
@@ -490,6 +717,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopSpeaking() {
+        cancelProgressiveSpeech()
         voiceController.stopSpeaking()
     }
 
@@ -516,8 +744,10 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         val clean = text.trim()
         if (clean.isEmpty()) return
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        val autoSpeak = preferences.value.autoSpeakEnabled
         viewModelScope.launch {
             _isChatSending.value = true
+            beginTutorStream(autoSpeak, restartContinuous = false)
             try {
                 val (convId, reply) = repository.sendTutorTurn(
                     conversationId = _selectedChatId.value,
@@ -525,11 +755,18 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                     userText = clean,
                     source = "chat",
                     situation = null,
+                    onStreamUpdate = { rawContent, isFinal ->
+                        receiveTutorStreamUpdate(rawContent, isFinal, code)
+                    },
                 )
                 _selectedChatId.value = convId
-                if (preferences.value.autoSpeakEnabled) {
-                    speakText(reply.spokenText, code)
-                }
+                finishTutorStream(reply, code, autoSpeak, restartContinuous = false)
+            } catch (error: CancellationException) {
+                failTutorStream("Resposta cancelada.")
+                throw error
+            } catch (error: Exception) {
+                Log.e(TAG, "Failed to process chat tutor response", error)
+                failTutorStream(error.message ?: "Não foi possível concluir a resposta.")
             } finally {
                 _isChatSending.value = false
             }
@@ -729,7 +966,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         continuousRestartJob?.cancel()
-        pendingContinuousRestart = false
         voiceController.release()
         (aiRepository as? Closeable)?.close()
         super.onCleared()

@@ -3,7 +3,6 @@ import { createClient } from '@supabase/supabase-js'
 import {
   buildPlaceholderReply,
   buildSystemPrompt,
-  parseTutorReply,
   QWEN_CHAT_ENDPOINT,
   QWEN_MODEL,
 } from '@/lib/tutorPrompt'
@@ -79,7 +78,7 @@ export async function POST(req: NextRequest) {
 
   const rawMemories = Array.isArray(body.memories) ? body.memories : []
   const memories: Pick<RemoteTutorMemory, 'category' | 'content'>[] = rawMemories
-    .slice(0, 10)
+    .slice(0, 5)
     .filter(
       (item): item is { category: RemoteTutorMemory['category']; content: string } =>
         Boolean(item) &&
@@ -120,6 +119,8 @@ export async function POST(req: NextRequest) {
       },
       body: JSON.stringify({
         model: QWEN_MODEL,
+        stream: true,
+        max_tokens: 280,
         temperature: roastIntensity === 'SPICY' ? 0.85 : roastIntensity === 'SURGICAL' ? 0.65 : 0.75,
         messages: [
           { role: 'system', content: systemPrompt },
@@ -130,6 +131,7 @@ export async function POST(req: NextRequest) {
     })
 
     if (!upstream.ok) {
+      console.error(`[chat] Qwen returned HTTP ${upstream.status}`)
       return NextResponse.json(
         buildPlaceholderReply({
           userText,
@@ -140,11 +142,8 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const data = (await upstream.json()) as {
-      choices?: { message?: { content?: string } }[]
-    }
-    const content = data.choices?.[0]?.message?.content?.trim()
-    if (!content) {
+    if (!upstream.body) {
+      console.error('[chat] Qwen returned an empty streaming response')
       return NextResponse.json(
         buildPlaceholderReply({
           userText,
@@ -155,8 +154,17 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    return NextResponse.json(parseTutorReply(content, userText))
-  } catch {
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      },
+    })
+  } catch (error) {
+    console.error('[chat] Qwen streaming request failed', error)
     return NextResponse.json(
       buildPlaceholderReply({
         userText,

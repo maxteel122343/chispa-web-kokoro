@@ -40,7 +40,11 @@ import {
 } from '@/lib/kokoroVoices'
 import type { KokoroVoiceOption } from '@/lib/kokoroVoices'
 import { getSupabaseBrowserClient, isSupabaseConfigured } from '@/lib/supabase'
-import { buildPlaceholderReply } from '@/lib/tutorPrompt'
+import {
+  buildPlaceholderReply,
+  extractCompletedTutorSections,
+  parseTutorReply,
+} from '@/lib/tutorPrompt'
 import {
   CEFR_LEVELS,
   CefrLevel,
@@ -175,6 +179,7 @@ export function ChispaWebApp() {
   const [sending, setSending] = useState(false)
   const [isListening, setIsListening] = useState(false)
   const [continuousVoice, setContinuousVoice] = useState(false)
+  const [streamingReplyText, setStreamingReplyText] = useState('')
   const [ttsVoiceMode, setTtsVoiceMode] = useState<TtsVoiceMode>('kokoro_fastapi')
   const [kokoroVoiceIds, setKokoroVoiceIds] = useState<Record<string, string>>({})
   const [kokoroVoices, setKokoroVoices] = useState<KokoroVoiceOption[]>([])
@@ -187,6 +192,13 @@ export function ChispaWebApp() {
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioUrlRef = useRef<string | null>(null)
   const ttsRequestRef = useRef(0)
+  const activeSpeechDoneRef = useRef<((success: boolean) => void) | null>(null)
+  const chatAbortControllerRef = useRef<AbortController | null>(null)
+  const speechQueueRef = useRef<{ text: string; languageCode: string }[]>([])
+  const speechQueueActiveRef = useRef(false)
+  const speechQueueResumeRef = useRef(false)
+  const speechQueueFailedRef = useRef(false)
+  const responseStreamingRef = useRef(false)
 
   const supabase = getSupabaseBrowserClient()
 
@@ -251,7 +263,7 @@ export function ChispaWebApp() {
           setKokoroVoicesError(null)
         }
       } catch (error) {
-        console.error('[tts] Failed to load Kokoro voices', error)
+        console.warn('[tts] Failed to load Kokoro voices', error)
         if (active) {
           setKokoroVoicesError(
             'Não foi possível carregar as vozes Kokoro. Verifique a conexão e recarregue a página.',
@@ -444,7 +456,7 @@ export function ChispaWebApp() {
     setSession(null)
   }
 
-  function stopSpeaking() {
+  function stopActiveSpeech() {
     ttsRequestRef.current += 1
     audioRef.current?.pause()
     audioRef.current = null
@@ -455,14 +467,32 @@ export function ChispaWebApp() {
     if (typeof window !== 'undefined') {
       window.speechSynthesis?.cancel()
     }
+    activeSpeechDoneRef.current?.(false)
+    activeSpeechDoneRef.current = null
   }
 
-  function speakWithWebSpeech(text: string, language: string, requestId: number) {
+  function stopSpeaking() {
+    chatAbortControllerRef.current?.abort()
+    speechQueueRef.current = []
+    speechQueueActiveRef.current = false
+    speechQueueResumeRef.current = false
+    speechQueueFailedRef.current = false
+    responseStreamingRef.current = false
+    stopActiveSpeech()
+  }
+
+  function speakWithWebSpeech(
+    text: string,
+    language: string,
+    requestId: number,
+    onComplete: (success: boolean) => void,
+  ) {
     if (
       typeof window === 'undefined' ||
       !('speechSynthesis' in window) ||
       ttsRequestRef.current !== requestId
     ) {
+      onComplete(false)
       return
     }
     window.speechSynthesis.cancel()
@@ -471,33 +501,58 @@ export function ChispaWebApp() {
     utter.lang = language || lang.bcp47
     utter.rate = 0.98
     utter.onend = () => {
+      onComplete(true)
       if (continuousVoice && ttsRequestRef.current === requestId) {
         startListening()
       }
     }
+    utter.onerror = () => onComplete(false)
     window.speechSynthesis.speak(utter)
   }
 
-  async function speakText(text: string) {
-    if (typeof window === 'undefined') return
+  async function speakText(
+    text: string,
+    options: {
+      languageCode?: string
+      resumeListening?: boolean
+      onComplete?: (success: boolean) => void
+    } = {},
+  ) {
+    if (typeof window === 'undefined') {
+      options.onComplete?.(false)
+      return
+    }
 
-    stopSpeaking()
+    stopActiveSpeech()
     setVoiceNotice(null)
     const requestId = ttsRequestRef.current
-    const language = getLanguageByCode(targetLang).bcp47
+    const languageCode = options.languageCode ?? targetLang
+    const resumeListening = options.resumeListening ?? true
+    const language = getLanguageByCode(languageCode).bcp47
+    let completed = false
+    const complete = (success: boolean) => {
+      if (completed) return
+      completed = true
+      if (activeSpeechDoneRef.current === complete) {
+        activeSpeechDoneRef.current = null
+      }
+      options.onComplete?.(success)
+    }
+    activeSpeechDoneRef.current = complete
 
     if (ttsVoiceMode === 'system') {
-      speakWithWebSpeech(text, language, requestId)
+      speakWithWebSpeech(text, language, requestId, complete)
       return
     }
 
     const voice =
-      kokoroVoiceIds[targetLang] ?? defaultKokoroVoiceForLanguage(targetLang)
+      kokoroVoiceIds[languageCode] ?? defaultKokoroVoiceForLanguage(languageCode)
     if (!voice) {
       setVoiceNotice(
-        `Kokoro não tem uma voz recomendada para ${getLanguageByCode(targetLang).name}. Escolha uma voz nas configurações ou selecione Voz do sistema.`,
+        `Kokoro não tem uma voz recomendada para ${getLanguageByCode(languageCode).name}. Escolha uma voz nas configurações ou selecione Voz do sistema.`,
       )
-      if (continuousVoice) startListening()
+      complete(false)
+      if (resumeListening && continuousVoice) startListening()
       return
     }
 
@@ -505,12 +560,13 @@ export function ChispaWebApp() {
     const handleKokoroFailure = (error: unknown) => {
       if (failureHandled || ttsRequestRef.current !== requestId) return
       failureHandled = true
-      console.error('[tts] Kokoro-FastAPI playback failed', error)
+      console.warn('[tts] Kokoro-FastAPI playback failed', error)
       const details = error instanceof Error ? ` (${error.message})` : ''
       setVoiceNotice(
         `Kokoro-FastAPI indisponível${details}. A voz do sistema não foi acionada automaticamente; selecione-a nas configurações.`,
       )
-      if (continuousVoice) {
+      complete(false)
+      if (resumeListening && continuousVoice) {
         startListening()
       }
     }
@@ -549,7 +605,8 @@ export function ChispaWebApp() {
         audioRef.current = null
         URL.revokeObjectURL(url)
         audioUrlRef.current = null
-        if (continuousVoice && ttsRequestRef.current === requestId) {
+        complete(true)
+        if (resumeListening && continuousVoice && ttsRequestRef.current === requestId) {
           startListening()
         }
       }
@@ -564,6 +621,47 @@ export function ChispaWebApp() {
     } catch (error) {
       handleKokoroFailure(error)
     }
+  }
+
+  function finishSpeechQueue() {
+    if (responseStreamingRef.current || speechQueueActiveRef.current) return
+    if (speechQueueRef.current.length > 0) {
+      playNextQueuedSection()
+      return
+    }
+    if (speechQueueResumeRef.current) {
+      speechQueueResumeRef.current = false
+      if (continuousVoice) startListening()
+    }
+  }
+
+  function playNextQueuedSection() {
+    if (speechQueueActiveRef.current || speechQueueFailedRef.current) return
+    const section = speechQueueRef.current.shift()
+    if (!section) {
+      finishSpeechQueue()
+      return
+    }
+
+    speechQueueActiveRef.current = true
+    speakText(section.text, {
+      languageCode: section.languageCode,
+      resumeListening: false,
+      onComplete: (success) => {
+        speechQueueActiveRef.current = false
+        if (!success) {
+          speechQueueFailedRef.current = true
+          speechQueueRef.current = []
+        }
+        finishSpeechQueue()
+      },
+    })
+  }
+
+  function enqueueTutorSection(text: string, languageCode: string) {
+    if (!text || speechQueueFailedRef.current) return
+    speechQueueRef.current.push({ text, languageCode })
+    playNextQueuedSection()
   }
 
   async function awardXp(xpDelta: number) {
@@ -589,11 +687,32 @@ export function ChispaWebApp() {
     }
   }
 
-  async function sendMessage(rawText: string) {
+  async function sendMessage(rawText: string, speakResponse = continuousVoice) {
     const clean = rawText.trim()
     if (!clean || sending) return
     setInputText('')
     setSending(true)
+    setStreamingReplyText('')
+    stopSpeaking()
+    const abortController = new AbortController()
+    chatAbortControllerRef.current = abortController
+    responseStreamingRef.current = true
+    const responseLanguage = targetLang
+    let completedSections = 0
+    let streamedContent = ''
+
+    const updateStreamedContent = (content: string, isFinal = false) => {
+      if (abortController.signal.aborted) return
+      streamedContent = content
+      setStreamingReplyText(content)
+      const sections = extractCompletedTutorSections(content, isFinal)
+      while (completedSections < sections.length) {
+        if (speakResponse) {
+          enqueueTutorSection(sections[completedSections].text, responseLanguage)
+        }
+        completedSections += 1
+      }
+    }
 
     const userTurn: ChatTurn = {
       id: `u-${Date.now()}`,
@@ -612,27 +731,100 @@ export function ChispaWebApp() {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers,
+        signal: abortController.signal,
         body: JSON.stringify({
           userText: clean,
           targetLanguageCode: targetLang,
           nativeLanguageCode: 'pt-BR',
           cefrLevel,
           roastIntensity,
-          memories: memories.slice(0, 10).map((m) => ({
+          memories: memories.slice(0, 5).map((m) => ({
             category: m.category,
             content: m.content,
           })),
         }),
       })
-      if (!res.ok) throw new Error('API error')
-      reply = (await res.json()) as TutorReply
-    } catch {
+      if (!res.ok) throw new Error(`API error (${res.status})`)
+
+      if (res.headers.get('content-type')?.includes('application/json')) {
+        reply = (await res.json()) as TutorReply
+      } else {
+        if (!res.body) throw new Error('A resposta de streaming veio vazia.')
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let pendingData: string[] = []
+        let receivedDone = false
+
+        const processEvent = () => {
+          if (pendingData.length === 0) return
+          const data = pendingData.join('\n')
+          pendingData = []
+          if (data === '[DONE]') {
+            receivedDone = true
+            return
+          }
+          const event = JSON.parse(data) as {
+            choices?: { delta?: { content?: string | null } }[]
+          }
+          const delta = event.choices?.[0]?.delta?.content
+          if (typeof delta === 'string' && delta) {
+            updateStreamedContent(`${streamedContent}${delta}`)
+          }
+        }
+
+        while (!receivedDone) {
+          const { value, done } = await reader.read()
+          buffer += decoder.decode(value, { stream: !done })
+          const lines = buffer.split(/\r?\n/)
+          buffer = lines.pop() ?? ''
+          for (const line of lines) {
+            if (line === '') {
+              processEvent()
+            } else if (line.startsWith('data:')) {
+              pendingData.push(line.slice(5).trimStart())
+            }
+          }
+          if (done) {
+            if (buffer.startsWith('data:')) {
+              pendingData.push(buffer.slice(5).trimStart())
+            }
+            processEvent()
+            break
+          }
+        }
+
+        if (!receivedDone || !streamedContent.trim()) {
+          throw new Error('A resposta de streaming do tutor foi interrompida.')
+        }
+        updateStreamedContent(streamedContent, true)
+        reply = parseTutorReply(streamedContent, clean)
+      }
+    } catch (error) {
+      if (abortController.signal.aborted) {
+        if (chatAbortControllerRef.current === abortController) {
+          setStreamingReplyText('')
+          setSending(false)
+          responseStreamingRef.current = false
+          speechQueueResumeRef.current = false
+          chatAbortControllerRef.current = null
+        }
+        return
+      }
+      console.error('[chat] Qwen streaming failed; using the offline reply', error)
       reply = buildPlaceholderReply({
         userText: clean,
         targetLanguageCode: targetLang,
         cefrLevel,
         roastIntensity,
       })
+    }
+
+    if (reply.isPlaceholder && speakResponse) {
+      updateStreamedContent(
+        `[CORREÇÃO] ${reply.correction}\n[ROAST] ${reply.roast}\n[DESAFIO] ${reply.nextChallenge}`,
+        true,
+      )
     }
 
     const aiTurn: ChatTurn = {
@@ -642,11 +834,15 @@ export function ChispaWebApp() {
       createdAt: Date.now(),
     }
     setTurns((prev) => [...prev, aiTurn])
+    setStreamingReplyText('')
     setSending(false)
     void awardXp(reply.xpAwarded)
-    if (continuousVoice) {
-      speakText(reply.spokenText)
+    responseStreamingRef.current = false
+    if (chatAbortControllerRef.current === abortController) {
+      chatAbortControllerRef.current = null
     }
+    speechQueueResumeRef.current = continuousVoice && completedSections > 0
+    finishSpeechQueue()
   }
 
   function startListening() {
@@ -662,6 +858,8 @@ export function ChispaWebApp() {
     }
     setVoiceNotice(null)
     stopSpeaking()
+    setSending(false)
+    setStreamingReplyText('')
     const recognition = new Ctor()
     recognition.lang = getLanguageByCode(targetLang).bcp47
     recognition.interimResults = false
@@ -669,7 +867,7 @@ export function ChispaWebApp() {
     recognition.onresult = (event) => {
       const transcript = event.results?.[0]?.[0]?.transcript?.trim()
       if (transcript) {
-        void sendMessage(transcript)
+        void sendMessage(transcript, true)
       }
     }
     recognition.onerror = () => {
@@ -932,7 +1130,16 @@ export function ChispaWebApp() {
                   )
                 )
               )}
-              {sending && <p className="text-xs italic text-gray-500">Chispa está preparando um roast…</p>}
+              {sending && (
+                <div className="space-y-2 rounded-2xl border border-orange-200 bg-white p-3 text-sm text-gray-600">
+                  <p className="text-xs italic">
+                    {streamingReplyText ? 'Chispa está respondendo…' : 'Chispa está pensando…'}
+                  </p>
+                  {streamingReplyText && (
+                    <p className="whitespace-pre-wrap text-gray-900">{streamingReplyText}</p>
+                  )}
+                </div>
+              )}
               <div ref={chatEndRef} />
             </div>
 

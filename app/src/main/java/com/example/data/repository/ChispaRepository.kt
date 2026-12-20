@@ -262,6 +262,7 @@ class ChispaRepository(
         source: String,
         situation: StudySituation?,
         grammarContext: ActiveGrammarVoiceContext? = null,
+        onStreamUpdate: (String, Boolean) -> Unit = { _, _ -> },
     ): Pair<Long, TutorReply> {
         val cleanText = userText.trim()
         val convId = conversationId ?: createConversation(
@@ -299,6 +300,7 @@ class ChispaRepository(
             activeSituation = situation,
             memories = recentMemories,
             grammarContext = grammarContext,
+            onStreamUpdate = onStreamUpdate,
         )
 
         dao.insertMessage(

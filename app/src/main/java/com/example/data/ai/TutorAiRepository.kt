@@ -10,6 +10,47 @@ import com.example.data.model.SupportedLanguages
 import com.example.data.model.TutorReply
 import kotlinx.coroutines.delay
 
+internal data class CompletedTutorSection(
+    val key: String,
+    val text: String,
+)
+
+internal fun extractCompletedTutorSections(
+    rawContent: String,
+    isFinal: Boolean = false,
+): List<CompletedTutorSection> {
+    val markers = Regex(
+        """\[(CORRE(?:ÇÃO|CAO|CTION)|ROAST|DESAFIO|CHALLENGE)]\s*:?\s*""",
+        RegexOption.IGNORE_CASE,
+    ).findAll(rawContent).toList()
+    if (markers.isEmpty()) {
+        return if (isFinal && rawContent.isNotBlank()) {
+            listOf(CompletedTutorSection("correction", rawContent.trim()))
+        } else {
+            emptyList()
+        }
+    }
+
+    return markers.mapIndexedNotNull { index, marker ->
+        val nextMarker = markers.getOrNull(index + 1)
+        if (nextMarker == null && !isFinal) return@mapIndexedNotNull null
+
+        val text = rawContent.substring(
+            marker.range.last + 1,
+            nextMarker?.range?.first ?: rawContent.length,
+        ).trim()
+        if (text.isEmpty()) return@mapIndexedNotNull null
+
+        val label = marker.groupValues[1].uppercase()
+        val key = when {
+            label.startsWith("CORRE") -> "correction"
+            label == "ROAST" -> "roast"
+            else -> "challenge"
+        }
+        CompletedTutorSection(key, text)
+    }
+}
+
 /**
  * Contract for Chispa's AI tutor capabilities.
  *
@@ -30,6 +71,7 @@ interface TutorAiRepository {
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext? = null,
+        onStreamUpdate: (String, Boolean) -> Unit = { _, _ -> },
     ): TutorReply
 
     suspend fun generateFlashcards(
@@ -51,6 +93,7 @@ interface TutorAiRepository {
 class LocalPlaceholderTutorAiRepository : TutorAiRepository {
     override val isPlaceholderMode: Boolean = true
 
+    @Suppress("UNUSED_PARAMETER")
     override suspend fun replyToMessage(
         userText: String,
         targetLanguageCode: String,
@@ -60,6 +103,7 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext?,
+        onStreamUpdate: (String, Boolean) -> Unit,
     ): TutorReply {
         // Short natural beat so thinking animations feel responsive.
         delay(450L)

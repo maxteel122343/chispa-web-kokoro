@@ -134,6 +134,7 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val phrasebookEntries by viewModel.phrasebookEntries.collectAsStateWithLifecycle()
     val situationHistory by viewModel.situationHistory.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val streamingTutorText by viewModel.streamingTutorText.collectAsStateWithLifecycle()
     val kokoroVoices by viewModel.kokoroVoices.collectAsStateWithLifecycle()
     val isLoadingKokoroVoices by viewModel.isLoadingKokoroVoices.collectAsStateWithLifecycle()
     val kokoroVoicesError by viewModel.kokoroVoicesError.collectAsStateWithLifecycle()
@@ -316,6 +317,7 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             selectedChatId = selectedChatId,
                             messages = chatMessages,
                             isSending = isChatSending,
+                            streamingReply = streamingTutorText,
                             onSelectConversation = viewModel::selectConversation,
                             onNewChat = viewModel::startNewChat,
                             onDeleteConversation = viewModel::deleteConversation,

@@ -11,6 +11,7 @@ Native Kotlin / Jetpack Compose language tutor paired with a companion Next.js P
 - **20 Target Languages (Isolated Progress)**: Canonical default `en-GB` (with `en-US` and 18 other languages). Each language tracks isolated study plans, lessons, flashcards, conversations, games, grammar, phrasebook, situations, XP, and streaks.
 - **Offline-First + Supabase Auth & Sync**: Room v2 (with safe `MIGRATION_1_2`) + DataStore remain the local source of truth. When signed in with Supabase Auth (email + password) in **Settings → Conta e Sincronização**, all 7 tables sync bidirectionally without breaking offline mode.
 - **Structured Tutor Feedback**: Every turn returns **Correction**, **Roast**, and **Next Challenge** tuned to CEFR level (`A1`–`C2`) and Roast Intensity (`Playful`, `Spicy`, `Surgical`), plus optional active roleplay or grammar voice context.
+- **Progressive Tutor Replies**: Qwen streams short responses to Android and web; clients show partial text and start Kokoro speech section by section. Voice barge-in cancels active generation and queued playback; continuous Android mode resumes listening after speech completes.
 - **Companion Web PWA (`/web`)**: Next.js 15 App Router PWA sharing the same Supabase tables and Qwen response format, featuring login/sign-up, text/voice chat (server-side `/api/chat` + Web Speech API), **Jogos** (all 3 games + daily XP cap), expanded **Progresso** dashboard, and memories management.
 
 ## Secrets & Backend Setup
@@ -40,6 +41,13 @@ npm run dev
 
 On the web app, `QWEN_API_KEY` stays strictly server-side inside `/web/src/app/api/chat/route.ts`. When omitted, the web app also falls back to offline example responses.
 
+### Downloading an Android APK
+
+The GitHub Actions workflow builds a temporary-key-signed debug APK on pushes to
+`main`, pull requests, and manual runs. Open the successful workflow run under
+**Actions** and download the `chispa-debug-apk-<commit>` artifact. It is intended
+for testing and expires after seven days; it is not a Play Store release.
+
 ### 3. Kokoro-FastAPI TTS
 
 The web `/api/tts` route proxies requests to the OpenAI-compatible Kokoro-FastAPI endpoint and returns generated audio. The app defaults to **Kokoro-FastAPI** on Android and web. If it is unavailable, the app displays an error; it does not switch voices automatically. Users can select **Voz do sistema** to use Android TextToSpeech or the browser Web Speech API, including offline where the platform voice is installed.
@@ -55,7 +63,7 @@ The web `/api/tts` route proxies requests to the OpenAI-compatible Kokoro-FastAP
 - Previous saved `KOKORO` preferences migrate to **Kokoro-FastAPI**. The system voice remains a separate, manual option.
 - The Hugging Face CPU Space may sleep when idle, so the first request can have a cold-start delay. Use a continuously available instance if the product requires predictable low latency.
 
-For local development, run Kokoro-FastAPI on port 8880 and point `KOKORO_FASTAPI_TTS_ENDPOINT` to its `/v1/audio/speech` route. Kokoro-82M is Apache 2.0 licensed; the container image and model are not copied into the Android APK.
+For local development, run Kokoro-FastAPI on port 8880 and point `KOKORO_FASTAPI_TTS_ENDPOINT` to its `/v1/audio/speech` route. Kokoro-82M is Apache 2.0 licensed; the container image and model are not copied into the Android APK. Continuous voice submits after 1.2 seconds of silence; Android reopens the microphone about 180 ms after the final spoken section.
 
 ## Tech Stack
 

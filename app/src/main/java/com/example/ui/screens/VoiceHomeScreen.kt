@@ -371,6 +371,23 @@ fun VoiceHomeScreen(
                 }
             }
 
+            AnimatedVisibility(visible = voiceState.partialTutorResponse.isNotBlank()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = ChispaWhite,
+                    border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.45f)),
+                ) {
+                    Text(
+                        text = voiceState.partialTutorResponse,
+                        style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            }
+
             AnimatedVisibility(visible = voiceState.errorMessage != null) {
                 voiceState.errorMessage?.let { err ->
                     Surface(
@@ -443,7 +460,7 @@ fun VoiceHomeScreen(
                                 text = if (conversationModeEnabled) {
                                     stringResource(R.string.conversation_mode_active)
                                 } else {
-                                    "Mãos livres · envia após ~1.8s de silêncio"
+                                    "Mãos livres · envia após 1,2s de silêncio"
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(
                                     color = if (conversationModeEnabled) ErrorRed else InkMuted,

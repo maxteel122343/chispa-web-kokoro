@@ -162,6 +162,7 @@ data class PlanUnitTemplate(
 data class VoiceInteractionState(
     val phase: VoicePhase = VoicePhase.IDLE,
     val partialTranscript: String = "",
+    val partialTutorResponse: String = "",
     val lastUserUtterance: String = "",
     val lastReply: TutorReply? = null,
     val audioLevel: Float = 0f,

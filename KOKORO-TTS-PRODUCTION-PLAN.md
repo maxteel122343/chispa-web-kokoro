@@ -22,6 +22,12 @@ ser apresentada ao usuário e nunca deve trocar automaticamente para outra voz.
 - A rota web `/api/tts` encaminha somente o provedor `kokoro_fastapi`. Prefere
   `KOKORO_FASTAPI_TTS_ENDPOINT` e mantém `KOKORO_TTS_ENDPOINT` e `KOKORO_TTS_URL`
   como aliases de compatibilidade.
+- As respostas do tutor usam SSE do Qwen, limite de 280 tokens e até cinco memórias.
+  Android e web exibem texto parcial e enfileiram seções concluídas para síntese
+  progressiva; o Android retoma a escuta contínua 180 ms após o áudio terminar.
+- O modo contínuo do Android envia após 1.200 ms de silêncio. Barge-in interrompe a
+  geração ativa, interrompe a reprodução e evita reproduzir seções enfileiradas.
+  Na web, também cancela a requisição de chat ativa.
 - O Android chama a URL configurada em `CHISPA_TTS_URL`, normalmente a rota web
   `/api/tts`; não deve chamar diretamente um provedor público.
 - O Space Hugging Face `seeker-zone-70/Lindu` usa a imagem oficial
@@ -122,6 +128,10 @@ capacidade; não provisionar outra infraestrutura sem aprovação.
   recomendações próprias para os idiomas com voz nativa.
 - Encaminhar todos os botões de ouvir, reprodução de conteúdo e conversa contínua
   pelo mesmo modo selecionado.
+- Manter streaming do tutor por SSE, resposta parcial visível e TTS progressivo
+  por seção, respeitando o cancelamento de barge-in e a retomada do modo contínuo.
+- Limitar respostas do tutor a 280 tokens e o contexto de memórias a cinco itens;
+  manter o silêncio de envio em 1.200 ms e a retomada do microfone em 180 ms.
 - Atualizar `/api/tts` para validar o provedor e encaminhar ao endpoint
   `KOKORO_FASTAPI_TTS_ENDPOINT`.
 - Verificar a reprodução do MP3 no cliente Android.
