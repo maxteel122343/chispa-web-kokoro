@@ -45,6 +45,18 @@ class VoiceController(
     private var isListening = false
     private var isContinuousSession = false
     private var latestPartialText = ""
+    private var queueSessionSeq = 0L
+    private var activeQueueSessionId: Long? = null
+    private var activeQueueUsesKokoro = false
+    private var activeKokoroSessionId: Long? = null
+    private var nativeQueueOpen = false
+    private var nativeEnqueuedFirst = false
+    private val nativePendingUtterances = mutableSetOf<String>()
+    private var activeQueueFinishedCallback: (() -> Unit)? = null
+
+    /** Optional/configurable continuous silence timeout (kept at 1800 ms by default). */
+    @Volatile
+    var continuousSilenceMs: Long = CONTINUOUS_SILENCE_MS
 
     private val silenceSubmitRunnable = Runnable {
         if (isListening && isContinuousSession && latestPartialText.isNotBlank()) {
@@ -69,21 +81,42 @@ class VoiceController(
                 ttsReady = status == TextToSpeech.SUCCESS
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        mainHandler.post { onSpeakingChanged(true) }
+                        mainHandler.post {
+                            if (utteranceId == null || utteranceId in nativePendingUtterances) {
+                                onSpeakingChanged(true)
+                            }
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        mainHandler.post { onSpeakingChanged(false) }
+                        mainHandler.post { handleNativeUtteranceComplete(utteranceId) }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        mainHandler.post { onSpeakingChanged(false) }
+                        mainHandler.post { handleNativeUtteranceComplete(utteranceId) }
                     }
                 })
             }
         } catch (_: Throwable) {
             ttsReady = false
+        }
+    }
+
+    private fun handleNativeUtteranceComplete(utteranceId: String?) {
+        if (utteranceId != null) {
+            if (!nativePendingUtterances.remove(utteranceId)) {
+                return
+            }
+        } else {
+            nativePendingUtterances.clear()
+        }
+        if (nativePendingUtterances.isEmpty() && !nativeQueueOpen) {
+            val callback = activeQueueFinishedCallback
+            activeQueueFinishedCallback = null
+            activeQueueSessionId = null
+            onSpeakingChanged(false)
+            callback?.invoke()
         }
     }
 
@@ -112,6 +145,7 @@ class VoiceController(
                         setRecognitionListener(createListener())
                     }
                 }
+                val silenceMs = continuousSilenceMs
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(
                         RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -124,11 +158,11 @@ class VoiceController(
                     if (continuousMode) {
                         putExtra(
                             RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                            CONTINUOUS_SILENCE_MS,
+                            silenceMs,
                         )
                         putExtra(
                             RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                            1500L,
+                            (silenceMs - 300L).coerceAtLeast(600L),
                         )
                     }
                 }
@@ -177,52 +211,132 @@ class VoiceController(
 
     suspend fun fetchKokoroVoices(): List<KokoroVoice> = kokoroTtsPlayer.fetchVoices()
 
-    fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
+    fun beginSpeechQueue(
+        kokoroVoiceId: String?,
+        onQueueFinished: () -> Unit = {},
+    ): Long {
+        val controllerSessionId = ++queueSessionSeq
         mainHandler.post {
             stopSpeakingInternal()
-            if (text.isBlank()) {
-                onSpeakingChanged(false)
-                return@post
-            }
-            val canUseKokoro = BuildConfig.CHISPA_TTS_URL
-                .trim()
-                .let { it.startsWith("http://") || it.startsWith("https://") } &&
-                !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
-            if (useKokoroFastApi() && !canUseKokoro) {
-                onError("Kokoro-FastAPI URL is not configured. Choose Voz do sistema to speak offline.")
-                return@post
-            }
-            if (useKokoroFastApi()) {
+            val wantKokoro = useKokoroFastApi()
+            if (wantKokoro) {
+                if (!isKokoroEndpointConfigured()) {
+                    onError("Kokoro-FastAPI URL is not configured. Choose Voz do sistema to speak offline.")
+                    return@post
+                }
                 if (kokoroVoiceId.isNullOrBlank()) {
                     onError("No Kokoro voice is selected for this language. Choose a voice or use Voz do sistema.")
                     return@post
                 }
-                kokoroTtsPlayer.speak(
-                    text = text,
-                    voice = kokoroVoiceId,
-                    language = bcp47Language,
-                    onStarted = { onSpeakingChanged(true) },
-                    onFinished = { onSpeakingChanged(false) },
+                activeQueueSessionId = controllerSessionId
+                activeQueueUsesKokoro = true
+                activeQueueFinishedCallback = onQueueFinished
+                activeKokoroSessionId = kokoroTtsPlayer.beginQueueSession(
+                    onStarted = {
+                        if (activeQueueSessionId == controllerSessionId) {
+                            onSpeakingChanged(true)
+                        }
+                    },
+                    onAllFinished = {
+                        if (activeQueueSessionId == controllerSessionId) {
+                            val cb = activeQueueFinishedCallback
+                            activeQueueFinishedCallback = null
+                            activeQueueSessionId = null
+                            activeKokoroSessionId = null
+                            onSpeakingChanged(false)
+                            cb?.invoke()
+                        }
+                    },
                     onFailed = { error ->
-                        Log.w(TAG, "Kokoro-FastAPI failed; automatic fallback is disabled", error)
-                        onError(
-                            if (error is SupabaseSessionRequiredException) {
-                                "Entre na sua conta para usar a voz Kokoro."
-                            } else {
-                                "Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline."
-                            },
-                        )
+                        if (activeQueueSessionId == controllerSessionId) {
+                            activeQueueFinishedCallback = null
+                            activeQueueSessionId = null
+                            activeKokoroSessionId = null
+                            Log.w(TAG, "Kokoro-FastAPI failed; automatic fallback is disabled", error)
+                            onError(
+                                if (error is SupabaseSessionRequiredException) {
+                                    "Entre na sua conta para usar a voz Kokoro."
+                                } else {
+                                    "Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline."
+                                },
+                            )
+                        }
                     },
                 )
             } else {
-                speakNative(text, bcp47Language)
+                activeQueueSessionId = controllerSessionId
+                activeQueueUsesKokoro = false
+                nativeQueueOpen = true
+                nativeEnqueuedFirst = false
+                nativePendingUtterances.clear()
+                activeQueueFinishedCallback = onQueueFinished
+            }
+        }
+        return controllerSessionId
+    }
+
+    fun enqueueSpeechSegment(
+        sessionId: Long,
+        text: String,
+        bcp47Language: String,
+        kokoroVoiceId: String?,
+    ) {
+        if (text.isBlank()) return
+        mainHandler.post {
+            if (activeQueueSessionId != sessionId) return@post
+            if (activeQueueUsesKokoro) {
+                val kokoroId = activeKokoroSessionId ?: return@post
+                val voice = kokoroVoiceId ?: return@post
+                kokoroTtsPlayer.enqueueSegment(
+                    sessionId = kokoroId,
+                    text = text,
+                    voice = voice,
+                    language = bcp47Language,
+                )
+            } else {
+                enqueueNativeSegment(text, bcp47Language)
             }
         }
     }
 
-    private fun speakNative(text: String, bcp47Language: String) {
+    fun finishSpeechQueue(sessionId: Long) {
+        mainHandler.post {
+            if (activeQueueSessionId != sessionId) return@post
+            if (activeQueueUsesKokoro) {
+                val kokoroId = activeKokoroSessionId ?: return@post
+                kokoroTtsPlayer.finishQueueSession(kokoroId)
+            } else {
+                nativeQueueOpen = false
+                if (nativePendingUtterances.isEmpty()) {
+                    val cb = activeQueueFinishedCallback
+                    activeQueueFinishedCallback = null
+                    activeQueueSessionId = null
+                    onSpeakingChanged(false)
+                    cb?.invoke()
+                }
+            }
+        }
+    }
+
+    fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
+        if (text.isBlank()) {
+            mainHandler.post {
+                stopSpeakingInternal()
+            }
+            return
+        }
+        val sessionId = beginSpeechQueue(kokoroVoiceId = kokoroVoiceId)
+        enqueueSpeechSegment(sessionId, text, bcp47Language, kokoroVoiceId)
+        finishSpeechQueue(sessionId)
+    }
+
+    private fun isKokoroEndpointConfigured(): Boolean = BuildConfig.CHISPA_TTS_URL
+        .trim()
+        .let { it.startsWith("http://") || it.startsWith("https://") } &&
+        !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
+
+    private fun enqueueNativeSegment(text: String, bcp47Language: String) {
         if (!ttsReady) {
-            onSpeakingChanged(false)
             return
         }
         try {
@@ -234,15 +348,31 @@ class VoiceController(
             tts?.setSpeechRate(0.98f)
             tts?.setPitch(1.04f)
             val utteranceId = UUID.randomUUID().toString()
+            nativePendingUtterances.add(utteranceId)
+            val queueMode = if (!nativeEnqueuedFirst) {
+                nativeEnqueuedFirst = true
+                TextToSpeech.QUEUE_FLUSH
+            } else {
+                TextToSpeech.QUEUE_ADD
+            }
             onSpeakingChanged(true)
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val status = tts?.speak(text, queueMode, null, utteranceId)
+            if (status != TextToSpeech.SUCCESS) {
+                nativePendingUtterances.remove(utteranceId)
+            }
         } catch (error: Exception) {
             Log.w(TAG, "Android TTS failed", error)
-            onSpeakingChanged(false)
         }
     }
 
     private fun stopSpeakingInternal() {
+        activeQueueSessionId = null
+        activeKokoroSessionId = null
+        activeQueueUsesKokoro = false
+        activeQueueFinishedCallback = null
+        nativeQueueOpen = false
+        nativeEnqueuedFirst = false
+        nativePendingUtterances.clear()
         kokoroTtsPlayer.stop()
         try {
             tts?.stop()
@@ -263,7 +393,7 @@ class VoiceController(
     private fun scheduleSilenceSubmit() {
         if (!isContinuousSession || latestPartialText.isBlank()) return
         clearSilenceTimer()
-        mainHandler.postDelayed(silenceSubmitRunnable, CONTINUOUS_SILENCE_MS)
+        mainHandler.postDelayed(silenceSubmitRunnable, continuousSilenceMs)
     }
 
     private fun createListener() = object : RecognitionListener {
@@ -379,3 +509,4 @@ class VoiceController(
         const val CONTINUOUS_SILENCE_MS = 1800L
     }
 }
+

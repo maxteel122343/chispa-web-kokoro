@@ -117,6 +117,7 @@ secrets {
     defaultPropertiesFileName = ".env.example"
     // Handled explicitly in defaultConfig so an empty entry in .env doesn't emit invalid Java syntax.
     ignoreList.add("CHISPA_TTS_URL")
+    ignoreList.add("CHISPA_CHAT_URL")
 }
 
 dependencies {

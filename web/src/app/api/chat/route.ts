@@ -18,6 +18,57 @@ import { requireSupabaseUser } from '@/lib/requireSupabaseUser'
 const VALID_INTENSITIES: RoastIntensity[] = ['PLAYFUL', 'SPICY', 'SURGICAL']
 const MAX_COMPLETION_MESSAGES = 4
 const MAX_COMPLETION_CHARS = 12_000
+const MAX_MEMORIES_IN_PROMPT = 4
+const MAX_TOKENS_DYNAMIC = 200
+const MAX_TOKENS_TUTOR = 260
+
+type ResponseMode = 'dynamic' | 'tutor'
+
+function parseResponseMode(value: unknown): ResponseMode {
+  return value === 'tutor' ? 'tutor' : 'dynamic'
+}
+
+function maxTokensForMode(mode: ResponseMode): number {
+  return mode === 'tutor' ? MAX_TOKENS_TUTOR : MAX_TOKENS_DYNAMIC
+}
+
+function buildDynamicSystemPrompt(params: {
+  targetLanguageCode: string
+  nativeLanguageCode: string
+  cefrLevel: CefrLevel
+  roastIntensity: RoastIntensity
+  memories: Pick<RemoteTutorMemory, 'category' | 'content'>[]
+}): string {
+  const memoryLines = params.memories.slice(0, MAX_MEMORIES_IN_PROMPT).map((m) => `- [${m.category}] ${m.content}`)
+  const memoriesBlock = memoryLines.length ? `Memories:\n${memoryLines.join('\n')}` : ''
+  return [
+    `You are Chispa, a witty, natural voice-first language tutor.`,
+    `Target language: ${params.targetLanguageCode} (CEFR ${params.cefrLevel}). Native: ${params.nativeLanguageCode}. Roast: ${params.roastIntensity}.`,
+    `Style: Dynamic conversation. Reply naturally in 2-3 short sentences suitable for speech.`,
+    `Correct a mistake briefly ONLY when genuinely useful; otherwise keep the conversation flowing naturally.`,
+    `Do NOT use [CORREÇÃO], [ROAST], or [DESAFIO] tags.`,
+    memoriesBlock,
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+function createSsePassthroughResponse(upstream: Response): NextResponse {
+  if (!upstream.body) {
+    return NextResponse.json(
+      { error: 'O serviço de IA retornou uma resposta vazia.' },
+      { status: 502 },
+    )
+  }
+  return new NextResponse(upstream.body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    },
+  })
+}
 
 type CompletionMessage = {
   role: 'system' | 'user'
@@ -82,6 +133,9 @@ export async function POST(req: NextRequest) {
       typeof body.temperature === 'number' && Number.isFinite(body.temperature)
         ? body.temperature
         : null
+    const wantsStream = body.stream === true
+    const hasExplicitResponseMode = body.responseMode === 'dynamic' || body.responseMode === 'tutor'
+    const responseMode = parseResponseMode(body.responseMode)
     if (!messages || temperature === null || temperature < 0 || temperature > 1.5) {
       return NextResponse.json({ error: 'Solicitação de IA inválida.' }, { status: 400 })
     }
@@ -94,6 +148,9 @@ export async function POST(req: NextRequest) {
       )
     }
 
+    const serverMaxTokens =
+      wantsStream || hasExplicitResponseMode ? maxTokensForMode(responseMode) : undefined
+
     try {
       const upstream = await fetch(QWEN_CHAT_ENDPOINT, {
         method: 'POST',
@@ -105,6 +162,8 @@ export async function POST(req: NextRequest) {
           model: QWEN_MODEL,
           temperature,
           messages,
+          ...(serverMaxTokens ? { max_tokens: serverMaxTokens } : {}),
+          ...(wantsStream ? { stream: true } : {}),
         }),
         signal: AbortSignal.timeout(40_000),
       })
@@ -115,6 +174,10 @@ export async function POST(req: NextRequest) {
           { error: 'O serviço de IA está indisponível.' },
           { status: 502 },
         )
+      }
+
+      if (wantsStream) {
+        return createSsePassthroughResponse(upstream)
       }
 
       const data: unknown = await upstream.json()
@@ -176,9 +239,12 @@ export async function POST(req: NextRequest) {
     ? (rawIntensity as RoastIntensity)
     : 'SPICY'
 
+  const wantsStream = body.stream === true
+  const responseMode = parseResponseMode(body.responseMode)
+
   const rawMemories = Array.isArray(body.memories) ? body.memories : []
   const memories: Pick<RemoteTutorMemory, 'category' | 'content'>[] = rawMemories
-    .slice(0, 10)
+    .slice(0, MAX_MEMORIES_IN_PROMPT)
     .filter(
       (item): item is { category: RemoteTutorMemory['category']; content: string } =>
         Boolean(item) &&
@@ -203,13 +269,22 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const systemPrompt = buildSystemPrompt({
-      targetLanguageCode,
-      nativeLanguageCode,
-      cefrLevel,
-      roastIntensity,
-      memories,
-    })
+    const systemPrompt =
+      responseMode === 'tutor'
+        ? buildSystemPrompt({
+            targetLanguageCode,
+            nativeLanguageCode,
+            cefrLevel,
+            roastIntensity,
+            memories,
+          })
+        : buildDynamicSystemPrompt({
+            targetLanguageCode,
+            nativeLanguageCode,
+            cefrLevel,
+            roastIntensity,
+            memories,
+          })
 
     const upstream = await fetch(QWEN_CHAT_ENDPOINT, {
       method: 'POST',
@@ -220,6 +295,8 @@ export async function POST(req: NextRequest) {
       body: JSON.stringify({
         model: QWEN_MODEL,
         temperature: roastIntensity === 'SPICY' ? 0.85 : roastIntensity === 'SURGICAL' ? 0.65 : 0.75,
+        max_tokens: maxTokensForMode(responseMode),
+        ...(wantsStream ? { stream: true } : {}),
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userText },
@@ -239,6 +316,10 @@ export async function POST(req: NextRequest) {
       )
     }
 
+    if (wantsStream) {
+      return createSsePassthroughResponse(upstream)
+    }
+
     const data = (await upstream.json()) as {
       choices?: { message?: { content?: string } }[]
     }
@@ -252,6 +333,18 @@ export async function POST(req: NextRequest) {
           roastIntensity,
         })
       )
+    }
+
+    if (responseMode === 'dynamic') {
+      return NextResponse.json({
+        correction: '',
+        roast: '',
+        nextChallenge: '',
+        spokenText: content,
+        xpAwarded: 12,
+        isPlaceholder: false,
+        responseMode: 'dynamic',
+      })
     }
 
     return NextResponse.json(parseTutorReply(content, userText))

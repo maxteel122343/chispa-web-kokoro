@@ -51,6 +51,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ChatScreen
@@ -138,6 +139,8 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val isLoadingKokoroVoices by viewModel.isLoadingKokoroVoices.collectAsStateWithLifecycle()
     val kokoroVoicesError by viewModel.kokoroVoicesError.collectAsStateWithLifecycle()
     val isChatSending by viewModel.isChatSending.collectAsStateWithLifecycle()
+    val chatStreamingText by viewModel.chatStreamingText.collectAsStateWithLifecycle()
+    val chatStreamingReply by viewModel.chatStreamingReply.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
@@ -284,10 +287,16 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                         VoiceHomeScreen(
                             activeLanguage = activeLanguage,
                             roastIntensity = preferences.roastIntensity,
+                            responseMode = preferences.responseMode,
                             voiceState = voiceState,
                             conversationModeEnabled = preferences.conversationModeEnabled,
                             isLiveAiEnabled = viewModel.isLiveAiEnabled,
                             onToggleConversationMode = viewModel::setConversationMode,
+                            onToggleTutorMode = { enabled ->
+                                viewModel.setResponseMode(
+                                    if (enabled) ResponseMode.TUTOR else ResponseMode.DYNAMIC,
+                                )
+                            },
                             onStartListening = viewModel::startVoiceListening,
                             onStopListening = viewModel::stopVoiceListening,
                             onSubmitText = viewModel::submitVoiceUtterance,
@@ -315,7 +324,16 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             conversations = conversations,
                             selectedChatId = selectedChatId,
                             messages = chatMessages,
+                            responseMode = preferences.responseMode,
                             isSending = isChatSending,
+                            streamingText = chatStreamingText,
+                            streamingReply = chatStreamingReply,
+                            isLiveAiEnabled = viewModel.isLiveAiEnabled,
+                            onToggleTutorMode = { enabled ->
+                                viewModel.setResponseMode(
+                                    if (enabled) ResponseMode.TUTOR else ResponseMode.DYNAMIC,
+                                )
+                            },
                             onSelectConversation = viewModel::selectConversation,
                             onNewChat = viewModel::startNewChat,
                             onDeleteConversation = viewModel::deleteConversation,
