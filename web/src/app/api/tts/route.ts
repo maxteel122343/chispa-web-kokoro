@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { defaultKokoroVoiceForLanguage } from '@/lib/kokoroVoices'
+import { requireSupabaseUser } from '@/lib/requireSupabaseUser'
 
 const DEFAULT_KOKORO_URL = 'http://localhost:8880/v1/audio/speech'
 const DEFAULT_KOKORO_MODEL = 'kokoro'
@@ -25,7 +26,10 @@ function getVoicesEndpoint(upstreamUrl: string): string {
   return url.toString()
 }
 
-export async function GET() {
+export async function GET(req: Request) {
+  const auth = await requireSupabaseUser(req)
+  if (!auth.ok) return auth.response
+
   const upstreamUrl =
     process.env.KOKORO_FASTAPI_TTS_ENDPOINT?.trim() ||
     process.env.KOKORO_TTS_ENDPOINT?.trim() ||
@@ -83,6 +87,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireSupabaseUser(req)
+  if (!auth.ok) return auth.response
+
   let body: Record<string, unknown>
   try {
     body = (await req.json()) as Record<string, unknown>

@@ -35,6 +35,7 @@ import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
 import com.example.data.remote.AuthUiState
 import com.example.data.remote.SupabaseRepository
+import com.example.data.remote.SupabaseSessionRequiredException
 import com.example.data.repository.ChispaRepository
 import com.example.data.voice.KokoroVoice
 import com.example.data.voice.KokoroVoiceCatalog
@@ -60,12 +61,15 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     private val database = ChispaDatabase.getInstance(application)
     private val preferencesStore = PreferencesStore(application)
     private val placeholderAiRepository = LocalPlaceholderTutorAiRepository()
-    private val aiRepository: TutorAiRepository = if (QwenTutorAiRepository.isApiKeyConfigured()) {
-        QwenTutorAiRepository(fallbackRepository = placeholderAiRepository)
+    private val supabaseRepository = SupabaseRepository()
+    private val aiRepository: TutorAiRepository = if (QwenTutorAiRepository.isChatEndpointConfigured()) {
+        QwenTutorAiRepository(
+            accessTokenProvider = { supabaseRepository.currentAccessToken() },
+            fallbackRepository = placeholderAiRepository,
+        )
     } else {
         placeholderAiRepository
     }
-    private val supabaseRepository = SupabaseRepository()
     private val repository = ChispaRepository(
         dao = database.dao(),
         preferencesStore = preferencesStore,
@@ -235,6 +239,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         useKokoroFastApi = {
             preferences.value.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI
         },
+        accessTokenProvider = { supabaseRepository.currentAccessToken() },
     )
 
     init {
@@ -378,6 +383,15 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         val grammarContext = _voiceState.value.activeGrammarContext
         val keepLooping = preferences.value.conversationModeEnabled && isVoiceScreenActive
         viewModelScope.launch {
+            if (!requireAiSession()) {
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        errorMessage = "Entre na sua conta para conversar com a IA.",
+                    )
+                }
+                return@launch
+            }
             _voiceState.update {
                 it.copy(
                     phase = VoicePhase.THINKING,
@@ -386,27 +400,46 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                     errorMessage = null,
                 )
             }
-            val (convId, reply) = repository.sendTutorTurn(
-                conversationId = voiceConversationId,
-                languageCode = code,
-                userText = clean,
-                source = "voice",
-                situation = situation,
-                grammarContext = grammarContext,
-            )
-            voiceConversationId = convId
-            _voiceState.update {
-                it.copy(
-                    phase = VoicePhase.IDLE,
-                    lastReply = reply,
-                    audioLevel = 0f,
+            try {
+                val (convId, reply) = repository.sendTutorTurn(
+                    conversationId = voiceConversationId,
+                    languageCode = code,
+                    userText = clean,
+                    source = "voice",
+                    situation = situation,
+                    grammarContext = grammarContext,
                 )
-            }
-            if (preferences.value.autoSpeakEnabled) {
-                pendingContinuousRestart = keepLooping
-                speakText(reply.spokenText, code)
-            } else if (keepLooping) {
-                scheduleContinuousRestart(delayMs = 350L)
+                voiceConversationId = convId
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        lastReply = reply,
+                        audioLevel = 0f,
+                    )
+                }
+                if (preferences.value.autoSpeakEnabled) {
+                    pendingContinuousRestart = keepLooping
+                    speakText(reply.spokenText, code)
+                } else if (keepLooping) {
+                    scheduleContinuousRestart(delayMs = 350L)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SupabaseSessionRequiredException) {
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        errorMessage = error.message,
+                    )
+                }
+            } catch (error: Exception) {
+                Log.e(TAG, "Voice tutor request failed", error)
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        errorMessage = "Não foi possível conectar à IA. Tente novamente.",
+                    )
+                }
             }
         }
     }
@@ -517,6 +550,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         if (clean.isEmpty()) return
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         viewModelScope.launch {
+            if (!requireAiSession()) return@launch
             _isChatSending.value = true
             try {
                 val (convId, reply) = repository.sendTutorTurn(
@@ -530,6 +564,13 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 if (preferences.value.autoSpeakEnabled) {
                     speakText(reply.spokenText, code)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SupabaseSessionRequiredException) {
+                _statusBanner.value = error.message
+            } catch (error: Exception) {
+                Log.e(TAG, "Tutor AI request failed", error)
+                _statusBanner.value = "Não foi possível conectar à IA. Tente novamente."
             } finally {
                 _isChatSending.value = false
             }
@@ -592,8 +633,18 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     fun generateFlashcards(topic: String, count: Int) {
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         viewModelScope.launch {
-            val saved = repository.generateAndSaveFlashcards(code, topic, count)
-            _statusBanner.value = "Added $saved sample cards for \"$topic\""
+            if (!requireAiSession()) return@launch
+            try {
+                val saved = repository.generateAndSaveFlashcards(code, topic, count)
+                _statusBanner.value = "Added $saved sample cards for \"$topic\""
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SupabaseSessionRequiredException) {
+                _statusBanner.value = error.message
+            } catch (error: Exception) {
+                Log.e(TAG, "Flashcard generation failed", error)
+                _statusBanner.value = "Não foi possível gerar cartões. Tente novamente."
+            }
         }
     }
 
@@ -653,6 +704,8 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 _kokoroVoices.value = voiceController.fetchKokoroVoices()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (error: SupabaseSessionRequiredException) {
+                _kokoroVoicesError.value = error.message
             } catch (error: Exception) {
                 Log.w(TAG, "Failed to load Kokoro voice catalog", error)
                 _kokoroVoicesError.value =
@@ -724,6 +777,14 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 .onSuccess { msg -> _statusBanner.value = msg }
                 .onFailure { err -> _statusBanner.value = err.message ?: "Falha na sincronização." }
             _isSyncing.value = false
+        }
+
+        private suspend fun requireAiSession(): Boolean {
+            if (aiRepository.isPlaceholderMode || supabaseRepository.currentAccessToken() != null) {
+                return true
+            }
+            _statusBanner.value = "Entre na sua conta para usar IA e Kokoro."
+            return false
         }
     }
 

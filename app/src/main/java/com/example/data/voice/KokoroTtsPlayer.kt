@@ -4,16 +4,19 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.util.Log
+import com.example.data.remote.SupabaseSessionRequiredException
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.android.Android
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
@@ -33,6 +36,7 @@ import java.util.UUID
 class KokoroTtsPlayer(
     context: Context,
     private val endpointUrl: String,
+    private val accessTokenProvider: suspend () -> String?,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -57,7 +61,13 @@ class KokoroTtsPlayer(
             throw IOException("Kokoro TTS endpoint isn't configured")
         }
 
-        val response = httpClient.get(endpointUrl)
+        val accessToken = requireAccessToken()
+        val response = httpClient.get(endpointUrl) {
+            header(HttpHeaders.Authorization, "Bearer $accessToken")
+        }
+        if (response.status.value == 401) {
+            throw SupabaseSessionRequiredException()
+        }
         if (response.status.value !in 200..299) {
             throw IOException("Kokoro voice catalog returned HTTP ${response.status.value}")
         }
@@ -87,7 +97,9 @@ class KokoroTtsPlayer(
 
         requestJob = scope.launch(Dispatchers.IO) {
             try {
+                val accessToken = requireAccessToken()
                 val response: HttpResponse = httpClient.post(endpointUrl) {
+                    header(HttpHeaders.Authorization, "Bearer $accessToken")
                     contentType(ContentType.Application.Json)
                     setBody(
                         KokoroTtsRequest(
@@ -97,6 +109,9 @@ class KokoroTtsPlayer(
                             provider = "kokoro_fastapi",
                         ),
                     )
+                }
+                if (response.status.value == 401) {
+                    throw SupabaseSessionRequiredException()
                 }
                 if (response.status.value !in 200..299) {
                     throw IOException("Kokoro TTS returned HTTP ${response.status.value}")
@@ -232,6 +247,10 @@ class KokoroTtsPlayer(
         return (url.startsWith("http://") || url.startsWith("https://")) &&
             !url.contains("DEFAULT_VALUE")
     }
+
+    private suspend fun requireAccessToken(): String =
+        accessTokenProvider()?.takeIf(String::isNotBlank)
+            ?: throw SupabaseSessionRequiredException()
 
     @Serializable
     private data class KokoroTtsRequest(

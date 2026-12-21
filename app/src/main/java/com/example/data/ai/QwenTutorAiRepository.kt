@@ -10,6 +10,7 @@ import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.TutorReply
+import com.example.data.remote.SupabaseSessionRequiredException
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.android.Android
@@ -32,27 +33,25 @@ import kotlinx.serialization.json.Json
 import java.io.Closeable
 
 /**
- * Real AI tutor implementation backed by the OpenAI-compatible Qwen uncensored endpoint.
+ * Real AI tutor implementation backed by the authenticated web chat proxy.
  *
- * Secret setup:
- * - TODO: Configure `QWEN_API_KEY` in the **Secrets panel in AI Studio** (never hardcode keys
- *   in source code or commit `.env`). The Secrets Gradle Plugin injects it into `BuildConfig.QWEN_API_KEY`.
- * - Placeholder defaults live in `.env.example`.
+ * `QWEN_API_KEY` remains server-side; Android sends its Supabase session token to the proxy.
  *
  * Automatic fallback:
- * - When `QWEN_API_KEY` is blank/placeholder, the device is offline, or the API returns an error,
+ * - When the proxy URL is not configured, the device is offline, or the API returns an error,
  *   requests transparently fall back to [fallbackRepository] ([LocalPlaceholderTutorAiRepository])
  *   so the app remains fully usable offline.
  */
 class QwenTutorAiRepository(
-    private val apiKey: String = BuildConfig.QWEN_API_KEY,
+    private val chatEndpoint: String = BuildConfig.CHISPA_CHAT_URL,
+    private val accessTokenProvider: suspend () -> String? = { null },
     private val fallbackRepository: TutorAiRepository = LocalPlaceholderTutorAiRepository(),
     private val httpClient: HttpClient = createDefaultHttpClient(),
     private val ownsHttpClient: Boolean = true,
 ) : TutorAiRepository, Closeable {
 
     override val isPlaceholderMode: Boolean
-        get() = !isApiKeyConfigured(apiKey)
+        get() = !isChatEndpointConfigured(chatEndpoint)
 
     override suspend fun replyToMessage(
         userText: String,
@@ -64,7 +63,7 @@ class QwenTutorAiRepository(
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext?,
     ): TutorReply {
-        if (!isApiKeyConfigured(apiKey)) {
+        if (!isChatEndpointConfigured(chatEndpoint)) {
             return fallbackRepository.replyToMessage(
                 userText = userText,
                 targetLanguageCode = targetLanguageCode,
@@ -127,7 +126,7 @@ class QwenTutorAiRepository(
         nativeLanguageCode: String,
         cefrLevel: CefrLevel,
     ): List<GeneratedCardDraft> {
-        if (!isApiKeyConfigured(apiKey)) {
+        if (!isChatEndpointConfigured(chatEndpoint)) {
             return fallbackRepository.generateFlashcards(
                 topic = topic,
                 count = count,
@@ -179,7 +178,7 @@ class QwenTutorAiRepository(
         cefrLevel: CefrLevel,
         roastIntensity: RoastIntensity,
     ): String {
-        if (!isApiKeyConfigured(apiKey)) {
+        if (!isChatEndpointConfigured(chatEndpoint)) {
             return fallbackRepository.generateLessonPrompt(
                 lessonTitle = lessonTitle,
                 targetLanguageCode = targetLanguageCode,
@@ -217,32 +216,39 @@ class QwenTutorAiRepository(
         temperature: Double,
     ): String? = withContext(Dispatchers.IO) {
         try {
-            val requestBody = ChatCompletionRequest(
-                model = MODEL,
+            val accessToken = accessTokenProvider()?.takeIf(String::isNotBlank)
+                ?: throw SupabaseSessionRequiredException()
+            val requestBody = ProxyChatRequest(
+                mode = "completion",
                 messages = messages,
                 temperature = temperature,
             )
-            val response = httpClient.post(CHAT_COMPLETIONS_ENDPOINT) {
-                header(HttpHeaders.Authorization, "Bearer ${apiKey.trim()}")
+            val response = httpClient.post(chatEndpoint) {
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
                 contentType(ContentType.Application.Json)
                 setBody(requestBody)
             }
 
+            if (response.status.value == 401) {
+                throw SupabaseSessionRequiredException()
+            }
             if (!response.status.isSuccess()) {
-                Log.w(TAG, "Qwen API returned HTTP ${response.status.value}; falling back to placeholder.")
+                Log.w(TAG, "Chat proxy returned HTTP ${response.status.value}; falling back to placeholder.")
                 return@withContext null
             }
 
-            val parsed: ChatCompletionResponse = response.body()
-            parsed.choices.firstOrNull()?.message?.content?.trim()
+            val parsed: ProxyChatResponse = response.body()
+            parsed.completion.trim().takeIf { it.isNotEmpty() }
                 ?: run {
-                    Log.w(TAG, "Qwen API returned empty choices; falling back to placeholder.")
+                    Log.w(TAG, "Chat proxy returned an empty completion; falling back to placeholder.")
                     null
                 }
+        } catch (error: SupabaseSessionRequiredException) {
+            throw error
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
-            Log.w(TAG, "Qwen API request failed (${ex::class.simpleName}); falling back to placeholder.")
+            Log.w(TAG, "Chat proxy request failed (${ex::class.simpleName}); falling back to placeholder.")
             null
         }
     }
@@ -256,12 +262,6 @@ class QwenTutorAiRepository(
     companion object {
         private const val TAG = "QwenTutorAiRepository"
 
-        const val BASE_URL = "https://api.uncensoredllm.ai/v1"
-        const val MODEL = "qwen4-35b-a3b-uncensored"
-        const val CHAT_COMPLETIONS_ENDPOINT = "$BASE_URL/chat/completions"
-
-        // Matches the default placeholder in .env.example.
-        private const val PLACEHOLDER_API_KEY = "QWEN_API_KEY_DEFAULT_VALUE"
         private const val MAX_MEMORIES_IN_PROMPT = 10
 
         private val json = Json {
@@ -283,14 +283,10 @@ class QwenTutorAiRepository(
             options = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
 
-        /**
-         * Returns true only when [rawKey] contains a non-placeholder API key.
-         */
-        fun isApiKeyConfigured(rawKey: String = BuildConfig.QWEN_API_KEY): Boolean {
-            val trimmed = rawKey.trim()
-            return trimmed.isNotEmpty() &&
-                !trimmed.equals(PLACEHOLDER_API_KEY, ignoreCase = true) &&
-                !trimmed.startsWith("YOUR_", ignoreCase = true)
+        fun isChatEndpointConfigured(rawUrl: String = BuildConfig.CHISPA_CHAT_URL): Boolean {
+            val trimmed = rawUrl.trim()
+            return (trimmed.startsWith("https://") || trimmed.startsWith("http://")) &&
+                !trimmed.contains("DEFAULT_VALUE")
         }
 
         private fun createDefaultHttpClient(): HttpClient = HttpClient(Android) {
@@ -464,8 +460,8 @@ class QwenTutorAiRepository(
 }
 
 @Serializable
-private data class ChatCompletionRequest(
-    val model: String,
+private data class ProxyChatRequest(
+    val mode: String,
     val messages: List<ChatMessage>,
     val temperature: Double = 0.7,
 )
@@ -477,13 +473,8 @@ private data class ChatMessage(
 )
 
 @Serializable
-private data class ChatCompletionResponse(
-    val choices: List<ChatChoice> = emptyList(),
-)
-
-@Serializable
-private data class ChatChoice(
-    val message: ChatMessage? = null,
+private data class ProxyChatResponse(
+    val completion: String = "",
 )
 
 @Serializable

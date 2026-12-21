@@ -137,6 +137,8 @@ function parseKokoroVoiceOptions(value: unknown): KokoroVoiceOption[] {
 export function ChispaWebApp() {
   const [tab, setTab] = useState<ActiveTab>('home')
   const [session, setSession] = useState<Session | null>(null)
+  const accessToken = session?.access_token
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured)
   const [offlineMode, setOfflineMode] = useState(!isSupabaseConfigured)
 
   // Auth form
@@ -237,8 +239,26 @@ export function ChispaWebApp() {
     let active = true
 
     async function loadKokoroVoices() {
+      if (!authReady) {
+        setKokoroVoicesLoading(false)
+        return
+      }
+
+      if (!accessToken) {
+        setKokoroVoicesLoading(false)
+        setKokoroVoicesError('Entre na sua conta para carregar as vozes Kokoro.')
+        return
+      }
+
       try {
-        const response = await fetch('/api/tts')
+        const response = await fetch('/api/tts', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        })
+        if (response.status === 401) {
+          setAuthError('Sua sessão expirou. Entre novamente para usar Kokoro.')
+          setTab('auth')
+          return
+        }
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`)
         }
@@ -266,7 +286,7 @@ export function ChispaWebApp() {
     return () => {
       active = false
     }
-  }, [])
+  }, [accessToken, authReady])
 
   useEffect(() => {
     try {
@@ -316,17 +336,24 @@ export function ChispaWebApp() {
 
   useEffect(() => {
     if (!supabase) return
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session)
-      if (data.session) {
-        setOfflineMode(false)
-        void loadCloudData(data.session.user.id)
-      }
-    })
+    void supabase.auth.getSession()
+      .then(({ data }) => {
+        setSession(data.session)
+        if (data.session) {
+          setOfflineMode(false)
+          void loadCloudData(data.session.user.id)
+        }
+      })
+      .catch((error: unknown) => {
+        console.error('[auth] Failed to load Supabase session', error)
+        setAuthError('Não foi possível verificar sua sessão. Recarregue a página.')
+      })
+      .finally(() => setAuthReady(true))
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession)
+      setAuthReady(true)
       if (nextSession) {
         setOfflineMode(false)
         void loadCloudData(nextSession.user.id)
@@ -491,6 +518,17 @@ export function ChispaWebApp() {
       return
     }
 
+    if (isSupabaseConfigured && !authReady) {
+      setVoiceNotice('Verificando sua sessão. Tente novamente em instantes.')
+      return
+    }
+    if (isSupabaseConfigured && !session?.access_token) {
+      setVoiceNotice('Entre na sua conta para usar a voz Kokoro.')
+      setAuthError('Entre na sua conta para usar a voz Kokoro.')
+      setTab('auth')
+      return
+    }
+
     const voice =
       kokoroVoiceIds[targetLang] ?? defaultKokoroVoiceForLanguage(targetLang)
     if (!voice) {
@@ -518,7 +556,12 @@ export function ChispaWebApp() {
     try {
       const response = await fetch('/api/tts', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(session?.access_token
+            ? { Authorization: `Bearer ${session.access_token}` }
+            : {}),
+        },
         body: JSON.stringify({
           text,
           voice,
@@ -526,6 +569,11 @@ export function ChispaWebApp() {
           provider: 'kokoro_fastapi',
         }),
       })
+      if (response.status === 401) {
+        setAuthError('Sua sessão expirou. Entre novamente para usar Kokoro.')
+        setTab('auth')
+        return
+      }
       if (!response.ok) {
         const errorBody = (await response.json().catch(() => null)) as
           | { error?: unknown }
@@ -592,6 +640,15 @@ export function ChispaWebApp() {
   async function sendMessage(rawText: string) {
     const clean = rawText.trim()
     if (!clean || sending) return
+    if (isSupabaseConfigured && !authReady) {
+      setVoiceNotice('Verificando sua sessão. Tente novamente em instantes.')
+      return
+    }
+    if (isSupabaseConfigured && !session?.access_token) {
+      setAuthError('Entre na sua conta para usar a IA.')
+      setTab('auth')
+      return
+    }
     setInputText('')
     setSending(true)
 
@@ -624,9 +681,25 @@ export function ChispaWebApp() {
           })),
         }),
       })
-      if (!res.ok) throw new Error('API error')
+      if (res.status === 401) {
+        setTurns((prev) => prev.filter((turn) => turn.id !== userTurn.id))
+        setInputText(clean)
+        setAuthError('Sua sessão expirou. Entre novamente para usar a IA.')
+        setTab('auth')
+        setSending(false)
+        return
+      }
+      if (!res.ok) throw new Error(`API error (HTTP ${res.status})`)
       reply = (await res.json()) as TutorReply
-    } catch {
+    } catch (error) {
+      if (isSupabaseConfigured) {
+        console.error('[chat] Failed to get tutor reply', error)
+        setTurns((prev) => prev.filter((turn) => turn.id !== userTurn.id))
+        setInputText(clean)
+        setVoiceNotice('Não foi possível conectar à IA. Tente novamente.')
+        setSending(false)
+        return
+      }
       reply = buildPlaceholderReply({
         userText: clean,
         targetLanguageCode: targetLang,
@@ -651,6 +724,15 @@ export function ChispaWebApp() {
 
   function startListening() {
     if (typeof window === 'undefined') return
+    if (isSupabaseConfigured && !authReady) {
+      setVoiceNotice('Verificando sua sessão. Tente novamente em instantes.')
+      return
+    }
+    if (isSupabaseConfigured && !session?.access_token) {
+      setAuthError('Entre na sua conta para conversar com a IA.')
+      setTab('auth')
+      return
+    }
     const w = window as unknown as {
       SpeechRecognition?: SpeechCtor
       webkitSpeechRecognition?: SpeechCtor
@@ -882,7 +964,7 @@ export function ChispaWebApp() {
                       onClick={() => setTab('auth')}
                       className="mt-3 text-xs font-semibold text-orange-700 underline"
                     >
-                      Entrar para sincronizar progresso e memórias
+                      Entrar para usar IA e Kokoro e sincronizar progresso
                     </button>
                   )}
                 </div>

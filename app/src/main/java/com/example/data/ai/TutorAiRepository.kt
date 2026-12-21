@@ -13,9 +13,9 @@ import kotlinx.coroutines.delay
 /**
  * Contract for Chispa's AI tutor capabilities.
  *
- * When `BuildConfig.QWEN_API_KEY` is configured via the Secrets panel in AI Studio (`.env`),
- * [QwenTutorAiRepository] calls the OpenAI-compatible Qwen endpoint and falls back to
- * [LocalPlaceholderTutorAiRepository] if offline or on error. When no key is configured,
+ * When `BuildConfig.CHISPA_CHAT_URL` is configured and the user is authenticated,
+ * [QwenTutorAiRepository] calls the authenticated server proxy and falls back to
+ * [LocalPlaceholderTutorAiRepository] if offline or on error. When no proxy is configured,
  * [LocalPlaceholderTutorAiRepository] is used directly for full offline functionality.
  */
 interface TutorAiRepository {

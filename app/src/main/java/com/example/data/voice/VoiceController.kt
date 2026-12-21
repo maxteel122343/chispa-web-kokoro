@@ -12,6 +12,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.example.BuildConfig
+import com.example.data.remote.SupabaseSessionRequiredException
 import java.util.Locale
 import java.util.UUID
 
@@ -29,12 +30,17 @@ class VoiceController(
     private val onSpeakingChanged: (Boolean) -> Unit,
     private val onSilenceTimeout: () -> Unit = {},
     private val useKokoroFastApi: () -> Boolean,
+    accessTokenProvider: suspend () -> String?,
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private val kokoroTtsPlayer = KokoroTtsPlayer(appContext, BuildConfig.CHISPA_TTS_URL)
+    private val kokoroTtsPlayer = KokoroTtsPlayer(
+        appContext,
+        BuildConfig.CHISPA_TTS_URL,
+        accessTokenProvider,
+    )
     private var ttsReady = false
     private var isListening = false
     private var isContinuousSession = false
@@ -199,7 +205,13 @@ class VoiceController(
                     onFinished = { onSpeakingChanged(false) },
                     onFailed = { error ->
                         Log.w(TAG, "Kokoro-FastAPI failed; automatic fallback is disabled", error)
-                        onError("Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline.")
+                        onError(
+                            if (error is SupabaseSessionRequiredException) {
+                                "Entre na sua conta para usar a voz Kokoro."
+                            } else {
+                                "Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline."
+                            },
+                        )
                     },
                 )
             } else {

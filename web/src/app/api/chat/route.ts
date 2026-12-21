@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
 import {
   buildPlaceholderReply,
   buildSystemPrompt,
@@ -14,8 +13,16 @@ import {
   RemoteTutorMemory,
   RoastIntensity,
 } from '@/lib/types'
+import { requireSupabaseUser } from '@/lib/requireSupabaseUser'
 
 const VALID_INTENSITIES: RoastIntensity[] = ['PLAYFUL', 'SPICY', 'SURGICAL']
+const MAX_COMPLETION_MESSAGES = 4
+const MAX_COMPLETION_CHARS = 12_000
+
+type CompletionMessage = {
+  role: 'system' | 'user'
+  content: string
+}
 
 function isValidApiKey(value: string | undefined): value is string {
   if (!value) return false
@@ -27,7 +34,41 @@ function isValidApiKey(value: string | undefined): value is string {
   )
 }
 
+function parseCompletionMessages(value: unknown): CompletionMessage[] | null {
+  if (!Array.isArray(value) || value.length < 2 || value.length > MAX_COMPLETION_MESSAGES) {
+    return null
+  }
+
+  const messages: CompletionMessage[] = []
+  let totalLength = 0
+  for (const item of value) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      !('role' in item) ||
+      !('content' in item) ||
+      (item.role !== 'system' && item.role !== 'user') ||
+      typeof item.content !== 'string' ||
+      !item.content.trim()
+    ) {
+      return null
+    }
+
+    totalLength += item.content.length
+    if (totalLength > MAX_COMPLETION_CHARS) return null
+    messages.push({ role: item.role, content: item.content.trim() })
+  }
+
+  if (messages[0]?.role !== 'system' || !messages.some((message) => message.role === 'user')) {
+    return null
+  }
+  return messages
+}
+
 export async function POST(req: NextRequest) {
+  const auth = await requireSupabaseUser(req)
+  if (!auth.ok) return auth.response
+
   let body: Record<string, unknown>
   try {
     body = (await req.json()) as Record<string, unknown>
@@ -35,19 +76,77 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'JSON inválido.' }, { status: 400 })
   }
 
-  // If Supabase is configured and the caller supplied a Bearer token, verify it server-side.
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim()
-  const authHeader = req.headers.get('authorization')
-  if (authHeader && supabaseUrl?.startsWith('https://') && supabaseAnonKey) {
-    const token = authHeader.replace(/^Bearer\s+/i, '').trim()
-    if (!token) {
-      return NextResponse.json({ error: 'Token inválido.' }, { status: 401 })
+  if (body.mode === 'completion') {
+    const messages = parseCompletionMessages(body.messages)
+    const temperature =
+      typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+        ? body.temperature
+        : null
+    if (!messages || temperature === null || temperature < 0 || temperature > 1.5) {
+      return NextResponse.json({ error: 'Solicitação de IA inválida.' }, { status: 400 })
     }
-    const authClient = createClient(supabaseUrl, supabaseAnonKey)
-    const { error } = await authClient.auth.getUser(token)
-    if (error) {
-      return NextResponse.json({ error: 'Sessão inválida ou expirada.' }, { status: 401 })
+
+    const apiKey = process.env.QWEN_API_KEY
+    if (!isValidApiKey(apiKey)) {
+      return NextResponse.json(
+        { error: 'O serviço de IA não está configurado.' },
+        { status: 503 },
+      )
+    }
+
+    try {
+      const upstream = await fetch(QWEN_CHAT_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: QWEN_MODEL,
+          temperature,
+          messages,
+        }),
+        signal: AbortSignal.timeout(40_000),
+      })
+
+      if (!upstream.ok) {
+        console.error(`[chat] Qwen returned HTTP ${upstream.status} for completion mode`)
+        return NextResponse.json(
+          { error: 'O serviço de IA está indisponível.' },
+          { status: 502 },
+        )
+      }
+
+      const data: unknown = await upstream.json()
+      const content =
+        typeof data === 'object' &&
+        data !== null &&
+        'choices' in data &&
+        Array.isArray(data.choices) &&
+        typeof data.choices[0] === 'object' &&
+        data.choices[0] !== null &&
+        'message' in data.choices[0] &&
+        typeof data.choices[0].message === 'object' &&
+        data.choices[0].message !== null &&
+        'content' in data.choices[0].message &&
+        typeof data.choices[0].message.content === 'string'
+          ? data.choices[0].message.content.trim()
+          : ''
+      if (!content) {
+        console.error('[chat] Qwen returned an empty completion')
+        return NextResponse.json(
+          { error: 'O serviço de IA retornou uma resposta vazia.' },
+          { status: 502 },
+        )
+      }
+
+      return NextResponse.json({ completion: content })
+    } catch (error) {
+      console.error('[chat] Qwen completion request failed', error)
+      return NextResponse.json(
+        { error: 'O serviço de IA está indisponível.' },
+        { status: 502 },
+      )
     }
   }
 

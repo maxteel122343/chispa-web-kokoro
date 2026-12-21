@@ -13,6 +13,20 @@ const availableVoices = Array.from({ length: 54 }, (_, index) => ({
   name: `Voice ${index + 1}`,
 }))
 let upstreamFailure = false
+const authServer = createServer((request, response) => {
+  const isAuthenticated =
+    request.headers.authorization === 'Bearer valid-test-token'
+  response.writeHead(isAuthenticated ? 200 : 401, {
+    'Content-Type': 'application/json',
+  })
+  response.end(
+    JSON.stringify(
+      isAuthenticated
+        ? { id: 'test-user', email: 'test@example.com' }
+        : { message: 'Invalid token' },
+    ),
+  )
+})
 
 const upstream = createServer((request, response) => {
   const chunks = []
@@ -51,6 +65,16 @@ const upstreamAddress = upstream.address()
 assert(upstreamAddress && typeof upstreamAddress !== 'string')
 const upstreamUrl = `http://127.0.0.1:${upstreamAddress.port}/v1/audio/speech`
 
+await new Promise((resolve, reject) => {
+  authServer.once('error', reject)
+  authServer.listen(0, '127.0.0.1', resolve)
+})
+
+const authAddress = authServer.address()
+assert(authAddress && typeof authAddress !== 'string')
+const authUrl = `http://127.0.0.1:${authAddress.port}`
+const authenticatedHeaders = { Authorization: 'Bearer valid-test-token' }
+
 async function findAvailablePort() {
   const server = createServer()
   await new Promise((resolve, reject) => {
@@ -80,6 +104,9 @@ const nextProcess = spawn(
       KOKORO_TTS_URL: '',
       KOKORO_TTS_API_KEY: '',
       KOKORO_TTS_MODEL: 'kokoro',
+      NEXT_PUBLIC_SUPABASE_URL: authUrl,
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: 'test-anon-key',
+      QWEN_API_KEY: '',
       NEXT_TELEMETRY_DISABLED: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -101,7 +128,9 @@ try {
       throw new Error(`Next.js exited before readiness.\n${nextOutput}`)
     }
     try {
-      const response = await fetch(`${baseUrl}/api/tts`)
+      const response = await fetch(`${baseUrl}/api/tts`, {
+        headers: authenticatedHeaders,
+      })
       if (response.status === 200) {
         assert.equal((await response.json()).length, 54)
         ready = true
@@ -114,13 +143,85 @@ try {
   }
   assert(ready, `Next.js did not become ready in time.\n${nextOutput}`)
 
-  const voiceCatalog = await fetch(`${baseUrl}/api/tts`)
-  assert.equal(voiceCatalog.status, 200)
-  assert.deepEqual(await voiceCatalog.json(), availableVoices)
+  const anonymousVoices = await fetch(`${baseUrl}/api/tts`)
+  assert.equal(anonymousVoices.status, 401)
+
+  const invalidSessionVoices = await fetch(`${baseUrl}/api/tts`, {
+    headers: { Authorization: 'Bearer invalid-test-token' },
+  })
+  assert.equal(invalidSessionVoices.status, 401)
+
+  const authenticatedVoiceCatalog = await fetch(`${baseUrl}/api/tts`, {
+    headers: authenticatedHeaders,
+  })
+  assert.equal(authenticatedVoiceCatalog.status, 200)
+  assert.deepEqual(await authenticatedVoiceCatalog.json(), availableVoices)
+
+  const anonymousChat = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userText: 'Hello' }),
+  })
+  assert.equal(anonymousChat.status, 401)
+
+  const invalidSessionChat = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer invalid-test-token',
+    },
+    body: JSON.stringify({ userText: 'Hello' }),
+  })
+  assert.equal(invalidSessionChat.status, 401)
+
+  const authenticatedChat = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
+    body: JSON.stringify({ userText: 'Hello' }),
+  })
+  assert.equal(authenticatedChat.status, 200)
+  assert.equal((await authenticatedChat.json()).isPlaceholder, true)
+
+  const anonymousCompletion = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'completion',
+      messages: [
+        { role: 'system', content: 'You are a tutor.' },
+        { role: 'user', content: 'Hello' },
+      ],
+      temperature: 0.7,
+    }),
+  })
+  assert.equal(anonymousCompletion.status, 401)
+
+  const unconfiguredCompletion = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
+    body: JSON.stringify({
+      mode: 'completion',
+      messages: [
+        { role: 'system', content: 'You are a tutor.' },
+        { role: 'user', content: 'Hello' },
+      ],
+      temperature: 0.7,
+    }),
+  })
+  assert.equal(unconfiguredCompletion.status, 503)
 
   const success = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
     body: JSON.stringify({
       provider: 'kokoro_fastapi',
       text: 'Hello from the route test',
@@ -141,7 +242,10 @@ try {
 
   const compatibilityRequest = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
     body: JSON.stringify({ text: 'Request without a provider field' }),
   })
   assert.equal(compatibilityRequest.status, 200)
@@ -150,7 +254,10 @@ try {
 
   const portugueseDefault = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
     body: JSON.stringify({ text: 'Olá', language: 'pt-BR' }),
   })
   assert.equal(portugueseDefault.status, 200)
@@ -158,7 +265,10 @@ try {
 
   const unsupportedDefault = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
     body: JSON.stringify({ text: 'Hallo', language: 'de-DE' }),
   })
   assert.equal(unsupportedDefault.status, 400)
@@ -166,7 +276,10 @@ try {
   const countBeforeInvalidProvider = requests.length
   const invalidProvider = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
     body: JSON.stringify({
       provider: 'unsupported',
       text: 'Must not reach upstream',
@@ -178,7 +291,10 @@ try {
   upstreamFailure = true
   const failedUpstream = await fetch(`${baseUrl}/api/tts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authenticatedHeaders,
+    },
     body: JSON.stringify({
       provider: 'kokoro_fastapi',
       text: 'Exercise the upstream error path',
@@ -197,5 +313,8 @@ try {
   }
   await new Promise((resolve, reject) =>
     upstream.close((error) => (error ? reject(error) : resolve())),
+  )
+  await new Promise((resolve, reject) =>
+    authServer.close((error) => (error ? reject(error) : resolve())),
   )
 }
