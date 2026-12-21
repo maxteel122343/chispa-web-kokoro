@@ -20,12 +20,12 @@ Run `supabase/schema.sql` in your Supabase project's **SQL Editor** to create al
 
 ### 2. Android secrets (AI Studio Secrets panel)
 Open the **Secrets panel in AI Studio** and configure:
-- `CHISPA_CHAT_URL`: Public URL for the companion web `/api/chat` endpoint (for example, `https://your-chispa-app.example/api/chat`). Android sends the signed-in user's Supabase access token to this server-side Qwen proxy.
+- `QWEN_API_KEY`: Bearer token for `https://api.uncensoredllm.ai/v1/chat/completions` (`qwen4-35b-a3b-uncensored`). If omitted, Chispa automatically falls back to `LocalPlaceholderTutorAiRepository`.
 - `SUPABASE_URL`: Your Supabase project URL (`https://<ref>.supabase.co`).
 - `SUPABASE_ANON_KEY`: Your Supabase **public anon key** (never use `service_role` in Android or web clients).
 - `CHISPA_TTS_URL`: Public URL for the companion web `/api/tts` endpoint (for example, `https://your-chispa-app.example/api/tts`). If omitted or unavailable, Android reports the Kokoro-FastAPI error; select **Voz do sistema** in Settings to use native TextToSpeech.
 
-Users must sign in with Supabase in Android before using live Qwen or Kokoro services. Remove any old `QWEN_API_KEY` secret from AI Studio; the Android app no longer needs or embeds it. Keep `QWEN_API_KEY` only in the Vercel project's server-side environment. Secrets are injected into `.env` and exposed via `BuildConfig` using the Secrets Gradle Plugin. Placeholder defaults live in `.env.example`.
+Secrets are injected into `.env` and exposed via `BuildConfig` using the Secrets Gradle Plugin. Placeholder defaults live in `.env.example`.
 
 ## Running the Web Version (`/web`)
 
@@ -38,21 +38,19 @@ npm install
 npm run dev
 ```
 
-On the web app, `QWEN_API_KEY` stays strictly server-side inside `/web/src/app/api/chat/route.ts`. The web UI remains publicly reachable, but `/api/chat` and `/api/tts` require a valid Supabase access token; both clients send the token from the signed-in user's session. When `QWEN_API_KEY` is omitted, authenticated chat requests fall back to offline example responses.
+On the web app, `QWEN_API_KEY` stays strictly server-side inside `/web/src/app/api/chat/route.ts`. When omitted, the web app also falls back to offline example responses.
 
 ### 3. Kokoro-FastAPI TTS
 
 The web `/api/tts` route proxies requests to the OpenAI-compatible Kokoro-FastAPI endpoint and returns generated audio. The app defaults to **Kokoro-FastAPI** on Android and web. If it is unavailable, the app displays an error; it does not switch voices automatically. Users can select **Voz do sistema** to use Android TextToSpeech or the browser Web Speech API, including offline where the platform voice is installed.
 
-- The Kokoro voice selector loads the server's available voices through authenticated `GET /api/tts`; audio uses authenticated `POST /api/tts`. The route proxies `/v1/audio/voices` and keeps the API key server-side. The catalog is dynamic: the base model lists 54 voices, while the current Space returned 72 installed voice entries across English, Spanish, French, Hindi, Italian, Japanese, Chinese, and Brazilian Portuguese.
+- The Kokoro voice selector loads the server's available voices through `GET /api/tts`; the route proxies `/v1/audio/voices` and keeps the API key server-side. The catalog is dynamic: the base model lists 54 voices, while the current Space returned 72 installed voice entries across English, Spanish, French, Hindi, Italian, Japanese, Chinese, and Brazilian Portuguese.
 - Android saves the selected voice per target language in DataStore; web saves it per target language in browser preferences. All available voices remain selectable regardless of the current target language.
 - The recommended Portuguese voice is `pf_dora`. Kokoro's Portuguese voices are Brazilian, so `pt-PT` also uses Brazilian pronunciation by default. Languages without a native Kokoro voice have no automatic English-voice default; choose a voice manually or select **Voz do sistema**.
 - Set the server-only `KOKORO_FASTAPI_TTS_ENDPOINT` to the FastAPI `/v1/audio/speech` URL. For the Hugging Face Space used by this project, the URL is `https://seeker-zone-70-lindu.hf.space/v1/audio/speech`.
 - `KOKORO_TTS_ENDPOINT` and `KOKORO_TTS_URL` remain supported as compatibility aliases when `KOKORO_FASTAPI_TTS_ENDPOINT` is empty.
 - Set `KOKORO_TTS_MODEL` to the model name expected by the server (`kokoro` by default).
 - Set `KOKORO_TTS_API_KEY` as a server-side secret when the Space requires authentication. Do not put this key in Android or browser configuration.
-- Keep `QWEN_API_KEY` and `KOKORO_TTS_API_KEY` only in the Vercel server environment. Android and browser clients authenticate to the proxy with a Supabase user session and must never contain provider keys.
-- Set Android `CHISPA_CHAT_URL` to the deployed web `/api/chat` URL. Android sends its Supabase session token to the authenticated Qwen proxy; the Qwen provider key stays on the server.
 - Set Android `CHISPA_TTS_URL` to the deployed web `/api/tts` URL. Android downloads generated audio and plays it with `MediaPlayer`; no model is bundled in the APK.
 - Previous saved `KOKORO` preferences migrate to **Kokoro-FastAPI**. The system voice remains a separate, manual option.
 - The Hugging Face CPU Space may sleep when idle, so the first request can have a cold-start delay. Use a continuously available instance if the product requires predictable low latency.

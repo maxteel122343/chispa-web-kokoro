@@ -44,16 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.UserLanguageEntity
-import com.example.data.model.ResponseMode
 import com.example.data.model.SupportedLanguages
-import com.example.data.model.TutorReply
 import com.example.ui.components.AiPlaceholderNotice
 import com.example.ui.components.TutorStructuredCard
 import com.example.ui.theme.ChispaBorder
@@ -71,12 +67,7 @@ fun ChatScreen(
     conversations: List<ConversationEntity>,
     selectedChatId: Long?,
     messages: List<MessageEntity>,
-    responseMode: ResponseMode,
     isSending: Boolean,
-    streamingText: String,
-    streamingReply: TutorReply?,
-    isLiveAiEnabled: Boolean,
-    onToggleTutorMode: (Boolean) -> Unit,
     onSelectConversation: (Long?) -> Unit,
     onNewChat: () -> Unit,
     onDeleteConversation: (Long) -> Unit,
@@ -89,10 +80,9 @@ fun ChatScreen(
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, streamingText.length) {
-        val total = messages.size + if (isSending && (streamingText.isNotBlank() || streamingReply != null)) 1 else 0
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
@@ -121,65 +111,36 @@ fun ChatScreen(
                         style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
                     )
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Surface(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("chat_new_button"),
+                    shape = RoundedCornerShape(50),
+                    color = SparkOrangeSoft,
+                    border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.4f)),
+                    onClick = onNewChat,
                 ) {
-                    val tutorEnabled = responseMode == ResponseMode.TUTOR
-                    Surface(
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("chat_tutor_mode_chip"),
-                        shape = RoundedCornerShape(50),
-                        color = if (tutorEnabled) SparkOrange else ChispaWhite,
-                        border = BorderStroke(1.dp, if (tutorEnabled) SparkOrange else ChispaBorder),
-                        onClick = { onToggleTutorMode(!tutorEnabled) },
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.tutor_mode_label),
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    color = if (tutorEnabled) ChispaWhite else InkPrimary,
-                                ),
-                            )
-                        }
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("chat_new_button"),
-                        shape = RoundedCornerShape(50),
-                        color = SparkOrangeSoft,
-                        border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.4f)),
-                        onClick = onNewChat,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "New chat",
-                                tint = SparkOrangeDark,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "New",
-                                style = MaterialTheme.typography.labelLarge.copy(color = SparkOrangeDark),
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "New chat",
+                            tint = SparkOrangeDark,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "New",
+                            style = MaterialTheme.typography.labelLarge.copy(color = SparkOrangeDark),
+                        )
                     }
                 }
             }
 
-            if (!isLiveAiEnabled) {
-                Spacer(modifier = Modifier.height(10.dp))
-                AiPlaceholderNotice()
-            }
+            Spacer(modifier = Modifier.height(10.dp))
+            AiPlaceholderNotice()
             Spacer(modifier = Modifier.height(10.dp))
 
             // Horizontal thread switcher
@@ -228,7 +189,7 @@ fun ChatScreen(
             }
 
             // Message timeline
-            if (messages.isEmpty() && !isSending) {
+            if (messages.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -241,19 +202,11 @@ fun ChatScreen(
                         modifier = Modifier.padding(24.dp),
                     ) {
                         Text(
-                            text = if (responseMode == ResponseMode.TUTOR) {
-                                "Start a Tutor session"
-                            } else {
-                                "Start a natural conversation"
-                            },
+                            text = "Start a roast session",
                             style = MaterialTheme.typography.titleLarge.copy(color = InkPrimary),
                         )
                         Text(
-                            text = if (responseMode == ResponseMode.TUTOR) {
-                                "Write a sentence in ${language.name} below. Chispa replies with [CORREÇÃO], [ROAST], and [DESAFIO]."
-                            } else {
-                                "Write a sentence in ${language.name} below for a natural, flowing reply."
-                            },
+                            text = "Write a sentence in ${language.name} below. Chispa replies with Correction, Roast, and Next Challenge.",
                             style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
                         )
                     }
@@ -339,37 +292,6 @@ fun ChatScreen(
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
-                                }
-                            }
-                        }
-                    }
-
-                    if (isSending && (streamingText.isNotBlank() || streamingReply != null)) {
-                        item(key = "streaming_assistant_bubble") {
-                            val hasStructured = streamingReply != null &&
-                                streamingReply.responseMode == ResponseMode.TUTOR &&
-                                (streamingReply.correction.isNotBlank() ||
-                                    streamingReply.roast.isNotBlank() ||
-                                    streamingReply.nextChallenge.isNotBlank())
-                            if (hasStructured && streamingReply != null) {
-                                TutorStructuredCard(
-                                    correction = streamingReply.correction,
-                                    roast = streamingReply.roast,
-                                    nextChallenge = streamingReply.nextChallenge,
-                                    isPlaceholder = false,
-                                )
-                            } else {
-                                Surface(
-                                    modifier = Modifier.testTag("chat_streaming_bubble"),
-                                    shape = RoundedCornerShape(18.dp),
-                                    color = ChispaWhite,
-                                    border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.4f)),
-                                ) {
-                                    Text(
-                                        text = streamingText,
-                                        style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
-                                        modifier = Modifier.padding(14.dp),
-                                    )
                                 }
                             }
                         }

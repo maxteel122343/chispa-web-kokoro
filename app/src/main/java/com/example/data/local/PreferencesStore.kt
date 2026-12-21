@@ -5,7 +5,6 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -18,7 +17,6 @@ data class UserPreferences(
     val roastIntensity: RoastIntensity = RoastIntensity.SPICY,
     val autoSpeakEnabled: Boolean = true,
     val conversationModeEnabled: Boolean = false,
-    val responseMode: ResponseMode = ResponseMode.DYNAMIC,
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
     val onboardingCompleted: Boolean = false,
@@ -43,7 +41,6 @@ class PreferencesStore(private val context: Context) {
         val ROAST_INTENSITY = stringPreferencesKey("roast_intensity")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
         val CONVERSATION_MODE = booleanPreferencesKey("conversation_mode")
-        val RESPONSE_MODE = stringPreferencesKey("response_mode")
         val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
     }
@@ -54,7 +51,6 @@ class PreferencesStore(private val context: Context) {
             roastIntensity = RoastIntensity.fromName(prefs[Keys.ROAST_INTENSITY] ?: RoastIntensity.SPICY.name),
             autoSpeakEnabled = prefs[Keys.AUTO_SPEAK] ?: true,
             conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: false,
-            responseMode = ResponseMode.fromName(prefs[Keys.RESPONSE_MODE] ?: ResponseMode.DYNAMIC.name),
             ttsVoiceMode = TtsVoiceMode.fromName(
                 prefs[Keys.TTS_VOICE_MODE] ?: TtsVoiceMode.KOKORO_FASTAPI.name,
             ),
@@ -83,10 +79,6 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setConversationMode(enabled: Boolean) {
         context.chispaDataStore.edit { it[Keys.CONVERSATION_MODE] = enabled }
-    }
-
-    suspend fun setResponseMode(mode: ResponseMode) {
-        context.chispaDataStore.edit { it[Keys.RESPONSE_MODE] = mode.name }
     }
 
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) {

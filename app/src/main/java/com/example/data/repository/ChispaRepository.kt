@@ -1,7 +1,6 @@
 package com.example.data.repository
 
 import com.example.data.ai.TutorAiRepository
-import com.example.data.ai.TutorTurnEvent
 import com.example.data.local.ChispaDao
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
@@ -23,7 +22,6 @@ import com.example.data.model.GameMode
 import com.example.data.model.GameType
 import com.example.data.model.MemoryCategory
 import com.example.data.model.PracticeCatalog
-import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SeedCatalog
 import com.example.data.model.StudySituation
@@ -32,7 +30,6 @@ import com.example.data.model.TutorReply
 import com.example.data.remote.SupabaseRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -265,95 +262,8 @@ class ChispaRepository(
         source: String,
         situation: StudySituation?,
         grammarContext: ActiveGrammarVoiceContext? = null,
-        responseMode: ResponseMode? = null,
     ): Pair<Long, TutorReply> {
         val cleanText = userText.trim()
-        val convId = prepareUserTurn(
-            conversationId = conversationId,
-            languageCode = languageCode,
-            cleanText = cleanText,
-            source = source,
-            situation = situation,
-            grammarContext = grammarContext,
-        )
-
-        val prefs = preferencesStore.preferences.first()
-        val langEntity = dao.getLanguage(languageCode)
-        val level = CefrLevel.fromCode(langEntity?.cefrLevel ?: "A1")
-        val recentMemories = dao.getRecentMemories().take(MAX_PROMPT_MEMORIES)
-        val effectiveMode = responseMode ?: prefs.responseMode
-
-        val reply = aiRepository.replyToMessage(
-            userText = cleanText,
-            targetLanguageCode = languageCode,
-            nativeLanguageCode = prefs.nativeLanguage,
-            cefrLevel = level,
-            roastIntensity = prefs.roastIntensity,
-            activeSituation = situation,
-            memories = recentMemories,
-            grammarContext = grammarContext,
-            responseMode = effectiveMode,
-        )
-
-        persistAssistantReply(convId, languageCode, reply)
-        return convId to reply
-    }
-
-    fun streamTutorTurn(
-        conversationId: Long?,
-        languageCode: String,
-        userText: String,
-        source: String,
-        situation: StudySituation?,
-        grammarContext: ActiveGrammarVoiceContext? = null,
-        responseMode: ResponseMode? = null,
-        onConversationReady: (Long) -> Unit = {},
-    ): Flow<TutorTurnEvent> = flow {
-        val cleanText = userText.trim()
-        val convId = prepareUserTurn(
-            conversationId = conversationId,
-            languageCode = languageCode,
-            cleanText = cleanText,
-            source = source,
-            situation = situation,
-            grammarContext = grammarContext,
-        )
-        onConversationReady(convId)
-
-        val prefs = preferencesStore.preferences.first()
-        val langEntity = dao.getLanguage(languageCode)
-        val level = CefrLevel.fromCode(langEntity?.cefrLevel ?: "A1")
-        val recentMemories = dao.getRecentMemories().take(MAX_PROMPT_MEMORIES)
-        val effectiveMode = responseMode ?: prefs.responseMode
-
-        var persisted = false
-        aiRepository.streamReplyToMessage(
-            userText = cleanText,
-            targetLanguageCode = languageCode,
-            nativeLanguageCode = prefs.nativeLanguage,
-            cefrLevel = level,
-            roastIntensity = prefs.roastIntensity,
-            activeSituation = situation,
-            memories = recentMemories,
-            grammarContext = grammarContext,
-            responseMode = effectiveMode,
-        ).collect { event ->
-            if (event is TutorTurnEvent.Completed && !persisted) {
-                persisted = true
-                persistAssistantReply(convId, languageCode, event.reply)
-            }
-            emit(event)
-        }
-    }
-
-    private suspend fun prepareUserTurn(
-        conversationId: Long?,
-        languageCode: String,
-        cleanText: String,
-        source: String,
-        situation: StudySituation?,
-        grammarContext: ActiveGrammarVoiceContext?,
-    ): Long {
         val convId = conversationId ?: createConversation(
             languageCode = languageCode,
             title = situation?.title
@@ -362,6 +272,7 @@ class ChispaRepository(
             source = source,
             situationId = situation?.id,
         )
+
         val now = System.currentTimeMillis()
         dao.insertMessage(
             MessageEntity(
@@ -373,17 +284,26 @@ class ChispaRepository(
             ),
         )
         dao.touchConversation(convId, now)
-        return convId
-    }
 
-    private suspend fun persistAssistantReply(
-        conversationId: Long,
-        languageCode: String,
-        reply: TutorReply,
-    ) {
+        val prefs = preferencesStore.preferences.first()
+        val langEntity = dao.getLanguage(languageCode)
+        val level = CefrLevel.fromCode(langEntity?.cefrLevel ?: "A1")
+        val recentMemories = dao.getRecentMemories()
+
+        val reply = aiRepository.replyToMessage(
+            userText = cleanText,
+            targetLanguageCode = languageCode,
+            nativeLanguageCode = prefs.nativeLanguage,
+            cefrLevel = level,
+            roastIntensity = prefs.roastIntensity,
+            activeSituation = situation,
+            memories = recentMemories,
+            grammarContext = grammarContext,
+        )
+
         dao.insertMessage(
             MessageEntity(
-                conversationId = conversationId,
+                conversationId = convId,
                 role = "assistant",
                 content = reply.spokenText,
                 correction = reply.correction,
@@ -393,8 +313,10 @@ class ChispaRepository(
                 createdAt = System.currentTimeMillis(),
             ),
         )
-        dao.touchConversation(conversationId, System.currentTimeMillis())
+        dao.touchConversation(convId, System.currentTimeMillis())
         awardXpAndStreak(languageCode, reply.xpAwarded)
+
+        return convId to reply
     }
 
     suspend fun addMemory(
@@ -757,14 +679,9 @@ class ChispaRepository(
     suspend fun setRoastIntensity(intensity: RoastIntensity) = preferencesStore.setRoastIntensity(intensity)
     suspend fun setAutoSpeak(enabled: Boolean) = preferencesStore.setAutoSpeak(enabled)
     suspend fun setConversationMode(enabled: Boolean) = preferencesStore.setConversationMode(enabled)
-    suspend fun setResponseMode(mode: ResponseMode) = preferencesStore.setResponseMode(mode)
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) = preferencesStore.setTtsVoiceMode(mode)
     suspend fun setKokoroVoiceId(languageCode: String, voiceId: String) =
         preferencesStore.setKokoroVoiceId(languageCode, voiceId)
-
-    companion object {
-        private const val MAX_PROMPT_MEMORIES = 4
-    }
 
     /**
      * Deterministic adaptive placement score matching FreeLingo's CEFR banding.

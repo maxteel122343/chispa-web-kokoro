@@ -79,7 +79,6 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.local.UserLanguageEntity
 import com.example.data.model.CefrLevel
-import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.VoiceInteractionState
@@ -104,12 +103,10 @@ import com.example.ui.theme.SparkOrangeSoft
 fun VoiceHomeScreen(
     activeLanguage: UserLanguageEntity?,
     roastIntensity: RoastIntensity,
-    responseMode: ResponseMode,
     voiceState: VoiceInteractionState,
     conversationModeEnabled: Boolean,
     isLiveAiEnabled: Boolean,
     onToggleConversationMode: (Boolean) -> Unit,
-    onToggleTutorMode: (Boolean) -> Unit,
     onStartListening: () -> Unit,
     onStopListening: () -> Unit,
     onSubmitText: (String) -> Unit,
@@ -475,57 +472,6 @@ fun VoiceHomeScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            val tutorModeEnabled = responseMode == ResponseMode.TUTOR
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = if (tutorModeEnabled) SparkOrangeSoft else ChispaWhite,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (tutorModeEnabled) SparkOrange.copy(alpha = 0.45f) else ChispaBorder,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("tutor_mode_card"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.tutor_mode_label),
-                            style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
-                        )
-                        Text(
-                            text = if (tutorModeEnabled) {
-                                stringResource(R.string.tutor_mode_active)
-                            } else {
-                                stringResource(R.string.tutor_mode_inactive)
-                            },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                color = if (tutorModeEnabled) SparkOrangeDark else InkMuted,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = tutorModeEnabled,
-                        onCheckedChange = onToggleTutorMode,
-                        modifier = Modifier.testTag("tutor_mode_switch"),
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = ChispaWhite,
-                            checkedTrackColor = SparkOrange,
-                        ),
-                    )
-                }
-            }
-
             AnimatedVisibility(visible = voiceState.phase == VoicePhase.LISTENING) {
                 VoiceWaveformIndicator(
                     audioLevel = voiceState.audioLevel,
@@ -735,147 +681,76 @@ fun VoiceHomeScreen(
                 }
             }
 
-            // Live streaming response preview
-            AnimatedVisibility(
-                visible = voiceState.isStreaming &&
-                    (voiceState.streamingText.isNotBlank() || voiceState.streamingReply != null),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 18.dp),
-                ) {
-                    if (voiceState.lastUserUtterance.isNotBlank()) {
-                        Text(
-                            text = "You: \"${voiceState.lastUserUtterance}\"",
-                            style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp),
-                            textAlign = TextAlign.Start,
-                        )
-                    }
-                    val partial = voiceState.streamingReply
-                    val hasStructuredPartial = partial != null &&
-                        partial.responseMode == ResponseMode.TUTOR &&
-                        (partial.correction.isNotBlank() || partial.roast.isNotBlank() || partial.nextChallenge.isNotBlank())
-                    if (hasStructuredPartial && partial != null) {
-                        TutorStructuredCard(
-                            correction = partial.correction,
-                            roast = partial.roast,
-                            nextChallenge = partial.nextChallenge,
-                            isPlaceholder = false,
-                        )
-                    } else if (voiceState.streamingText.isNotBlank()) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("voice_streaming_card"),
-                            shape = RoundedCornerShape(18.dp),
-                            color = ChispaWhite,
-                            border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.4f)),
-                        ) {
-                            Text(
-                                text = voiceState.streamingText,
-                                style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
-                                modifier = Modifier.padding(16.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
             // Latest tutor feedback card
-            if (!voiceState.isStreaming) {
-                voiceState.lastReply?.let { reply ->
-                    Spacer(modifier = Modifier.height(18.dp))
-                    if (voiceState.lastUserUtterance.isNotBlank()) {
-                        Text(
-                            text = "You: \"${voiceState.lastUserUtterance}\"",
-                            style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp),
-                            textAlign = TextAlign.Start,
-                        )
-                    }
-                    val hasStructuredReply = reply.responseMode == ResponseMode.TUTOR &&
-                        (reply.correction.isNotBlank() || reply.roast.isNotBlank() || reply.nextChallenge.isNotBlank())
-                    if (hasStructuredReply) {
-                        TutorStructuredCard(
-                            correction = reply.correction,
-                            roast = reply.roast,
-                            nextChallenge = reply.nextChallenge,
-                            isPlaceholder = reply.isPlaceholder,
-                        )
-                    } else {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("voice_dynamic_reply_card"),
-                            shape = RoundedCornerShape(18.dp),
-                            color = ChispaWhite,
-                            border = BorderStroke(1.dp, ChispaBorder),
-                        ) {
-                            Text(
-                                text = reply.spokenText,
-                                style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
-                                modifier = Modifier.padding(16.dp),
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            voiceState.lastReply?.let { reply ->
+                Spacer(modifier = Modifier.height(18.dp))
+                if (voiceState.lastUserUtterance.isNotBlank()) {
+                    Text(
+                        text = "You: \"${voiceState.lastUserUtterance}\"",
+                        style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        textAlign = TextAlign.Start,
+                    )
+                }
+                TutorStructuredCard(
+                    correction = reply.correction,
+                    roast = reply.roast,
+                    nextChallenge = reply.nextChallenge,
+                    isPlaceholder = reply.isPlaceholder,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = { onSpeakText(reply.spokenText) },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        TextButton(
-                            onClick = { onSpeakText(reply.spokenText) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = null,
-                                tint = SparkOrangeDark,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Replay",
-                                style = MaterialTheme.typography.labelLarge.copy(color = SparkOrangeDark),
-                            )
-                        }
-                        TextButton(
-                            onClick = {
-                                onSavePhrase(
-                                    voiceState.lastUserUtterance.ifBlank { "Speaking phrase" },
-                                    reply.correction.ifBlank { reply.spokenText },
-                                )
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.BookmarkAdd,
-                                contentDescription = null,
-                                tint = InkSecondary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Save to Cards",
-                                style = MaterialTheme.typography.labelLarge.copy(color = InkSecondary),
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = null,
+                            tint = SparkOrangeDark,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Replay",
+                            style = MaterialTheme.typography.labelLarge.copy(color = SparkOrangeDark),
+                        )
                     }
-                    if (reply.isPlaceholder) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        AiPlaceholderNotice()
+                    TextButton(
+                        onClick = {
+                            onSavePhrase(
+                                voiceState.lastUserUtterance.ifBlank { "Speaking phrase" },
+                                reply.correction,
+                            )
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdd,
+                            contentDescription = null,
+                            tint = InkSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Save to Cards",
+                            style = MaterialTheme.typography.labelLarge.copy(color = InkSecondary),
+                        )
                     }
+                }
+                if (reply.isPlaceholder) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    AiPlaceholderNotice()
                 }
             }
 
-            if (voiceState.lastReply == null && !voiceState.isStreaming && !isLiveAiEnabled) {
+            if (voiceState.lastReply == null && !isLiveAiEnabled) {
                 Spacer(modifier = Modifier.height(24.dp))
                 AiPlaceholderNotice()
             }

@@ -4,30 +4,20 @@ import com.example.data.local.TutorMemoryEntity
 import com.example.data.model.ActiveGrammarVoiceContext
 import com.example.data.model.CefrLevel
 import com.example.data.model.GeneratedCardDraft
-import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.TutorReply
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 
 /**
  * Contract for Chispa's AI tutor capabilities.
  *
- * When `BuildConfig.CHISPA_CHAT_URL` is configured and the user is authenticated,
- * [QwenTutorAiRepository] calls the authenticated server proxy and falls back to
- * [LocalPlaceholderTutorAiRepository] if offline or on error. When no proxy is configured,
+ * When `BuildConfig.QWEN_API_KEY` is configured via the Secrets panel in AI Studio (`.env`),
+ * [QwenTutorAiRepository] calls the OpenAI-compatible Qwen endpoint and falls back to
+ * [LocalPlaceholderTutorAiRepository] if offline or on error. When no key is configured,
  * [LocalPlaceholderTutorAiRepository] is used directly for full offline functionality.
  */
-sealed interface TutorTurnEvent {
-    data class PartialText(val previewText: String, val partialReply: TutorReply) : TutorTurnEvent
-    data class SpeechSegmentReady(val index: Int, val text: String) : TutorTurnEvent
-    data class Completed(val reply: TutorReply) : TutorTurnEvent
-    data class Failed(val error: Throwable) : TutorTurnEvent
-}
-
 interface TutorAiRepository {
     val isPlaceholderMode: Boolean
 
@@ -40,41 +30,7 @@ interface TutorAiRepository {
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext? = null,
-        responseMode: ResponseMode = ResponseMode.DYNAMIC,
     ): TutorReply
-
-    fun streamReplyToMessage(
-        userText: String,
-        targetLanguageCode: String,
-        nativeLanguageCode: String,
-        cefrLevel: CefrLevel,
-        roastIntensity: RoastIntensity,
-        activeSituation: StudySituation?,
-        memories: List<TutorMemoryEntity>,
-        grammarContext: ActiveGrammarVoiceContext? = null,
-        responseMode: ResponseMode = ResponseMode.DYNAMIC,
-    ): Flow<TutorTurnEvent> = flow {
-        val reply = replyToMessage(
-            userText = userText,
-            targetLanguageCode = targetLanguageCode,
-            nativeLanguageCode = nativeLanguageCode,
-            cefrLevel = cefrLevel,
-            roastIntensity = roastIntensity,
-            activeSituation = activeSituation,
-            memories = memories,
-            grammarContext = grammarContext,
-            responseMode = responseMode,
-        )
-        val segments = if (reply.responseMode == ResponseMode.TUTOR) {
-            listOf(reply.correction, reply.roast, reply.nextChallenge).filter { it.isNotBlank() }
-        } else {
-            listOf(reply.spokenText).filter { it.isNotBlank() }
-        }
-        segments.forEachIndexed { idx, seg ->
-            emit(TutorTurnEvent.SpeechSegmentReady(index = idx, text = seg))
-        }
-        emit(TutorTurnEvent.Completed(reply))
-    }
 
     suspend fun generateFlashcards(
         topic: String,
@@ -104,46 +60,25 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext?,
-        responseMode: ResponseMode,
     ): TutorReply {
         // Short natural beat so thinking animations feel responsive.
-        delay(350L)
+        delay(450L)
 
         val trimmed = userText.trim()
         val language = SupportedLanguages.byCode(targetLanguageCode)
         val nativeLabel = SupportedLanguages.nativeName(nativeLanguageCode)
         val wordCount = trimmed.split(Regex("\\s+")).count { it.isNotBlank() }
-        val xp = (10 + (wordCount.coerceAtMost(20) / 2) + if (activeSituation != null || grammarContext != null) 5 else 0)
-        val memorySuggestion = if (wordCount in 1..4) {
-            "Practice expanding short answers with one reason or detail (${language.code})."
-        } else null
-
-        if (responseMode == ResponseMode.DYNAMIC) {
-            val dynamicReply = buildDynamicReply(
-                userText = trimmed,
-                languageName = language.name,
-                cefrLevel = cefrLevel,
-                roastIntensity = roastIntensity,
-                activeSituation = activeSituation,
-                grammarContext = grammarContext,
-                wordCount = wordCount,
-            )
-            return TutorReply(
-                correction = "",
-                roast = "",
-                nextChallenge = "",
-                spokenText = dynamicReply,
-                xpAwarded = xp,
-                isPlaceholder = true,
-                memorySuggestion = memorySuggestion,
-                responseMode = ResponseMode.DYNAMIC,
-            )
-        }
 
         val correction = buildCorrection(trimmed, language.name, cefrLevel, wordCount, grammarContext)
         val roast = buildRoast(roastIntensity, cefrLevel, activeSituation, grammarContext, memories.size, wordCount)
         val nextChallenge = buildNextChallenge(language.name, nativeLabel, cefrLevel, activeSituation, grammarContext, memories)
         val spokenText = "$correction $roast $nextChallenge"
+
+        val memorySuggestion = if (wordCount in 1..4) {
+            "Practice expanding short answers with one reason or detail (${language.code})."
+        } else null
+
+        val xp = (10 + (wordCount.coerceAtMost(20) / 2) + if (activeSituation != null || grammarContext != null) 5 else 0)
 
         return TutorReply(
             correction = correction,
@@ -153,36 +88,7 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
             xpAwarded = xp,
             isPlaceholder = true,
             memorySuggestion = memorySuggestion,
-            responseMode = ResponseMode.TUTOR,
         )
-    }
-
-    private fun buildDynamicReply(
-        userText: String,
-        languageName: String,
-        cefrLevel: CefrLevel,
-        roastIntensity: RoastIntensity,
-        activeSituation: StudySituation?,
-        grammarContext: ActiveGrammarVoiceContext?,
-        wordCount: Int,
-    ): String {
-        val tonePrefix = when (roastIntensity) {
-            RoastIntensity.PLAYFUL -> "Nice!"
-            RoastIntensity.SPICY -> "Fair enough —"
-            RoastIntensity.SURGICAL -> "Clear start."
-        }
-        return when {
-            wordCount == 0 ->
-                "I didn't catch that. Say one quick sentence in $languageName and let's roll."
-            activeSituation != null ->
-                "$tonePrefix Staying in ${activeSituation.title}, try answering naturally in one short sentence to reach: ${activeSituation.objective}"
-            grammarContext != null ->
-                "$tonePrefix Nice try with ${grammarContext.topicTitle}. Say another short $languageName sentence using the same rule."
-            wordCount <= 3 ->
-                "$tonePrefix \"$userText\" works, now give me one more detail in $languageName (${cefrLevel.code})."
-            else ->
-                "$tonePrefix Good flow in $languageName! What happened right after that?"
-        }
     }
 
     override suspend fun generateFlashcards(

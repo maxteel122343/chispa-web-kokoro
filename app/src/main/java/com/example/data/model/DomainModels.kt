@@ -131,19 +131,6 @@ data class AssessmentQuestion(
     val correct: String,
 )
 
-enum class ResponseMode(val title: String, val subtitle: String) {
-    DYNAMIC("Conversa Dinâmica", "Natural e livre · corrige só quando útil"),
-    TUTOR("Modo Tutor", "Estilo Oddi · [CORREÇÃO] / [ROAST] / [DESAFIO]");
-
-    val wireName: String
-        get() = name.lowercase()
-
-    companion object {
-        fun fromName(raw: String): ResponseMode =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: DYNAMIC
-    }
-}
-
 @Immutable
 data class TutorReply(
     val correction: String,
@@ -153,7 +140,6 @@ data class TutorReply(
     val xpAwarded: Int,
     val isPlaceholder: Boolean = true,
     val memorySuggestion: String? = null,
-    val responseMode: ResponseMode = ResponseMode.TUTOR,
 )
 
 @Immutable
@@ -178,9 +164,6 @@ data class VoiceInteractionState(
     val partialTranscript: String = "",
     val lastUserUtterance: String = "",
     val lastReply: TutorReply? = null,
-    val streamingReply: TutorReply? = null,
-    val streamingText: String = "",
-    val isStreaming: Boolean = false,
     val audioLevel: Float = 0f,
     val errorMessage: String? = null,
     val activeSituation: StudySituation? = null,

@@ -4,7 +4,7 @@ package com.example.data.model
  * Rich offline seed catalog for Games (Error Detective, Sentence Order, Vocabulary Pairs),
  * Grammar Practice (5 questions per topic: 3 MCQ + 2 fill-blank), and Starter Phrasebook.
  *
- * Ensures 100% offline playability when the chat proxy is absent or the device has no network.
+ * Ensures 100% offline playability when QWEN_API_KEY is absent or the device has no network.
  */
 object PracticeCatalog {
     const val DAILY_GAME_XP_CAP = 45
