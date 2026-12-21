@@ -5,11 +5,14 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.ChatProxyException
 import com.example.data.ai.LocalPlaceholderTutorAiRepository
 import com.example.data.ai.QwenTutorAiRepository
 import com.example.data.ai.TutorAiRepository
 import com.example.data.ai.TutorTurnEvent
 import java.io.Closeable
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import com.example.data.local.ChispaDatabase
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
@@ -566,7 +569,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                                     streamingReply = null,
                                     isStreaming = false,
                                     audioLevel = 0f,
-                                    errorMessage = "Não foi possível conectar à IA. Tente novamente.",
+                                    errorMessage = formatAiError(event.error),
                                 )
                             }
                         }
@@ -607,7 +610,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                         isStreaming = false,
                         streamingText = "",
                         streamingReply = null,
-                        errorMessage = "Não foi possível conectar à IA. Tente novamente.",
+                        errorMessage = formatAiError(error),
                     )
                 }
             }
@@ -786,7 +789,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             _chatStreamingText.value = ""
                             _chatStreamingReply.value = null
-                            _statusBanner.value = "Não foi possível conectar à IA. Tente novamente."
+                            _statusBanner.value = formatAiError(event.error)
                         }
                     }
                 }
@@ -804,7 +807,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                     activeSpeechSessionId = null
                     voiceController.stopSpeaking()
                 }
-                _statusBanner.value = "Não foi possível conectar à IA. Tente novamente."
+                _statusBanner.value = formatAiError(error)
             } finally {
                 _chatStreamingText.value = ""
                 _chatStreamingReply.value = null
@@ -1022,6 +1025,14 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         }
         _statusBanner.value = "Entre na sua conta para usar IA e Kokoro."
         return false
+    }
+
+    private fun formatAiError(error: Throwable): String = when (error) {
+        is SupabaseSessionRequiredException -> error.message ?: "Entre na sua conta para usar a IA."
+        is ChatProxyException -> "Erro na IA (HTTP ${error.statusCode}): ${error.message}"
+        is SocketTimeoutException -> "Tempo esgotado ao conectar à IA. Tente novamente."
+        is UnknownHostException -> "Sem conexão com o servidor da IA. Verifique a internet."
+        else -> "Não foi possível conectar à IA (${error::class.simpleName}). Tente novamente."
     }
 
     override fun onCleared() {

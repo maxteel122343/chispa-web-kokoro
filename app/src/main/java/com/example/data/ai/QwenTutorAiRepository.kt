@@ -23,6 +23,7 @@ import io.ktor.client.request.post
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
@@ -31,8 +32,9 @@ import io.ktor.serialization.kotlinx.json.json
 import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -56,6 +58,11 @@ import java.io.Closeable
  * - Auth errors ([SupabaseSessionRequiredException] / HTTP 401) always propagate immediately.
  * - For streaming turns, non-streaming JSON fallback only runs if zero text chunks were emitted.
  */
+class ChatProxyException(
+    val statusCode: Int,
+    override val message: String,
+) : Exception(message)
+
 class QwenTutorAiRepository(
     private val chatEndpoint: String = BuildConfig.CHISPA_CHAT_URL,
     private val accessTokenProvider: suspend () -> String? = { null },
@@ -145,7 +152,7 @@ class QwenTutorAiRepository(
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext?,
         responseMode: ResponseMode,
-    ): Flow<TutorTurnEvent> = flow {
+    ): Flow<TutorTurnEvent> = channelFlow {
         if (!isChatEndpointConfigured(chatEndpoint)) {
             val reply = fallbackRepository.replyToMessage(
                 userText = userText,
@@ -158,9 +165,9 @@ class QwenTutorAiRepository(
                 grammarContext = grammarContext,
                 responseMode = responseMode,
             )
-            emitSegmentsForReply(reply)
-            emit(TutorTurnEvent.Completed(reply))
-            return@flow
+            sendSegmentsForReply(reply)
+            send(TutorTurnEvent.Completed(reply))
+            return@channelFlow
         }
 
         val accessToken = accessTokenProvider()?.takeIf(String::isNotBlank)
@@ -211,11 +218,18 @@ class QwenTutorAiRepository(
                     throw SupabaseSessionRequiredException()
                 }
                 if (!response.status.isSuccess()) {
-                    throw IllegalStateException("Chat stream returned HTTP ${response.status.value}")
+                    val errorBody = runCatching { response.bodyAsText() }.getOrDefault("").take(200)
+                    val detail = extractProxyError(errorBody)
+                    throw ChatProxyException(
+                        statusCode = response.status.value,
+                        message = detail ?: "HTTP ${response.status.value}",
+                    )
                 }
 
-                val contentType = response.contentType()
-                val isSse = contentType?.match(ContentType.Text.EventStream) == true
+                val responseContentType = response.contentType()
+                val isSse = responseContentType != null &&
+                    responseContentType.contentType.equals("text", ignoreCase = true) &&
+                    responseContentType.contentSubtype.equals("event-stream", ignoreCase = true)
                 if (!isSse) {
                     handledAsJson = true
                     jsonFallbackBody = response.body<ProxyChatResponse>()
@@ -223,7 +237,7 @@ class QwenTutorAiRepository(
                 }
 
                 val channel = response.bodyAsChannel()
-                while (!channel.isClosedForRead) {
+                while (true) {
                     val line = channel.readUTF8Line() ?: break
                     val trimmed = line.trim()
                     if (!trimmed.startsWith("data:")) continue
@@ -240,7 +254,7 @@ class QwenTutorAiRepository(
                     if (responseMode == ResponseMode.DYNAMIC) {
                         val completedSegments = dynamicSplitter!!.append(delta)
                         val liveText = accumulated.toString().trim()
-                        emit(
+                        send(
                             TutorTurnEvent.PartialText(
                                 previewText = liveText,
                                 partialReply = TutorReply(
@@ -255,19 +269,19 @@ class QwenTutorAiRepository(
                             ),
                         )
                         completedSegments.forEach { seg ->
-                            emit(TutorTurnEvent.SpeechSegmentReady(index = segmentIndex++, text = seg))
+                            send(TutorTurnEvent.SpeechSegmentReady(index = segmentIndex++, text = seg))
                         }
                     } else {
                         val closedSections = tutorParser!!.append(delta)
                         val partialReply = tutorParser.buildPartialReply()
-                        emit(
+                        send(
                             TutorTurnEvent.PartialText(
                                 previewText = partialReply.spokenText,
                                 partialReply = partialReply,
                             ),
                         )
                         closedSections.forEach { seg ->
-                            emit(TutorTurnEvent.SpeechSegmentReady(index = segmentIndex++, text = seg))
+                            send(TutorTurnEvent.SpeechSegmentReady(index = segmentIndex++, text = seg))
                         }
                     }
                 }
@@ -285,9 +299,9 @@ class QwenTutorAiRepository(
                     hasGrammarContext = grammarContext != null,
                     responseMode = responseMode,
                 )
-                emitSegmentsForReply(reply)
-                emit(TutorTurnEvent.Completed(reply))
-                return@flow
+                sendSegmentsForReply(reply)
+                send(TutorTurnEvent.Completed(reply))
+                return@channelFlow
             }
 
             val finalRaw = accumulated.toString().trim()
@@ -301,7 +315,7 @@ class QwenTutorAiRepository(
                 tutorParser!!.flushRemaining()
             }
             tailSegments.forEach { seg ->
-                emit(TutorTurnEvent.SpeechSegmentReady(index = segmentIndex++, text = seg))
+                send(TutorTurnEvent.SpeechSegmentReady(index = segmentIndex++, text = seg))
             }
 
             val finalReply = parseTutorReply(
@@ -311,17 +325,17 @@ class QwenTutorAiRepository(
                 hasGrammarContext = grammarContext != null,
                 responseMode = responseMode,
             )
-            emit(TutorTurnEvent.Completed(finalReply))
+            send(TutorTurnEvent.Completed(finalReply))
         } catch (error: SupabaseSessionRequiredException) {
             throw error
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
             if (emittedAnyChunk) {
-                Log.w(TAG, "Chat stream interrupted after partial output (${ex::class.simpleName}).")
-                emit(TutorTurnEvent.Failed(ex))
+                Log.w(TAG, "Chat stream interrupted after partial output (${ex::class.simpleName}: ${ex.message}).")
+                send(TutorTurnEvent.Failed(ex))
             } else {
-                Log.w(TAG, "Chat stream failed before first chunk (${ex::class.simpleName}); trying single JSON fallback.")
+                Log.w(TAG, "Chat stream failed before first chunk (${ex::class.simpleName}: ${ex.message}); trying single JSON fallback.")
                 val rawFallback = requestChatCompletion(
                     messages = messages,
                     temperature = temperature,
@@ -335,16 +349,16 @@ class QwenTutorAiRepository(
                         hasGrammarContext = grammarContext != null,
                         responseMode = responseMode,
                     )
-                    emitSegmentsForReply(reply)
-                    emit(TutorTurnEvent.Completed(reply))
+                    sendSegmentsForReply(reply)
+                    send(TutorTurnEvent.Completed(reply))
                 } else {
-                    emit(TutorTurnEvent.Failed(ex))
+                    send(TutorTurnEvent.Failed(ex))
                 }
             }
         }
     }.flowOn(Dispatchers.IO)
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<TutorTurnEvent>.emitSegmentsForReply(
+    private suspend fun ProducerScope<TutorTurnEvent>.sendSegmentsForReply(
         reply: TutorReply,
     ) {
         val segments = if (reply.responseMode == ResponseMode.TUTOR) {
@@ -355,7 +369,7 @@ class QwenTutorAiRepository(
             emitted.ifEmpty { listOf(reply.spokenText).filter { it.isNotBlank() } }
         }
         segments.forEachIndexed { idx, seg ->
-            emit(TutorTurnEvent.SpeechSegmentReady(index = idx, text = seg))
+            send(TutorTurnEvent.SpeechSegmentReady(index = idx, text = seg))
         }
     }
 
@@ -478,7 +492,8 @@ class QwenTutorAiRepository(
                 throw SupabaseSessionRequiredException()
             }
             if (!response.status.isSuccess()) {
-                Log.w(TAG, "Chat proxy returned HTTP ${response.status.value}.")
+                val errorBody = runCatching { response.bodyAsText() }.getOrDefault("").take(200)
+                Log.w(TAG, "Chat proxy returned HTTP ${response.status.value}: ${extractProxyError(errorBody) ?: "no body"}")
                 return@withContext null
             }
 
@@ -493,7 +508,7 @@ class QwenTutorAiRepository(
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
-            Log.w(TAG, "Chat proxy request failed (${ex::class.simpleName}).")
+            Log.w(TAG, "Chat proxy request failed (${ex::class.simpleName}: ${ex.message}).")
             null
         }
     }
@@ -548,6 +563,16 @@ class QwenTutorAiRepository(
                 connectTimeoutMillis = 15_000L
                 requestTimeoutMillis = 45_000L
                 socketTimeoutMillis = 45_000L
+            }
+        }
+
+        internal fun extractProxyError(rawBody: String): String? {
+            if (rawBody.isBlank()) return null
+            return try {
+                val root = json.parseToJsonElement(rawBody).jsonObject
+                root["error"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (_: Exception) {
+                null
             }
         }
 
