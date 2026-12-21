@@ -109,6 +109,12 @@ class SupabaseRepository(
 
     fun currentUserId(): String? = (authState.value as? AuthUiState.SignedIn)?.user?.id
 
+    fun currentAccessToken(): String? = cachedClient
+        ?.auth
+        ?.currentSessionOrNull()
+        ?.accessToken
+        ?.takeIf { it.isNotBlank() }
+
     // ── Auth ────────────────────────────────────────────────────────────────
     suspend fun signInWithEmail(email: String, password: String): Result<AuthUser> =
         withContext(Dispatchers.IO) {

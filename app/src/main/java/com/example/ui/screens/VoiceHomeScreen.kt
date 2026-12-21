@@ -79,6 +79,7 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.local.UserLanguageEntity
 import com.example.data.model.CefrLevel
+import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.VoiceInteractionState
@@ -103,10 +104,12 @@ import com.example.ui.theme.SparkOrangeSoft
 fun VoiceHomeScreen(
     activeLanguage: UserLanguageEntity?,
     roastIntensity: RoastIntensity,
+    responseMode: ResponseMode,
     voiceState: VoiceInteractionState,
     conversationModeEnabled: Boolean,
     isLiveAiEnabled: Boolean,
     onToggleConversationMode: (Boolean) -> Unit,
+    onSetResponseMode: (ResponseMode) -> Unit,
     onStartListening: () -> Unit,
     onStopListening: () -> Unit,
     onSubmitText: (String) -> Unit,
@@ -472,6 +475,60 @@ fun VoiceHomeScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Dedicated response mode toggle (Dynamic vs Oddi-style Tutor)
+            val isTutorMode = responseMode == ResponseMode.TUTOR
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (isTutorMode) SparkOrangeSoft else ChispaWhite,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isTutorMode) SparkOrange.copy(alpha = 0.5f) else ChispaBorder,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tutor_mode_card"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.tutor_mode_label),
+                            style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
+                        )
+                        Text(
+                            text = if (isTutorMode) {
+                                stringResource(R.string.tutor_mode_active)
+                            } else {
+                                stringResource(R.string.tutor_mode_dynamic)
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = if (isTutorMode) SparkOrangeDark else InkMuted,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = isTutorMode,
+                        onCheckedChange = { enabled ->
+                            onSetResponseMode(if (enabled) ResponseMode.TUTOR else ResponseMode.DYNAMIC)
+                        },
+                        modifier = Modifier.testTag("tutor_mode_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ChispaWhite,
+                            checkedTrackColor = SparkOrange,
+                        ),
+                    )
+                }
+            }
+
             AnimatedVisibility(visible = voiceState.phase == VoicePhase.LISTENING) {
                 VoiceWaveformIndicator(
                     audioLevel = voiceState.audioLevel,
@@ -681,8 +738,49 @@ fun VoiceHomeScreen(
                 }
             }
 
+            // Live streaming partial reply preview while thinking
+            AnimatedVisibility(
+                visible = voiceState.phase == VoicePhase.THINKING &&
+                    (voiceState.streamingText.isNotBlank() || voiceState.streamingReply != null),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val preview = voiceState.streamingReply
+                    val hasStructuredPreview = preview != null &&
+                        (preview.correction.isNotBlank() || preview.roast.isNotBlank() || preview.nextChallenge.isNotBlank())
+                    if (hasStructuredPreview && preview != null) {
+                        TutorStructuredCard(
+                            correction = preview.correction,
+                            roast = preview.roast,
+                            nextChallenge = preview.nextChallenge,
+                            isPlaceholder = false,
+                            modifier = Modifier.testTag("voice_streaming_preview"),
+                        )
+                    } else {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("voice_streaming_preview"),
+                            shape = RoundedCornerShape(18.dp),
+                            color = ChispaWhite,
+                            border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.45f)),
+                        ) {
+                            Text(
+                                text = voiceState.streamingText.ifBlank { preview?.spokenText.orEmpty() },
+                                style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Latest tutor feedback card
-            voiceState.lastReply?.let { reply ->
+            voiceState.lastReply?.takeIf { voiceState.phase != VoicePhase.THINKING || voiceState.streamingText.isBlank() }?.let { reply ->
                 Spacer(modifier = Modifier.height(18.dp))
                 if (voiceState.lastUserUtterance.isNotBlank()) {
                     Text(
@@ -694,12 +792,30 @@ fun VoiceHomeScreen(
                         textAlign = TextAlign.Start,
                     )
                 }
-                TutorStructuredCard(
-                    correction = reply.correction,
-                    roast = reply.roast,
-                    nextChallenge = reply.nextChallenge,
-                    isPlaceholder = reply.isPlaceholder,
-                )
+                val hasStructured = reply.correction.isNotBlank() ||
+                    reply.roast.isNotBlank() ||
+                    reply.nextChallenge.isNotBlank()
+                if (hasStructured) {
+                    TutorStructuredCard(
+                        correction = reply.correction,
+                        roast = reply.roast,
+                        nextChallenge = reply.nextChallenge,
+                        isPlaceholder = reply.isPlaceholder,
+                    )
+                } else {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        color = ChispaWhite,
+                        border = BorderStroke(1.dp, ChispaBorder),
+                    ) {
+                        Text(
+                            text = reply.spokenText,
+                            style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),

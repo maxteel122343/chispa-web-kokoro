@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import com.example.data.ai.TutorAiRepository
+import com.example.data.ai.TutorTurnEvent
 import com.example.data.local.ChispaDao
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
@@ -22,6 +23,7 @@ import com.example.data.model.GameMode
 import com.example.data.model.GameType
 import com.example.data.model.MemoryCategory
 import com.example.data.model.PracticeCatalog
+import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SeedCatalog
 import com.example.data.model.StudySituation
@@ -30,6 +32,7 @@ import com.example.data.model.TutorReply
 import com.example.data.remote.SupabaseRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -299,6 +302,7 @@ class ChispaRepository(
             activeSituation = situation,
             memories = recentMemories,
             grammarContext = grammarContext,
+            responseMode = prefs.responseMode,
         )
 
         dao.insertMessage(
@@ -317,6 +321,81 @@ class ChispaRepository(
         awardXpAndStreak(languageCode, reply.xpAwarded)
 
         return convId to reply
+    }
+
+    /**
+     * Streams a tutor turn for low-latency UI + progressive Kokoro synthesis.
+     * Persists the assistant message and awards XP strictly once upon [TutorTurnEvent.Completed].
+     */
+    fun streamTutorTurn(
+        conversationId: Long?,
+        languageCode: String,
+        userText: String,
+        source: String,
+        situation: StudySituation?,
+        grammarContext: ActiveGrammarVoiceContext? = null,
+        onConversationReady: (Long) -> Unit = {},
+    ): Flow<TutorTurnEvent> = flow {
+        val cleanText = userText.trim()
+        val convId = conversationId ?: createConversation(
+            languageCode = languageCode,
+            title = situation?.title
+                ?: grammarContext?.let { "Grammar · ${it.topicTitle}" }
+                ?: cleanText.take(36).ifBlank { "Chispa Session" },
+            source = source,
+            situationId = situation?.id,
+        )
+        onConversationReady(convId)
+
+        val now = System.currentTimeMillis()
+        dao.insertMessage(
+            MessageEntity(
+                conversationId = convId,
+                role = "user",
+                content = cleanText,
+                isPlaceholder = false,
+                createdAt = now,
+            ),
+        )
+        dao.touchConversation(convId, now)
+
+        val prefs = preferencesStore.preferences.first()
+        val langEntity = dao.getLanguage(languageCode)
+        val level = CefrLevel.fromCode(langEntity?.cefrLevel ?: "A1")
+        val recentMemories = dao.getRecentMemories()
+
+        var persisted = false
+        aiRepository.streamReplyToMessage(
+            userText = cleanText,
+            targetLanguageCode = languageCode,
+            nativeLanguageCode = prefs.nativeLanguage,
+            cefrLevel = level,
+            roastIntensity = prefs.roastIntensity,
+            activeSituation = situation,
+            memories = recentMemories,
+            grammarContext = grammarContext,
+            responseMode = prefs.responseMode,
+        ).collect { event ->
+            if (event is TutorTurnEvent.Completed && !persisted) {
+                persisted = true
+                val reply = event.reply
+                dao.insertMessage(
+                    MessageEntity(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = reply.spokenText,
+                        correction = reply.correction,
+                        roast = reply.roast,
+                        nextChallenge = reply.nextChallenge,
+                        isPlaceholder = reply.isPlaceholder,
+                        createdAt = System.currentTimeMillis(),
+                    ),
+                )
+                dao.touchConversation(convId, System.currentTimeMillis())
+                awardXpAndStreak(languageCode, reply.xpAwarded)
+            }
+            emit(event)
+        }
     }
 
     suspend fun addMemory(
@@ -677,8 +756,11 @@ class ChispaRepository(
 
     suspend fun setNativeLanguage(code: String) = preferencesStore.setNativeLanguage(code)
     suspend fun setRoastIntensity(intensity: RoastIntensity) = preferencesStore.setRoastIntensity(intensity)
+    suspend fun setResponseMode(mode: ResponseMode) = preferencesStore.setResponseMode(mode)
     suspend fun setAutoSpeak(enabled: Boolean) = preferencesStore.setAutoSpeak(enabled)
     suspend fun setConversationMode(enabled: Boolean) = preferencesStore.setConversationMode(enabled)
+    suspend fun setContinuousSilenceMs(value: Long) = preferencesStore.setContinuousSilenceMs(value)
+    suspend fun setContinuousRestartDelayMs(value: Long) = preferencesStore.setContinuousRestartDelayMs(value)
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) = preferencesStore.setTtsVoiceMode(mode)
     suspend fun setKokoroVoiceId(languageCode: String, voiceId: String) =
         preferencesStore.setKokoroVoiceId(languageCode, voiceId)

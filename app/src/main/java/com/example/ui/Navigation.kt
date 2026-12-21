@@ -138,6 +138,8 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val isLoadingKokoroVoices by viewModel.isLoadingKokoroVoices.collectAsStateWithLifecycle()
     val kokoroVoicesError by viewModel.kokoroVoicesError.collectAsStateWithLifecycle()
     val isChatSending by viewModel.isChatSending.collectAsStateWithLifecycle()
+    val chatStreamingText by viewModel.chatStreamingText.collectAsStateWithLifecycle()
+    val chatStreamingReply by viewModel.chatStreamingReply.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
@@ -284,10 +286,12 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                         VoiceHomeScreen(
                             activeLanguage = activeLanguage,
                             roastIntensity = preferences.roastIntensity,
+                            responseMode = preferences.responseMode,
                             voiceState = voiceState,
                             conversationModeEnabled = preferences.conversationModeEnabled,
                             isLiveAiEnabled = viewModel.isLiveAiEnabled,
                             onToggleConversationMode = viewModel::setConversationMode,
+                            onSetResponseMode = viewModel::setResponseMode,
                             onStartListening = viewModel::startVoiceListening,
                             onStopListening = viewModel::stopVoiceListening,
                             onSubmitText = viewModel::submitVoiceUtterance,
@@ -316,6 +320,11 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             selectedChatId = selectedChatId,
                             messages = chatMessages,
                             isSending = isChatSending,
+                            streamingText = chatStreamingText,
+                            streamingReply = chatStreamingReply,
+                            responseMode = preferences.responseMode,
+                            isLiveAiEnabled = viewModel.isLiveAiEnabled,
+                            onSetResponseMode = viewModel::setResponseMode,
                             onSelectConversation = viewModel::selectConversation,
                             onNewChat = viewModel::startNewChat,
                             onDeleteConversation = viewModel::deleteConversation,
