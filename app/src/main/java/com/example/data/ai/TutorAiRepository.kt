@@ -4,38 +4,19 @@ import com.example.data.local.TutorMemoryEntity
 import com.example.data.model.ActiveGrammarVoiceContext
 import com.example.data.model.CefrLevel
 import com.example.data.model.GeneratedCardDraft
-import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.TutorReply
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
-
-sealed interface TutorTurnEvent {
-    data class Partial(
-        val rawText: String,
-        val previewReply: TutorReply,
-    ) : TutorTurnEvent
-
-    data class SpeechSegment(
-        val index: Int,
-        val text: String,
-        val sectionLabel: String? = null,
-    ) : TutorTurnEvent
-
-    data class Completed(
-        val reply: TutorReply,
-    ) : TutorTurnEvent
-}
 
 /**
  * Contract for Chispa's AI tutor capabilities.
  *
- * Production requests go through the authenticated Vercel proxy (`BuildConfig.CHISPA_CHAT_URL`)
- * using the active Supabase Bearer JWT so `QWEN_API_KEY` stays strictly server-side.
- * [LocalPlaceholderTutorAiRepository] provides offline sample responses when explicitly offline.
+ * When `BuildConfig.QWEN_API_KEY` is configured via the Secrets panel in AI Studio (`.env`),
+ * [QwenTutorAiRepository] calls the OpenAI-compatible Qwen endpoint and falls back to
+ * [LocalPlaceholderTutorAiRepository] if offline or on error. When no key is configured,
+ * [LocalPlaceholderTutorAiRepository] is used directly for full offline functionality.
  */
 interface TutorAiRepository {
     val isPlaceholderMode: Boolean
@@ -49,36 +30,7 @@ interface TutorAiRepository {
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext? = null,
-        responseMode: ResponseMode = ResponseMode.DYNAMIC,
     ): TutorReply
-
-    fun streamReplyToMessage(
-        userText: String,
-        targetLanguageCode: String,
-        nativeLanguageCode: String,
-        cefrLevel: CefrLevel,
-        roastIntensity: RoastIntensity,
-        activeSituation: StudySituation?,
-        memories: List<TutorMemoryEntity>,
-        grammarContext: ActiveGrammarVoiceContext? = null,
-        responseMode: ResponseMode = ResponseMode.DYNAMIC,
-    ): Flow<TutorTurnEvent> = flow {
-        val reply = replyToMessage(
-            userText = userText,
-            targetLanguageCode = targetLanguageCode,
-            nativeLanguageCode = nativeLanguageCode,
-            cefrLevel = cefrLevel,
-            roastIntensity = roastIntensity,
-            activeSituation = activeSituation,
-            memories = memories,
-            grammarContext = grammarContext,
-            responseMode = responseMode,
-        )
-        if (reply.spokenText.isNotBlank()) {
-            emit(TutorTurnEvent.SpeechSegment(index = 0, text = reply.spokenText))
-        }
-        emit(TutorTurnEvent.Completed(reply))
-    }
 
     suspend fun generateFlashcards(
         topic: String,
@@ -108,37 +60,25 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
         grammarContext: ActiveGrammarVoiceContext?,
-        responseMode: ResponseMode,
     ): TutorReply {
-        delay(350L)
+        // Short natural beat so thinking animations feel responsive.
+        delay(450L)
 
         val trimmed = userText.trim()
         val language = SupportedLanguages.byCode(targetLanguageCode)
         val nativeLabel = SupportedLanguages.nativeName(nativeLanguageCode)
         val wordCount = trimmed.split(Regex("\\s+")).count { it.isNotBlank() }
-        val xp = (10 + (wordCount.coerceAtMost(20) / 2) + if (activeSituation != null || grammarContext != null) 5 else 0)
-
-        val memorySuggestion = if (wordCount in 1..4) {
-            "Practice expanding short answers with one reason or detail (${language.code})."
-        } else null
-
-        if (responseMode == ResponseMode.DYNAMIC) {
-            val dynamicReply = buildDynamicSample(trimmed, language.name, cefrLevel, roastIntensity, activeSituation, grammarContext)
-            return TutorReply(
-                correction = "",
-                roast = "",
-                nextChallenge = "",
-                spokenText = dynamicReply,
-                xpAwarded = xp,
-                isPlaceholder = true,
-                memorySuggestion = memorySuggestion,
-            )
-        }
 
         val correction = buildCorrection(trimmed, language.name, cefrLevel, wordCount, grammarContext)
         val roast = buildRoast(roastIntensity, cefrLevel, activeSituation, grammarContext, memories.size, wordCount)
         val nextChallenge = buildNextChallenge(language.name, nativeLabel, cefrLevel, activeSituation, grammarContext, memories)
         val spokenText = "$correction $roast $nextChallenge"
+
+        val memorySuggestion = if (wordCount in 1..4) {
+            "Practice expanding short answers with one reason or detail (${language.code})."
+        } else null
+
+        val xp = (10 + (wordCount.coerceAtMost(20) / 2) + if (activeSituation != null || grammarContext != null) 5 else 0)
 
         return TutorReply(
             correction = correction,
@@ -158,7 +98,7 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         nativeLanguageCode: String,
         cefrLevel: CefrLevel,
     ): List<GeneratedCardDraft> {
-        delay(350L)
+        delay(400L)
         val safeTopic = topic.trim().ifEmpty { "Everyday speaking" }
         val lang = SupportedLanguages.byCode(targetLanguageCode)
         val targetCount = count.coerceIn(1, 8)
@@ -225,31 +165,6 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         return "Sample ${lang.name} (${cefrLevel.code}, ${roastIntensity.title}) warm-up: Give me two quick sentences about \"$lessonTitle\" — don't overthink it, just speak!"
     }
 
-    private fun buildDynamicSample(
-        userText: String,
-        languageName: String,
-        cefrLevel: CefrLevel,
-        intensity: RoastIntensity,
-        situation: StudySituation?,
-        grammarContext: ActiveGrammarVoiceContext?,
-    ): String {
-        val contextHint = when {
-            situation != null -> " (${situation.title})"
-            grammarContext != null -> " (${grammarContext.topicTitle})"
-            else -> ""
-        }
-        val tone = when (intensity) {
-            RoastIntensity.PLAYFUL -> "Boa tentativa$contextHint!"
-            RoastIntensity.SPICY -> "Olha só$contextHint, já vi mais ousadia — mas tá indo bem!"
-            RoastIntensity.SURGICAL -> "Direto ao ponto$contextHint:"
-        }
-        return if (userText.isBlank()) {
-            "$tone Me manda uma frase completa em $languageName ($cefrLevel) para a gente conversar."
-        } else {
-            "$tone Entendi \"$userText\" em $languageName. Agora me responde em uma frase curta com mais um detalhe!"
-        }
-    }
-
     private fun buildCorrection(
         userText: String,
         languageName: String,
@@ -285,17 +200,17 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         val memoryTag = if (memoryCount > 0) " (I still remember your notes, don't think I forgot.)" else ""
         return when (intensity) {
             RoastIntensity.PLAYFUL -> when {
-                wordCount <= 3 -> "Tiny spark$sceneTag! Give me a little more fuel next time.$memoryTag"
-                else -> "Hey, not bad at all$sceneTag! Keep that rhythm going.$memoryTag"
+                wordCount <= 3 -> "Tiny spark$sceneTag! Give me a little more fuel next time — I know you've got another sentence hiding in there.$memoryTag"
+                else -> "Hey, not bad at all$sceneTag! A few wobbles, sure, but I love the confidence.$memoryTag"
             }
             RoastIntensity.SPICY -> when {
-                wordCount <= 3 -> "Oh, minimalist poetry$sceneTag? Bold choice — give me one full sentence next.$memoryTag"
-                cefrLevel.ordinal >= CefrLevel.B2.ordinal -> "Solid try$sceneTag, though that sounded slightly textbook. Loosen it up!$memoryTag"
-                else -> "Cute effort$sceneTag! Meaning landed, grammar took a scenic detour.$memoryTag"
+                wordCount <= 3 -> "Oh, minimalist poetry$sceneTag? Bold choice, Shakespeare — try using at least one full sentence on the next turn.$memoryTag"
+                cefrLevel.ordinal >= CefrLevel.B2.ordinal -> "Solid try$sceneTag, though that phrasing sounded slightly like a textbook wearing a disguise. Loosen it up!$memoryTag"
+                else -> "Cute effort$sceneTag! The meaning landed safely — even if the grammar took a scenic detour to get there.$memoryTag"
             }
             RoastIntensity.SURGICAL -> when {
-                wordCount <= 3 -> "Three words won't survive a real conversation$sceneTag. Give me a full clause.$memoryTag"
-                else -> "Passable$sceneTag, but push past safe vocabulary for ${cefrLevel.code} precision.$memoryTag"
+                wordCount <= 3 -> "Three words won't survive a real conversation$sceneTag. Commit to a complete clause with natural pacing.$memoryTag"
+                else -> "Passable$sceneTag, but you're leaning on safe vocabulary instead of pushing for ${cefrLevel.code} precision. Tighten the structure.$memoryTag"
             }
         }
     }
@@ -311,15 +226,15 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         val topMemory = memories.firstOrNull()?.content
         return when {
             situation != null ->
-                "Next turn (${situation.role}): Stay in character — ${situation.objective}"
+                "Next turn (${situation.role}): Stay in character and accomplish this — ${situation.objective}"
             grammarContext != null ->
-                "Next challenge (${grammarContext.topicTitle}): Say one natural $languageName sentence using this rule."
+                "Next challenge (${grammarContext.topicTitle}): Say one natural $languageName sentence using this rule correctly — no hesitation!"
             topMemory != null ->
-                "Next challenge ($cefrLevel): Reply in $languageName keeping \"$topMemory\" in mind."
+                "Next challenge ($cefrLevel): Answer again in $languageName with 2 crisp sentences while keeping this goal in mind: \"$topMemory\"."
             cefrLevel.ordinal <= CefrLevel.A2.ordinal ->
-                "Next challenge: Reply in $languageName with two short sentences (skip translating from $nativeLabel)."
+                "Next challenge: Reply in $languageName with two short sentences — what did you do today, and how did it feel? (Tip: skip translating from $nativeLabel word-for-word.)"
             else ->
-                "Next challenge: Give one opinion in $languageName using 'however' or 'even though'."
+                "Next challenge: Pitch one opinion in $languageName in 20 seconds using a contrast connector (like 'however' or 'even though') and zero filler words."
         }
     }
 }

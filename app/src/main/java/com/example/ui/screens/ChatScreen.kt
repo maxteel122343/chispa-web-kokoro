@@ -34,8 +34,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -46,16 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.UserLanguageEntity
-import com.example.data.model.ResponseMode
 import com.example.data.model.SupportedLanguages
-import com.example.data.model.TutorReply
 import com.example.ui.components.AiPlaceholderNotice
 import com.example.ui.components.TutorStructuredCard
 import com.example.ui.theme.ChispaBorder
@@ -74,11 +68,6 @@ fun ChatScreen(
     selectedChatId: Long?,
     messages: List<MessageEntity>,
     isSending: Boolean,
-    streamingText: String,
-    streamingReply: TutorReply?,
-    responseMode: ResponseMode,
-    isLiveAiEnabled: Boolean,
-    onSetResponseMode: (ResponseMode) -> Unit,
     onSelectConversation: (Long?) -> Unit,
     onNewChat: () -> Unit,
     onDeleteConversation: (Long) -> Unit,
@@ -91,10 +80,9 @@ fun ChatScreen(
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, streamingText.length) {
-        if (messages.isNotEmpty() || streamingText.isNotBlank()) {
-            val target = (messages.size + if (isSending && streamingText.isNotBlank()) 1 else 0) - 1
-            if (target >= 0) listState.animateScrollToItem(target)
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
@@ -151,63 +139,8 @@ fun ChatScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-            if (!isLiveAiEnabled) {
-                AiPlaceholderNotice()
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            // Dedicated Modo Tutor toggle (shared preference with Voice)
-            val isTutorMode = responseMode == ResponseMode.TUTOR
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (isTutorMode) SparkOrangeSoft else ChispaWhite,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (isTutorMode) SparkOrange.copy(alpha = 0.5f) else ChispaBorder,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("chat_tutor_mode_card"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.tutor_mode_label),
-                            style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
-                        )
-                        Text(
-                            text = if (isTutorMode) {
-                                stringResource(R.string.tutor_mode_active)
-                            } else {
-                                stringResource(R.string.tutor_mode_dynamic)
-                            },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                color = if (isTutorMode) SparkOrangeDark else InkMuted,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = isTutorMode,
-                        onCheckedChange = { enabled ->
-                            onSetResponseMode(if (enabled) ResponseMode.TUTOR else ResponseMode.DYNAMIC)
-                        },
-                        modifier = Modifier.testTag("chat_tutor_mode_switch"),
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = ChispaWhite,
-                            checkedTrackColor = SparkOrange,
-                        ),
-                    )
-                }
-            }
+            Spacer(modifier = Modifier.height(10.dp))
+            AiPlaceholderNotice()
             Spacer(modifier = Modifier.height(10.dp))
 
             // Horizontal thread switcher
@@ -359,36 +292,6 @@ fun ChatScreen(
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
-                                }
-                            }
-                        }
-                    }
-                    if (isSending && (streamingText.isNotBlank() || streamingReply != null)) {
-                        item(key = "streaming_preview") {
-                            val hasStructured = streamingReply != null &&
-                                (streamingReply.correction.isNotBlank() ||
-                                    streamingReply.roast.isNotBlank() ||
-                                    streamingReply.nextChallenge.isNotBlank())
-                            if (hasStructured && streamingReply != null) {
-                                TutorStructuredCard(
-                                    correction = streamingReply.correction,
-                                    roast = streamingReply.roast,
-                                    nextChallenge = streamingReply.nextChallenge,
-                                    isPlaceholder = false,
-                                    modifier = Modifier.testTag("chat_streaming_preview"),
-                                )
-                            } else {
-                                Surface(
-                                    modifier = Modifier.testTag("chat_streaming_preview"),
-                                    shape = RoundedCornerShape(18.dp),
-                                    color = ChispaWhite,
-                                    border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.45f)),
-                                ) {
-                                    Text(
-                                        text = streamingText.ifBlank { streamingReply?.spokenText.orEmpty() },
-                                        style = MaterialTheme.typography.bodyLarge.copy(color = InkPrimary),
-                                        modifier = Modifier.padding(14.dp),
-                                    )
                                 }
                             }
                         }

@@ -99,28 +99,6 @@ enum class RoastIntensity(val title: String, val subtitle: String, val emoji: St
     }
 }
 
-enum class ResponseMode(val wireValue: String, val label: String, val subtitle: String) {
-    DYNAMIC(
-        wireValue = "dynamic",
-        label = "Dinâmica",
-        subtitle = "Conversa livre e natural, corrige só quando útil",
-    ),
-    TUTOR(
-        wireValue = "tutor",
-        label = "Modo Tutor",
-        subtitle = "Sempre [CORREÇÃO] · [ROAST] · [DESAFIO]",
-    ),
-    ;
-
-    companion object {
-        fun fromName(raw: String?): ResponseMode = when (raw?.lowercase()) {
-            "tutor" -> TUTOR
-            "dynamic" -> DYNAMIC
-            else -> entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: DYNAMIC
-        }
-    }
-}
-
 enum class MemoryCategory(val label: String) {
     RECURRING_ERROR("Recurring Error"),
     TOPIC("Preferred Topic"),
@@ -186,8 +164,6 @@ data class VoiceInteractionState(
     val partialTranscript: String = "",
     val lastUserUtterance: String = "",
     val lastReply: TutorReply? = null,
-    val streamingText: String = "",
-    val streamingReply: TutorReply? = null,
     val audioLevel: Float = 0f,
     val errorMessage: String? = null,
     val activeSituation: StudySituation? = null,

@@ -12,15 +12,13 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.example.BuildConfig
-import com.example.data.remote.SupabaseSessionRequiredException
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Coordinates Android SpeechRecognizer (STT) and TTS (authenticated Kokoro-FastAPI queue
- * or offline Android TextToSpeech) with explicit BCP-47 language selection, optional
- * continuous hands-free mode (default ~1.8s silence, configurable), and instant barge-in.
+ * Coordinates Android SpeechRecognizer (STT) and TextToSpeech (TTS) with
+ * explicit BCP-47 language selection, optional continuous hands-free mode
+ * (auto-submit after ~1.8s silence), and instant barge-in interruption.
  */
 class VoiceController(
     context: Context,
@@ -31,28 +29,16 @@ class VoiceController(
     private val onSpeakingChanged: (Boolean) -> Unit,
     private val onSilenceTimeout: () -> Unit = {},
     private val useKokoroFastApi: () -> Boolean,
-    private val accessTokenProvider: () -> String? = { null },
-    private val continuousSilenceMsProvider: () -> Long = { CONTINUOUS_SILENCE_MS },
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private val kokoroTtsPlayer = KokoroTtsPlayer(
-        context = appContext,
-        endpointUrl = BuildConfig.CHISPA_TTS_URL,
-        accessTokenProvider = accessTokenProvider,
-    )
+    private val kokoroTtsPlayer = KokoroTtsPlayer(appContext, BuildConfig.CHISPA_TTS_URL)
     private var ttsReady = false
     private var isListening = false
     private var isContinuousSession = false
     private var latestPartialText = ""
-
-    private var activeQueueTurnId = -1L
-    private var activeQueueUsingKokoro = false
-    private var activeQueueLanguage = "en-GB"
-    private val nativePendingUtterances = AtomicInteger(0)
-    private var nativeQueueClosed = false
 
     private val silenceSubmitRunnable = Runnable {
         if (isListening && isContinuousSession && latestPartialText.isNotBlank()) {
@@ -81,21 +67,12 @@ class VoiceController(
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        mainHandler.post {
-                            val remaining = nativePendingUtterances.decrementAndGet().coerceAtLeast(0)
-                            if (remaining == 0 && nativeQueueClosed) {
-                                onSpeakingChanged(false)
-                            }
-                        }
+                        mainHandler.post { onSpeakingChanged(false) }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        mainHandler.post {
-                            nativePendingUtterances.set(0)
-                            nativeQueueClosed = true
-                            onSpeakingChanged(false)
-                        }
+                        mainHandler.post { onSpeakingChanged(false) }
                     }
                 })
             }
@@ -108,12 +85,6 @@ class VoiceController(
         SpeechRecognizer.isRecognitionAvailable(appContext)
     } catch (_: Throwable) {
         false
-    }
-
-    fun warmUpKokoro() {
-        if (useKokoroFastApi()) {
-            kokoroTtsPlayer.warmUp()
-        }
     }
 
     fun startListening(bcp47Language: String, continuousMode: Boolean = false) {
@@ -135,7 +106,6 @@ class VoiceController(
                         setRecognitionListener(createListener())
                     }
                 }
-                val silenceMs = continuousSilenceMsProvider().coerceIn(900L, 3500L)
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(
                         RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -148,11 +118,11 @@ class VoiceController(
                     if (continuousMode) {
                         putExtra(
                             RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                            silenceMs,
+                            CONTINUOUS_SILENCE_MS,
                         )
                         putExtra(
                             RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                            (silenceMs - 300L).coerceAtLeast(600L),
+                            1500L,
                         )
                     }
                 }
@@ -177,7 +147,7 @@ class VoiceController(
                 try {
                     speechRecognizer?.stopListening()
                 } catch (_: Throwable) {
-                    // Ignore
+                    // Ignore transient recognizer stop errors
                 }
                 onAudioLevel(0f)
             }
@@ -193,7 +163,7 @@ class VoiceController(
             try {
                 speechRecognizer?.cancel()
             } catch (_: Throwable) {
-                // Ignore
+                // Ignore transient cancel errors
             }
             onAudioLevel(0f)
         }
@@ -201,91 +171,48 @@ class VoiceController(
 
     suspend fun fetchKokoroVoices(): List<KokoroVoice> = kokoroTtsPlayer.fetchVoices()
 
-    fun beginSpeechQueue(bcp47Language: String, kokoroVoiceId: String?): Boolean {
-        var accepted = true
+    fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
         mainHandler.post {
             stopSpeakingInternal()
-            activeQueueLanguage = bcp47Language
-            nativePendingUtterances.set(0)
-            nativeQueueClosed = false
-
+            if (text.isBlank()) {
+                onSpeakingChanged(false)
+                return@post
+            }
+            val canUseKokoro = BuildConfig.CHISPA_TTS_URL
+                .trim()
+                .let { it.startsWith("http://") || it.startsWith("https://") } &&
+                !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
+            if (useKokoroFastApi() && !canUseKokoro) {
+                onError("Kokoro-FastAPI URL is not configured. Choose Voz do sistema to speak offline.")
+                return@post
+            }
             if (useKokoroFastApi()) {
-                if (!isKokoroUrlConfigured()) {
-                    activeQueueTurnId = -1L
-                    activeQueueUsingKokoro = false
-                    accepted = false
-                    onError("URL do Kokoro-FastAPI não configurada. Escolha Voz do sistema em Settings.")
-                    return@post
-                }
                 if (kokoroVoiceId.isNullOrBlank()) {
-                    activeQueueTurnId = -1L
-                    activeQueueUsingKokoro = false
-                    accepted = false
-                    onError("Nenhuma voz Kokoro selecionada para este idioma.")
+                    onError("No Kokoro voice is selected for this language. Choose a voice or use Voz do sistema.")
                     return@post
                 }
-                activeQueueUsingKokoro = true
-                activeQueueTurnId = kokoroTtsPlayer.beginTurn(
+                kokoroTtsPlayer.speak(
+                    text = text,
                     voice = kokoroVoiceId,
                     language = bcp47Language,
                     onStarted = { onSpeakingChanged(true) },
                     onFinished = { onSpeakingChanged(false) },
                     onFailed = { error ->
                         Log.w(TAG, "Kokoro-FastAPI failed; automatic fallback is disabled", error)
-                        onError(formatKokoroError(error))
+                        onError("Kokoro-FastAPI is unavailable. Choose Voz do sistema in Settings to speak offline.")
                     },
                 )
             } else {
-                activeQueueUsingKokoro = false
-                activeQueueTurnId = -1L
-                prepareNativeTtsLanguage(bcp47Language)
-            }
-        }
-        return accepted
-    }
-
-    fun enqueueSpeechSegment(index: Int, text: String) {
-        val clean = text.trim()
-        if (clean.isEmpty()) return
-        mainHandler.post {
-            if (activeQueueUsingKokoro) {
-                if (activeQueueTurnId >= 0L) {
-                    kokoroTtsPlayer.enqueueSegment(activeQueueTurnId, index, clean)
-                }
-            } else {
-                speakNativeSegment(clean, queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD)
+                speakNative(text, bcp47Language)
             }
         }
     }
 
-    fun finishSpeechQueue() {
-        mainHandler.post {
-            if (activeQueueUsingKokoro) {
-                if (activeQueueTurnId >= 0L) {
-                    kokoroTtsPlayer.finishTurn(activeQueueTurnId)
-                }
-            } else {
-                nativeQueueClosed = true
-                if (nativePendingUtterances.get() <= 0) {
-                    onSpeakingChanged(false)
-                }
-            }
-        }
-    }
-
-    fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
-        val clean = text.trim()
-        if (clean.isEmpty()) {
-            mainHandler.post { onSpeakingChanged(false) }
+    private fun speakNative(text: String, bcp47Language: String) {
+        if (!ttsReady) {
+            onSpeakingChanged(false)
             return
         }
-        beginSpeechQueue(bcp47Language, kokoroVoiceId)
-        enqueueSpeechSegment(0, clean)
-        finishSpeechQueue()
-    }
-
-    private fun prepareNativeTtsLanguage(bcp47Language: String) {
-        if (!ttsReady) return
         try {
             val locale = Locale.forLanguageTag(bcp47Language)
             val result = tts?.setLanguage(locale)
@@ -294,35 +221,16 @@ class VoiceController(
             }
             tts?.setSpeechRate(0.98f)
             tts?.setPitch(1.04f)
-        } catch (_: Throwable) {
-            // Safe fallback
-        }
-    }
-
-    private fun speakNativeSegment(text: String, queueMode: Int) {
-        if (!ttsReady) {
-            onSpeakingChanged(false)
-            return
-        }
-        try {
-            if (queueMode == TextToSpeech.QUEUE_FLUSH) {
-                prepareNativeTtsLanguage(activeQueueLanguage)
-            }
-            nativePendingUtterances.incrementAndGet()
             val utteranceId = UUID.randomUUID().toString()
             onSpeakingChanged(true)
-            tts?.speak(text, queueMode, null, utteranceId)
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         } catch (error: Exception) {
             Log.w(TAG, "Android TTS failed", error)
-            nativePendingUtterances.set(0)
             onSpeakingChanged(false)
         }
     }
 
     private fun stopSpeakingInternal() {
-        activeQueueTurnId = -1L
-        nativePendingUtterances.set(0)
-        nativeQueueClosed = true
         kokoroTtsPlayer.stop()
         try {
             tts?.stop()
@@ -343,24 +251,7 @@ class VoiceController(
     private fun scheduleSilenceSubmit() {
         if (!isContinuousSession || latestPartialText.isBlank()) return
         clearSilenceTimer()
-        mainHandler.postDelayed(
-            silenceSubmitRunnable,
-            continuousSilenceMsProvider().coerceIn(900L, 3500L),
-        )
-    }
-
-    private fun isKokoroUrlConfigured(): Boolean = BuildConfig.CHISPA_TTS_URL
-        .trim()
-        .let { it.startsWith("http://") || it.startsWith("https://") } &&
-        !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
-
-    private fun formatKokoroError(error: Throwable): String = when (error) {
-        is SupabaseSessionRequiredException ->
-            error.message ?: "Entre na sua conta em Settings para usar a voz Kokoro."
-        else -> {
-            val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName.orEmpty()
-            "Kokoro-FastAPI falhou ($detail). Escolha Voz do sistema em Settings para modo offline."
-        }
+        mainHandler.postDelayed(silenceSubmitRunnable, CONTINUOUS_SILENCE_MS)
     }
 
     private fun createListener() = object : RecognitionListener {
@@ -387,6 +278,7 @@ class VoiceController(
             isListening = false
             onAudioLevel(0f)
 
+            // In continuous mode, treat silence/no-match cleanly without flashing an error banner.
             if (isContinuousSession &&
                 (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
             ) {

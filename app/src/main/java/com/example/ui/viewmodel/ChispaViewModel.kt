@@ -4,11 +4,9 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.BuildConfig
 import com.example.data.ai.LocalPlaceholderTutorAiRepository
 import com.example.data.ai.QwenTutorAiRepository
 import com.example.data.ai.TutorAiRepository
-import com.example.data.ai.TutorTurnEvent
 import java.io.Closeable
 import com.example.data.local.ChispaDatabase
 import com.example.data.local.ConversationEntity
@@ -30,16 +28,13 @@ import com.example.data.model.CefrLevel
 import com.example.data.model.GameMode
 import com.example.data.model.GameType
 import com.example.data.model.MemoryCategory
-import com.example.data.model.ResponseMode
 import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
-import com.example.data.model.TutorReply
 import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
 import com.example.data.remote.AuthUiState
 import com.example.data.remote.SupabaseRepository
-import com.example.data.remote.SupabaseSessionRequiredException
 import com.example.data.repository.ChispaRepository
 import com.example.data.voice.KokoroVoice
 import com.example.data.voice.KokoroVoiceCatalog
@@ -65,16 +60,12 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     private val database = ChispaDatabase.getInstance(application)
     private val preferencesStore = PreferencesStore(application)
     private val placeholderAiRepository = LocalPlaceholderTutorAiRepository()
-    private val supabaseRepository = SupabaseRepository()
-    private val aiRepository: TutorAiRepository = if (QwenTutorAiRepository.isEndpointConfigured(BuildConfig.CHISPA_CHAT_URL)) {
-        QwenTutorAiRepository(
-            endpointUrl = BuildConfig.CHISPA_CHAT_URL,
-            accessTokenProvider = { supabaseRepository.currentAccessToken() },
-            fallbackRepository = placeholderAiRepository,
-        )
+    private val aiRepository: TutorAiRepository = if (QwenTutorAiRepository.isApiKeyConfigured()) {
+        QwenTutorAiRepository(fallbackRepository = placeholderAiRepository)
     } else {
         placeholderAiRepository
     }
+    private val supabaseRepository = SupabaseRepository()
     private val repository = ChispaRepository(
         dao = database.dao(),
         preferencesStore = preferencesStore,
@@ -175,12 +166,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     private val _isChatSending = MutableStateFlow(false)
     val isChatSending: StateFlow<Boolean> = _isChatSending.asStateFlow()
 
-    private val _chatStreamingText = MutableStateFlow("")
-    val chatStreamingText: StateFlow<String> = _chatStreamingText.asStateFlow()
-
-    private val _chatStreamingReply = MutableStateFlow<TutorReply?>(null)
-    val chatStreamingReply: StateFlow<TutorReply?> = _chatStreamingReply.asStateFlow()
-
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
@@ -201,8 +186,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     private var voiceConversationId: Long? = null
     private var continuousRestartJob: Job? = null
-    private var activeVoiceTurnJob: Job? = null
-    private var activeChatTurnJob: Job? = null
     private var pendingContinuousRestart = false
     private var isVoiceScreenActive = true
 
@@ -239,7 +222,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (!speaking && pendingContinuousRestart && preferences.value.conversationModeEnabled && isVoiceScreenActive) {
                 pendingContinuousRestart = false
-                scheduleContinuousRestart(delayMs = preferences.value.continuousRestartDelayMs)
+                scheduleContinuousRestart(delayMs = 350L)
             }
         },
         onSilenceTimeout = {
@@ -251,12 +234,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         },
         useKokoroFastApi = {
             preferences.value.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI
-        },
-        accessTokenProvider = {
-            supabaseRepository.currentAccessToken()
-        },
-        continuousSilenceMsProvider = {
-            preferences.value.continuousSilenceMs
         },
     )
 
@@ -324,9 +301,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setVoiceScreenActive(active: Boolean) {
         isVoiceScreenActive = active
-        if (active) {
-            voiceController.warmUpKokoro()
-        } else {
+        if (!active) {
             pendingContinuousRestart = false
             continuousRestartJob?.cancel()
             if (_voiceState.value.phase == VoicePhase.LISTENING) {
@@ -361,7 +336,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startVoiceListening() {
         continuousRestartJob?.cancel()
-        activeVoiceTurnJob?.cancel()
         pendingContinuousRestart = false
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         val bcp47 = SupportedLanguages.byCode(code).bcp47
@@ -372,8 +346,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 phase = VoicePhase.LISTENING,
                 partialTranscript = "",
-                streamingText = "",
-                streamingReply = null,
                 errorMessage = null,
             )
         }
@@ -401,98 +373,40 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         val clean = text.trim()
         if (clean.isEmpty()) return
         continuousRestartJob?.cancel()
-        activeVoiceTurnJob?.cancel()
-        voiceController.stopSpeaking()
-
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
-        val bcp47 = SupportedLanguages.byCode(code).bcp47
-        val voiceId = preferences.value.kokoroVoiceIds[code]
-            ?: KokoroVoiceCatalog.recommendedVoice(code)
         val situation = _voiceState.value.activeSituation
         val grammarContext = _voiceState.value.activeGrammarContext
         val keepLooping = preferences.value.conversationModeEnabled && isVoiceScreenActive
-        val shouldSpeak = preferences.value.autoSpeakEnabled
-        var speechQueueStarted = false
-        var speechQueueClosed = false
-
-        activeVoiceTurnJob = viewModelScope.launch {
+        viewModelScope.launch {
             _voiceState.update {
                 it.copy(
                     phase = VoicePhase.THINKING,
                     lastUserUtterance = clean,
                     partialTranscript = "",
-                    streamingText = "",
-                    streamingReply = null,
                     errorMessage = null,
                 )
             }
-            try {
-                if (shouldSpeak) {
-                    speechQueueStarted = voiceController.beginSpeechQueue(bcp47, voiceId)
-                    pendingContinuousRestart = keepLooping && speechQueueStarted
-                }
-                repository.streamTutorTurn(
-                    conversationId = voiceConversationId,
-                    languageCode = code,
-                    userText = clean,
-                    source = "voice",
-                    situation = situation,
-                    grammarContext = grammarContext,
-                    onConversationReady = { convId -> voiceConversationId = convId },
-                ).collect { event ->
-                    when (event) {
-                        is TutorTurnEvent.Partial -> {
-                            _voiceState.update {
-                                it.copy(
-                                    streamingText = event.rawText,
-                                    streamingReply = event.previewReply,
-                                )
-                            }
-                        }
-                        is TutorTurnEvent.SpeechSegment -> {
-                            if (speechQueueStarted) {
-                                voiceController.enqueueSpeechSegment(event.index, event.text)
-                            }
-                        }
-                        is TutorTurnEvent.Completed -> {
-                            _voiceState.update {
-                                it.copy(
-                                    phase = if (speechQueueStarted) VoicePhase.SPEAKING else VoicePhase.IDLE,
-                                    lastReply = event.reply,
-                                    streamingText = "",
-                                    streamingReply = null,
-                                    audioLevel = 0f,
-                                )
-                            }
-                            if (speechQueueStarted) {
-                                speechQueueClosed = true
-                                voiceController.finishSpeechQueue()
-                            } else if (keepLooping) {
-                                scheduleContinuousRestart(delayMs = preferences.value.continuousRestartDelayMs)
-                            }
-                        }
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                if (speechQueueStarted && !speechQueueClosed) {
-                    voiceController.stopSpeaking()
-                }
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(TAG, "Voice tutor turn failed", error)
-                pendingContinuousRestart = false
-                if (speechQueueStarted) {
-                    voiceController.stopSpeaking()
-                }
-                _voiceState.update {
-                    it.copy(
-                        phase = VoicePhase.IDLE,
-                        streamingText = "",
-                        streamingReply = null,
-                        audioLevel = 0f,
-                        errorMessage = QwenTutorAiRepository.formatAiError(error),
-                    )
-                }
+            val (convId, reply) = repository.sendTutorTurn(
+                conversationId = voiceConversationId,
+                languageCode = code,
+                userText = clean,
+                source = "voice",
+                situation = situation,
+                grammarContext = grammarContext,
+            )
+            voiceConversationId = convId
+            _voiceState.update {
+                it.copy(
+                    phase = VoicePhase.IDLE,
+                    lastReply = reply,
+                    audioLevel = 0f,
+                )
+            }
+            if (preferences.value.autoSpeakEnabled) {
+                pendingContinuousRestart = keepLooping
+                speakText(reply.spokenText, code)
+            } else if (keepLooping) {
+                scheduleContinuousRestart(delayMs = 350L)
             }
         }
     }
@@ -576,9 +490,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopSpeaking() {
-        activeVoiceTurnJob?.cancel()
-        activeChatTurnJob?.cancel()
-        pendingContinuousRestart = false
         voiceController.stopSpeaking()
     }
 
@@ -604,61 +515,22 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     fun sendChatMessage(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        activeChatTurnJob?.cancel()
-        voiceController.stopSpeaking()
-
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
-        val bcp47 = SupportedLanguages.byCode(code).bcp47
-        val voiceId = preferences.value.kokoroVoiceIds[code]
-            ?: KokoroVoiceCatalog.recommendedVoice(code)
-        val shouldSpeak = preferences.value.autoSpeakEnabled
-        var speechQueueStarted = false
-
-        activeChatTurnJob = viewModelScope.launch {
+        viewModelScope.launch {
             _isChatSending.value = true
-            _chatStreamingText.value = ""
-            _chatStreamingReply.value = null
             try {
-                if (shouldSpeak) {
-                    speechQueueStarted = voiceController.beginSpeechQueue(bcp47, voiceId)
-                }
-                repository.streamTutorTurn(
+                val (convId, reply) = repository.sendTutorTurn(
                     conversationId = _selectedChatId.value,
                     languageCode = code,
                     userText = clean,
                     source = "chat",
                     situation = null,
-                    onConversationReady = { convId -> _selectedChatId.value = convId },
-                ).collect { event ->
-                    when (event) {
-                        is TutorTurnEvent.Partial -> {
-                            _chatStreamingText.value = event.rawText
-                            _chatStreamingReply.value = event.previewReply
-                        }
-                        is TutorTurnEvent.SpeechSegment -> {
-                            if (speechQueueStarted) {
-                                voiceController.enqueueSpeechSegment(event.index, event.text)
-                            }
-                        }
-                        is TutorTurnEvent.Completed -> {
-                            _chatStreamingText.value = ""
-                            _chatStreamingReply.value = null
-                            if (speechQueueStarted) {
-                                voiceController.finishSpeechQueue()
-                            }
-                        }
-                    }
+                )
+                _selectedChatId.value = convId
+                if (preferences.value.autoSpeakEnabled) {
+                    speakText(reply.spokenText, code)
                 }
-            } catch (cancelled: CancellationException) {
-                if (speechQueueStarted) voiceController.stopSpeaking()
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(TAG, "Chat tutor turn failed", error)
-                if (speechQueueStarted) voiceController.stopSpeaking()
-                _statusBanner.value = QwenTutorAiRepository.formatAiError(error)
             } finally {
-                _chatStreamingText.value = ""
-                _chatStreamingReply.value = null
                 _isChatSending.value = false
             }
         }
@@ -759,10 +631,6 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { repository.setRoastIntensity(intensity) }
     }
 
-    fun setResponseMode(mode: ResponseMode) {
-        viewModelScope.launch { repository.setResponseMode(mode) }
-    }
-
     fun setAutoSpeak(enabled: Boolean) {
         viewModelScope.launch { repository.setAutoSpeak(enabled) }
     }
@@ -785,12 +653,10 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 _kokoroVoices.value = voiceController.fetchKokoroVoices()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (auth: SupabaseSessionRequiredException) {
-                _kokoroVoicesError.value = auth.message ?: "Entre na sua conta para carregar as vozes Kokoro."
             } catch (error: Exception) {
                 Log.w(TAG, "Failed to load Kokoro voice catalog", error)
-                val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName.orEmpty()
-                _kokoroVoicesError.value = "Não foi possível carregar as vozes Kokoro ($detail)."
+                _kokoroVoicesError.value =
+                    "Não foi possível carregar as vozes Kokoro. Verifique a conexão e tente novamente."
             } finally {
                 _isLoadingKokoroVoices.value = false
             }

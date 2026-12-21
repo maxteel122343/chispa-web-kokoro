@@ -44,34 +44,6 @@ android {
             "CHISPA_TTS_URL",
             "\"${resolvedChispaTtsUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
         )
-
-        val envChatUrl = System.getenv("CHISPA_CHAT_URL")
-            ?.trim()
-            ?.trim('"', '\'')
-            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-        val fileChatUrl = listOf(
-            rootProject.file(".env"),
-            rootProject.file(".env.example"),
-        ).firstNotNullOfOrNull { envFile ->
-            if (!envFile.isFile) null
-            else envFile.useLines { lines ->
-                lines.map { it.trim() }
-                    .firstOrNull { it.startsWith("CHISPA_CHAT_URL=") }
-                    ?.substringAfter("=")
-                    ?.trim()
-                    ?.trim('"', '\'')
-                    ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-            }
-        }
-        val resolvedChispaChatUrl = envChatUrl
-            ?: fileChatUrl
-            ?: "https://web-tau-seven-t7yuo47lw8.vercel.app/api/chat"
-
-        buildConfigField(
-            "String",
-            "CHISPA_CHAT_URL",
-            "\"${resolvedChispaChatUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
-        )
     }
 
     signingConfigs {
@@ -117,9 +89,6 @@ secrets {
     defaultPropertiesFileName = ".env.example"
     // Handled explicitly in defaultConfig so an empty entry in .env doesn't emit invalid Java syntax.
     ignoreList.add("CHISPA_TTS_URL")
-    ignoreList.add("CHISPA_CHAT_URL")
-    // Kept exclusively on the Vercel server proxy — never bundled into the APK.
-    ignoreList.add("QWEN_API_KEY")
 }
 
 dependencies {
