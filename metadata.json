@@ -1,6 +1,6 @@
 {
   "name": "Chispa",
-  "description": "Voice-first AI language tutor with spaced-repetition flashcards, grammar practice, games, 50 situations, and optional Supabase sync.",
-  "requestFramePermissions": [],
-  "majorCapabilities": []
+  "description": "Voice-first AI language tutor with structured Correction, Roast, and Challenge coaching, 20 isolated target languages, SM-2 flashcards, games, grammar practice, 50 roleplay situations, and Kokoro-FastAPI TTS.",
+  "requestFramePermissions": ["microphone"],
+  "capabilities": []
 }
