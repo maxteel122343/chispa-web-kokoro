@@ -23,8 +23,10 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -66,21 +69,28 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -88,17 +98,28 @@ import com.example.data.local.UserLanguageEntity
 import com.example.data.model.AppRoute
 import com.example.data.model.CorrectionStage
 import com.example.data.model.FlameMood
+import com.example.data.model.FuelDropKind
 import com.example.data.model.UserPreferences
 import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
+import com.example.data.model.WaterThreatMode
 import com.example.data.model.getTargetLanguage
 import com.example.ui.components.ChispaCard
 import com.example.ui.components.ExpressiveFlameMascot
+import com.example.ui.components.FallingFuelArt
+import com.example.ui.components.FallingFuelInstance
+import com.example.ui.components.FirewoodPropArt
 import com.example.ui.components.InlineErrorBanner
 import com.example.ui.components.LanguageFlagButton
 import com.example.ui.components.LanguagePickerDialog
 import com.example.ui.components.StructuredReplyCards
+import com.example.ui.components.WaterCupPropArt
 import com.example.ui.components.flamePaletteForMood
+import kotlinx.coroutines.delay
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
 import com.example.ui.theme.ChispaBorder
 import com.example.ui.theme.ChispaCream
 import com.example.ui.theme.ChispaInfo
@@ -131,21 +152,118 @@ fun VoiceHomeScreen(
     onSaveFlashcard: (String, String) -> Unit,
     onClearSituation: () -> Unit,
     onClearGrammarContext: () -> Unit,
+    onSplashWater: () -> Unit,
+    onFeedFuel: (FuelDropKind) -> Unit,
+    onWaterThreatChanged: (Boolean) -> Unit,
+    onWaterThreatHeldLong: () -> Unit,
     onPermissionDenied: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     var showLanguagePicker by remember { mutableStateOf(false) }
     var showControlsSheet by remember { mutableStateOf(false) }
     var showTypeBox by remember { mutableStateOf(false) }
     var typedInput by remember { mutableStateOf("") }
     var dismissedError by remember(voiceState.errorMessage) { mutableStateOf(false) }
 
+    // Interactive drag state for top-left firewood & top-right water cup
+    var woodDragging by remember { mutableStateOf(false) }
+    var woodDragDelta by remember { mutableStateOf(Offset.Zero) }
+    var waterDragging by remember { mutableStateOf(false) }
+    var waterDragDelta by remember { mutableStateOf(Offset.Zero) }
+    var isWaterInThreatZone by remember { mutableStateOf(false) }
+    var isWoodNearFlame by remember { mutableStateOf(false) }
+    var dragEyeTarget by remember { mutableStateOf<Offset?>(null) }
+
+    // Sky-dropped fuel items when fuel runs low (paper, twig, log)
+    val fallingItems = remember { mutableStateListOf<FallingFuelInstance>() }
+    var nextDropId by remember { mutableLongStateOf(1L) }
+    var activeFallingDragId by remember { mutableStateOf<Long?>(null) }
+    var activeFallingDragDelta by remember { mutableStateOf(Offset.Zero) }
+
+    val waterSloshAnim by rememberInfiniteTransition(label = "water_slosh").animateFloat(
+        initialValue = 0f,
+        targetValue = 6.283f,
+        animationSpec = infiniteRepeatable(tween(1900, easing = FastOutSlowInEasing), RepeatMode.Restart),
+        label = "slosh_phase",
+    )
+
+    // Hold-water-threat timer triggers spoken scared/defiant reaction!
+    LaunchedEffect(isWaterInThreatZone) {
+        onWaterThreatChanged(isWaterInThreatZone)
+        if (isWaterInThreatZone) {
+            delay(620L)
+            if (isWaterInThreatZone) {
+                onWaterThreatHeldLong()
+            }
+        }
+    }
+
+    // Spawn and animate falling sky fuel items whenever fuel runs low
+    LaunchedEffect(voiceState.fuelLevel <= 0.44f, voiceState.phase) {
+        if (voiceState.fuelLevel > 0.44f) {
+            return@LaunchedEffect
+        }
+        var spawnTimerMs = 900L
+        val frameMs = 32L
+        while (voiceState.fuelLevel <= 0.44f) {
+            spawnTimerMs -= frameMs
+            if (spawnTimerMs <= 0L && fallingItems.size < 2) {
+                val pick = Random.nextFloat()
+                val kind = when {
+                    pick < 0.46f -> FuelDropKind.PAPER
+                    pick < 0.80f -> FuelDropKind.TWIG
+                    else -> FuelDropKind.LOG
+                }
+                fallingItems.add(
+                    FallingFuelInstance(
+                        id = nextDropId++,
+                        kind = kind,
+                        xFraction = 0.14f + Random.nextFloat() * 0.72f,
+                        yFraction = -0.06f,
+                        driftPhase = Random.nextFloat() * 6.28f,
+                        speedPerSec = when (kind) {
+                            FuelDropKind.PAPER -> 0.085f
+                            FuelDropKind.TWIG -> 0.125f
+                            FuelDropKind.LOG -> 0.155f
+                        },
+                        rotationDeg = -22f + Random.nextFloat() * 44f,
+                    ),
+                )
+                spawnTimerMs = 3600L + Random.nextLong(1800L)
+            }
+            val dt = frameMs / 1000f
+            for (i in fallingItems.indices.reversed()) {
+                val item = fallingItems[i]
+                if (!item.isDragging) {
+                    val nextY = item.yFraction + item.speedPerSec * dt
+                    if (nextY > 1.06f) {
+                        fallingItems.removeAt(i)
+                    } else {
+                        fallingItems[i] = item.copy(
+                            yFraction = nextY,
+                            driftPhase = item.driftPhase + dt * 2.4f,
+                            rotationDeg = item.rotationDeg + sin(item.driftPhase.toDouble()).toFloat() * 0.55f,
+                        )
+                    }
+                }
+            }
+            delay(frameMs)
+        }
+    }
+
     val targetLang = remember(activeLanguage.code) { getTargetLanguage(activeLanguage.code) }
-    val palette = remember(voiceState.mood) { flamePaletteForMood(voiceState.mood) }
+    val effectiveMood = when {
+        voiceState.waterThreatMode == WaterThreatMode.SCARED -> FlameMood.CUTE
+        voiceState.waterThreatMode == WaterThreatMode.DEFIANT -> FlameMood.ANGRY
+        isWoodNearFlame -> FlameMood.HAPPY
+        else -> voiceState.mood
+    }
+    val palette = remember(effectiveMood) { flamePaletteForMood(effectiveMood) }
     val animatedBgTint by animateColorAsState(
         targetValue = palette.bgTint,
-        animationSpec = tween(durationMillis = 550),
+        animationSpec = tween(durationMillis = 480),
         label = "voice_bg_tint",
     )
 
@@ -213,8 +331,8 @@ fun VoiceHomeScreen(
         }
     }
 
-    // Minimalist full-focus dark gradient stage — only the expressive flame in the center
-    Box(
+    // Minimalist full-focus dark gradient stage — only the expressive flame + subtle corner props
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(
@@ -227,6 +345,15 @@ fun VoiceHomeScreen(
                 ),
             ),
     ) {
+        val stageW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val stageH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val flameCenter = Offset(stageW / 2f, stageH / 2f)
+        val dropRadiusPx = minOf(stageW, stageH) * 0.29f
+        val threatRadiusPx = minOf(stageW, stageH) * 0.45f
+        val propSizeDp = 54.dp
+        val propSizePx = with(density) { propSizeDp.toPx() }
+        val woodHomeCenter = Offset(with(density) { 18.dp.toPx() } + propSizePx / 2f, with(density) { 16.dp.toPx() } + propSizePx / 2f)
+        val waterHomeCenter = Offset(stageW - with(density) { 18.dp.toPx() } - propSizePx / 2f, with(density) { 16.dp.toPx() } + propSizePx / 2f)
         // Error banner appears only if an error occurs
         if (voiceState.errorMessage != null && !dismissedError) {
             Box(
@@ -296,6 +423,10 @@ fun VoiceHomeScreen(
                 fuelLevel = voiceState.fuelLevel,
                 glancingAtFuel = voiceState.glancingAtFuel,
                 sparkBurstToken = voiceState.sparkBurstToken,
+                splashEffectToken = voiceState.splashEffectToken,
+                waterThreatMode = voiceState.waterThreatMode,
+                woodHoverActive = isWoodNearFlame,
+                dragTargetOffset = dragEyeTarget,
                 size = 290.dp,
                 onClick = onFlameTap,
                 modifier = Modifier.testTag("voice_orb_button"),
@@ -307,6 +438,27 @@ fun VoiceHomeScreen(
                 glancingAtFuel = voiceState.glancingAtFuel,
                 modifier = Modifier.testTag("flame_fuel_bar"),
             )
+
+            // Instant cheeky reaction caption when interacting with water, firewood, or low fuel
+            AnimatedVisibility(
+                visible = voiceState.propCaption.isNotBlank(),
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(260)),
+            ) {
+                Text(
+                    text = voiceState.propCaption,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = palette.spark.copy(alpha = 0.92f),
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .widthIn(max = 300.dp)
+                        .padding(horizontal = 12.dp),
+                )
+            }
 
             Spacer(modifier = Modifier.height(2.dp))
 
@@ -322,11 +474,16 @@ fun VoiceHomeScreen(
                 Text(
                     text = when (voiceState.phase) {
                         VoicePhase.IDLE -> when {
-                            voiceState.fuelLevel < 0.25f -> "Fogo apagando… toque para alimentar"
+                            voiceState.waterThreatMode == WaterThreatMode.SCARED -> "Ei… não joga água!"
+                            voiceState.waterThreatMode == WaterThreatMode.DEFIANT -> "Acha que tenho medo?"
+                            isWoodNearFlame -> "Isso! Solta a lenha aqui!"
+                            voiceState.fuelLevel < 0.25f -> "Fogo apagando… arraste lenha ou toque para falar"
                             voiceState.mood == FlameMood.HAPPY -> "Toque no fogo para continuar"
                             voiceState.mood == FlameMood.ANGRY -> "Toque no fogo e tente de novo"
                             voiceState.mood == FlameMood.SAD -> "Toque no fogo quando estiver pronto"
                             voiceState.mood == FlameMood.DISGUST -> "Ai… toque no fogo para corrigir"
+                            voiceState.mood == FlameMood.CURIOUS -> "Hum… toque no fogo para explicar"
+                            voiceState.mood == FlameMood.CUTE -> "Toque no fogo ou jogue lenha"
                             else -> "Toque no fogo para falar"
                         }
                         VoicePhase.LISTENING -> "Ouvindo… toque no fogo para enviar"
@@ -345,6 +502,166 @@ fun VoiceHomeScreen(
                 )
             }
         }
+
+        // Falling sky fuel items (paper, twig, log) when fuel is low — drag any item onto the flame!
+        fallingItems.forEach { item ->
+            val isThisDragged = activeFallingDragId == item.id
+            val swayPx = sin(item.driftPhase.toDouble()).toFloat() * with(density) { 14.dp.toPx() }
+            val baseX = item.xFraction * stageW + swayPx
+            val baseY = item.yFraction * stageH
+            val drawX = baseX + if (isThisDragged) activeFallingDragDelta.x else 0f
+            val drawY = baseY + if (isThisDragged) activeFallingDragDelta.y else 0f
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset((drawX - propSizePx / 2f).roundToInt(), (drawY - propSizePx / 2f).roundToInt()) }
+                    .pointerInput(item.id) {
+                        detectDragGestures(
+                            onDragStart = {
+                                activeFallingDragId = item.id
+                                activeFallingDragDelta = Offset.Zero
+                                val idx = fallingItems.indexOfFirst { it.id == item.id }
+                                if (idx >= 0) fallingItems[idx] = fallingItems[idx].copy(isDragging = true)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                activeFallingDragDelta += dragAmount
+                                val pos = Offset(baseX + activeFallingDragDelta.x, baseY + activeFallingDragDelta.y)
+                                val dx = pos.x - flameCenter.x
+                                val dy = pos.y - flameCenter.y
+                                val dist = hypot(dx, dy)
+                                isWoodNearFlame = dist <= threatRadiusPx
+                                dragEyeTarget = Offset((dx / (stageW * 0.45f)).coerceIn(-1f, 1f), (dy / (stageH * 0.45f)).coerceIn(-1f, 1f))
+                            },
+                            onDragEnd = {
+                                val pos = Offset(baseX + activeFallingDragDelta.x, baseY + activeFallingDragDelta.y)
+                                val dist = hypot(pos.x - flameCenter.x, pos.y - flameCenter.y)
+                                if (dist <= dropRadiusPx) {
+                                    onFeedFuel(item.kind)
+                                    fallingItems.removeAll { it.id == item.id }
+                                } else {
+                                    val idx = fallingItems.indexOfFirst { it.id == item.id }
+                                    if (idx >= 0) fallingItems[idx] = fallingItems[idx].copy(isDragging = false)
+                                }
+                                activeFallingDragId = null
+                                activeFallingDragDelta = Offset.Zero
+                                isWoodNearFlame = false
+                                dragEyeTarget = null
+                            },
+                            onDragCancel = {
+                                val idx = fallingItems.indexOfFirst { it.id == item.id }
+                                if (idx >= 0) fallingItems[idx] = fallingItems[idx].copy(isDragging = false)
+                                activeFallingDragId = null
+                                activeFallingDragDelta = Offset.Zero
+                                isWoodNearFlame = false
+                                dragEyeTarget = null
+                            },
+                        )
+                    },
+            ) {
+                FallingFuelArt(
+                    kind = item.kind,
+                    rotationDeg = if (isThisDragged) 0f else item.rotationDeg,
+                    isDragging = isThisDragged,
+                )
+            }
+        }
+
+        // Top-Left corner: Draggable Firewood ("Lenha") — feed the flame to make it happier & warmer!
+        FirewoodPropArt(
+            size = propSizeDp,
+            highlightGlow = voiceState.fuelLevel < 0.36f || woodDragging,
+            tiltDeg = if (woodDragging) (woodDragDelta.x * 0.06f).coerceIn(-25f, 25f) else 0f,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 18.dp, top = 16.dp)
+                .offset { IntOffset(woodDragDelta.x.roundToInt(), woodDragDelta.y.roundToInt()) }
+                .testTag("firewood_prop")
+                .pointerInput(stageW, stageH) {
+                    detectDragGestures(
+                        onDragStart = {
+                            woodDragging = true
+                            woodDragDelta = Offset.Zero
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            woodDragDelta += dragAmount
+                            val pos = woodHomeCenter + woodDragDelta
+                            val dx = pos.x - flameCenter.x
+                            val dy = pos.y - flameCenter.y
+                            val dist = hypot(dx, dy)
+                            isWoodNearFlame = dist <= threatRadiusPx
+                            dragEyeTarget = Offset((dx / (stageW * 0.45f)).coerceIn(-1f, 1f), (dy / (stageH * 0.45f)).coerceIn(-1f, 1f))
+                        },
+                        onDragEnd = {
+                            val pos = woodHomeCenter + woodDragDelta
+                            val dist = hypot(pos.x - flameCenter.x, pos.y - flameCenter.y)
+                            if (dist <= dropRadiusPx) {
+                                onFeedFuel(FuelDropKind.LOG)
+                            }
+                            woodDragging = false
+                            woodDragDelta = Offset.Zero
+                            isWoodNearFlame = false
+                            dragEyeTarget = null
+                        },
+                        onDragCancel = {
+                            woodDragging = false
+                            woodDragDelta = Offset.Zero
+                            isWoodNearFlame = false
+                            dragEyeTarget = null
+                        },
+                    )
+                },
+        )
+
+        // Top-Right corner: Draggable Water Cup ("Copo de água") — threaten or splash to intensify personality!
+        WaterCupPropArt(
+            size = propSizeDp,
+            tiltDeg = if (waterDragging) (-22f - (waterDragDelta.y * 0.05f)).coerceIn(-55f, 18f) else 0f,
+            isPouring = isWaterInThreatZone,
+            sloshPhase = waterSloshAnim,
+            highlightThreat = isWaterInThreatZone,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(end = 18.dp, top = 16.dp)
+                .offset { IntOffset(waterDragDelta.x.roundToInt(), waterDragDelta.y.roundToInt()) }
+                .testTag("water_cup_prop")
+                .pointerInput(stageW, stageH) {
+                    detectDragGestures(
+                        onDragStart = {
+                            waterDragging = true
+                            waterDragDelta = Offset.Zero
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            waterDragDelta += dragAmount
+                            val pos = waterHomeCenter + waterDragDelta
+                            val dx = pos.x - flameCenter.x
+                            val dy = pos.y - flameCenter.y
+                            val dist = hypot(dx, dy)
+                            isWaterInThreatZone = dist <= threatRadiusPx
+                            dragEyeTarget = Offset((dx / (stageW * 0.45f)).coerceIn(-1f, 1f), (dy / (stageH * 0.45f)).coerceIn(-1f, 1f))
+                        },
+                        onDragEnd = {
+                            val pos = waterHomeCenter + waterDragDelta
+                            val dist = hypot(pos.x - flameCenter.x, pos.y - flameCenter.y)
+                            if (dist <= dropRadiusPx) {
+                                onSplashWater()
+                            }
+                            waterDragging = false
+                            waterDragDelta = Offset.Zero
+                            isWaterInThreatZone = false
+                            dragEyeTarget = null
+                        },
+                        onDragCancel = {
+                            waterDragging = false
+                            waterDragDelta = Offset.Zero
+                            isWaterInThreatZone = false
+                            dragEyeTarget = null
+                        },
+                    )
+                },
+        )
 
         // Minimal expandable handle at bottom — hides Type, Speak, Modo Conversa, Ouvir, Salvar card, etc.
         Surface(

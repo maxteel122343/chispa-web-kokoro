@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.data.model.FlameMood
 import com.example.data.model.VoicePhase
+import com.example.data.model.WaterThreatMode
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -89,6 +90,22 @@ fun flamePaletteForMood(mood: FlameMood): FlamePalette = when (mood) {
         spark = Color(0xFFD9F99D),
         bgTint = Color(0xFF1A220C),
     )
+    FlameMood.CURIOUS -> FlamePalette(
+        outer = Color(0xFF0E7490),
+        mid = Color(0xFF22D3EE),
+        core = Color(0xFFECFEFF),
+        glow = Color(0xFF06B6D4),
+        spark = Color(0xFFA5F3FC),
+        bgTint = Color(0xFF09222C),
+    )
+    FlameMood.CUTE -> FlamePalette(
+        outer = Color(0xFFBE185D),
+        mid = Color(0xFFFF7EB6),
+        core = Color(0xFFFFF1F6),
+        glow = Color(0xFFEC4899),
+        spark = Color(0xFFFBCFE8),
+        bgTint = Color(0xFF291020),
+    )
     FlameMood.NEUTRAL -> FlamePalette(
         outer = Color(0xFFEA580C),
         mid = Color(0xFFFF8A2B),
@@ -115,16 +132,26 @@ fun ExpressiveFlameMascot(
     fuelLevel: Float = 0.90f,
     glancingAtFuel: Boolean = false,
     sparkBurstToken: Int = 0,
+    splashEffectToken: Int = 0,
+    waterThreatMode: WaterThreatMode = WaterThreatMode.NONE,
+    woodHoverActive: Boolean = false,
+    dragTargetOffset: Offset? = null,
     size: Dp = 300.dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val targetPalette = remember(mood) { flamePaletteForMood(mood) }
-    val outerColor by animateColorAsState(targetPalette.outer, tween(480), label = "flame_outer")
-    val midColor by animateColorAsState(targetPalette.mid, tween(480), label = "flame_mid")
-    val coreColor by animateColorAsState(targetPalette.core, tween(480), label = "flame_core")
-    val glowColor by animateColorAsState(targetPalette.glow, tween(480), label = "flame_glow")
-    val sparkColor by animateColorAsState(targetPalette.spark, tween(480), label = "flame_spark")
+    val effectiveMood = when {
+        waterThreatMode == WaterThreatMode.SCARED -> FlameMood.CUTE
+        waterThreatMode == WaterThreatMode.DEFIANT -> FlameMood.ANGRY
+        woodHoverActive -> FlameMood.HAPPY
+        else -> mood
+    }
+    val targetPalette = remember(effectiveMood) { flamePaletteForMood(effectiveMood) }
+    val outerColor by animateColorAsState(targetPalette.outer, tween(420), label = "flame_outer")
+    val midColor by animateColorAsState(targetPalette.mid, tween(420), label = "flame_mid")
+    val coreColor by animateColorAsState(targetPalette.core, tween(420), label = "flame_core")
+    val glowColor by animateColorAsState(targetPalette.glow, tween(420), label = "flame_glow")
+    val sparkColor by animateColorAsState(targetPalette.spark, tween(420), label = "flame_spark")
 
     val smoothFuel by animateFloatAsState(
         targetValue = fuelLevel.coerceIn(0f, 1f),
@@ -132,14 +159,19 @@ fun ExpressiveFlameMascot(
         label = "smooth_fuel",
     )
     // Combine emotional vitality with physical fuel level so dying fuel shrinks the fire
-    val combinedEnergy = (flameEnergy * (0.48f + 0.52f * smoothFuel)).coerceIn(0.24f, 1.42f)
+    val threatEnergyBoost = when (waterThreatMode) {
+        WaterThreatMode.SCARED -> 0.88f
+        WaterThreatMode.DEFIANT -> 1.12f
+        WaterThreatMode.NONE -> if (woodHoverActive) 1.10f else 1.0f
+    }
+    val combinedEnergy = (flameEnergy * (0.48f + 0.52f * smoothFuel) * threatEnergyBoost).coerceIn(0.24f, 1.45f)
     val smoothEnergy by animateFloatAsState(
         targetValue = combinedEnergy,
         animationSpec = spring(dampingRatio = 0.58f, stiffness = 120f),
         label = "smooth_energy",
     )
     val fuelGlance by animateFloatAsState(
-        targetValue = if (glancingAtFuel && phase == VoicePhase.IDLE) 1f else 0f,
+        targetValue = if (glancingAtFuel && phase == VoicePhase.IDLE && waterThreatMode == WaterThreatMode.NONE && !woodHoverActive) 1f else 0f,
         animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
         label = "fuel_glance",
     )
@@ -155,6 +187,14 @@ fun ExpressiveFlameMascot(
         if (sparkBurstToken > 0) {
             burstProgress.snapTo(0f)
             burstProgress.animateTo(1f, animationSpec = tween(durationMillis = 1050, easing = FastOutSlowInEasing))
+        }
+    }
+    // One-shot water splash + white steam sizzle cloud
+    val splashProgress = remember { Animatable(1f) }
+    LaunchedEffect(splashEffectToken) {
+        if (splashEffectToken > 0) {
+            splashProgress.snapTo(0f)
+            splashProgress.animateTo(1f, animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing))
         }
     }
     val burstSeeds = remember {
@@ -255,27 +295,45 @@ fun ExpressiveFlameMascot(
                 VoicePhase.IDLE -> 0.12f * brightness
             }
 
-            // Slight joyful bounce on HAPPY, subtle droop on SAD
-            val hopY = if (mood == FlameMood.HAPPY && phase == VoicePhase.SPEAKING) {
-                -abs(sin(flicker.toDouble())).toFloat() * h * 0.025f
+            // Slight joyful bounce on HAPPY/CUTE, eager lean toward wood, flinch away from water!
+            val hopY = when {
+                (effectiveMood == FlameMood.HAPPY && phase == VoicePhase.SPEAKING) || woodHoverActive ->
+                    -abs(sin(flicker.toDouble())).toFloat() * h * 0.028f
+                effectiveMood == FlameMood.CUTE ->
+                    -abs(sin((flicker * 1.4f).toDouble())).toFloat() * h * 0.016f
+                else -> 0f
+            }
+            val leanX = when {
+                waterThreatMode == WaterThreatMode.SCARED && dragTargetOffset != null ->
+                    -dragTargetOffset.x * w * 0.055f
+                woodHoverActive && dragTargetOffset != null ->
+                    dragTargetOffset.x * w * 0.045f
+                effectiveMood == FlameMood.CURIOUS -> w * 0.032f
+                effectiveMood == FlameMood.DISGUST -> -w * 0.028f
+                else -> 0f
+            }
+            val sp = splashProgress.value
+            val splashShake = if (sp < 0.72f) {
+                sin((sp * 38f).toDouble()).toFloat() * w * 0.032f * (1f - sp)
             } else {
                 0f
             }
 
-            val scale = vitalityScale * (breathe + smoothAudio * 0.085f)
-            val anxiousTremor = if (smoothFuel < 0.22f && phase == VoicePhase.IDLE) {
-                sin((flicker * 7.5f).toDouble()).toFloat() * w * 0.008f
-            } else {
-                0f
+            val scale = vitalityScale * (breathe + smoothAudio * 0.085f) * (if (sp < 0.45f) 0.88f + 0.12f * (sp / 0.45f) else 1f)
+            val anxiousTremor = when {
+                waterThreatMode == WaterThreatMode.SCARED -> sin((flicker * 9.5f).toDouble()).toFloat() * w * 0.013f
+                smoothFuel < 0.22f && phase == VoicePhase.IDLE -> sin((flicker * 7.5f).toDouble()).toFloat() * w * 0.008f
+                else -> 0f
             }
-            val sway = sin(flicker.toDouble()).toFloat() * (0.038f + energy * 0.042f) * w * vitalityScale + anxiousTremor
+            val sway = sin(flicker.toDouble()).toFloat() * (0.038f + energy * 0.042f) * w * vitalityScale + anxiousTremor + leanX
             val secondaryWave = sin((flicker * 2.1f + 0.7f).toDouble()).toFloat() * w * 0.022f * vitalityScale
-            val tipDrop = if (mood == FlameMood.SAD || smoothFuel < 0.24f) h * 0.07f * (1.1f - smoothEnergy * 0.3f) else 0f
-            val tipBoost = if (mood == FlameMood.ANGRY) -h * 0.05f * smoothEnergy else 0f
+            val tipDrop = if (effectiveMood == FlameMood.SAD || smoothFuel < 0.24f) h * 0.07f * (1.1f - smoothEnergy * 0.3f) else 0f
+            val tipBoost = if (effectiveMood == FlameMood.ANGRY) -h * 0.05f * smoothEnergy else 0f
 
             // Anchor bottom near the floor so shrinking feels like the flame dying down toward the coals
             val outerBottom = floorY - h * 0.04f + hopY
             val baseCy = outerBottom - h * 0.25f * scale
+            val bodyCx = cx + leanX * 0.55f + splashShake
 
             // 1. Subtle ground light reflection pool on the dark stage floor
             val reflectW = w * (0.52f + smoothEnergy * 0.22f) * (1f + smoothAudio * 0.12f)
@@ -330,7 +388,7 @@ fun ExpressiveFlameMascot(
                 phase = emberPhase,
                 color = sparkColor,
                 vitality = smoothEnergy,
-                mood = mood,
+                mood = effectiveMood,
             )
 
             // 5. Layered organic flame tongues
@@ -341,24 +399,24 @@ fun ExpressiveFlameMascot(
             if (smoothEnergy > 0.55f) {
                 val wispAlpha = ((smoothEnergy - 0.50f) * 0.65f).coerceIn(0f, 0.55f)
                 val leftWisp = buildFlamePath(
-                    cx = cx - outerHalfW * 0.52f,
+                    cx = bodyCx - outerHalfW * 0.52f,
                     bottomY = outerBottom - h * 0.05f,
                     topY = outerTop + h * 0.22f - smoothAudio * h * 0.04f,
                     halfWidth = outerHalfW * 0.42f,
                     sway = sway * 0.8f - w * 0.03f,
                     secondaryFlicker = -secondaryWave,
-                    spiky = mood == FlameMood.ANGRY,
-                    droopy = mood == FlameMood.SAD,
+                    spiky = effectiveMood == FlameMood.ANGRY,
+                    droopy = effectiveMood == FlameMood.SAD,
                 )
                 val rightWisp = buildFlamePath(
-                    cx = cx + outerHalfW * 0.52f,
+                    cx = bodyCx + outerHalfW * 0.52f,
                     bottomY = outerBottom - h * 0.06f,
                     topY = outerTop + h * 0.26f - smoothAudio * h * 0.04f,
                     halfWidth = outerHalfW * 0.38f,
                     sway = sway * 0.65f + w * 0.03f,
                     secondaryFlicker = secondaryWave,
-                    spiky = mood == FlameMood.ANGRY,
-                    droopy = mood == FlameMood.SAD,
+                    spiky = effectiveMood == FlameMood.ANGRY,
+                    droopy = effectiveMood == FlameMood.SAD,
                 )
                 drawPath(leftWisp, color = outerColor.copy(alpha = wispAlpha), blendMode = BlendMode.Screen)
                 drawPath(rightWisp, color = midColor.copy(alpha = wispAlpha * 0.85f), blendMode = BlendMode.Screen)
@@ -366,14 +424,14 @@ fun ExpressiveFlameMascot(
 
             // Main outer flame silhouette
             val outerPath = buildFlamePath(
-                cx = cx,
+                cx = bodyCx,
                 bottomY = outerBottom,
                 topY = outerTop,
                 halfWidth = outerHalfW,
                 sway = sway,
                 secondaryFlicker = secondaryWave,
-                spiky = mood == FlameMood.ANGRY,
-                droopy = mood == FlameMood.SAD,
+                spiky = effectiveMood == FlameMood.ANGRY,
+                droopy = effectiveMood == FlameMood.SAD,
             )
             drawPath(
                 path = outerPath,
@@ -386,14 +444,14 @@ fun ExpressiveFlameMascot(
 
             // Mid glowing body
             val midPath = buildFlamePath(
-                cx = cx,
+                cx = bodyCx,
                 bottomY = outerBottom - h * 0.02f,
                 topY = outerTop + h * 0.14f * scale,
                 halfWidth = outerHalfW * 0.78f,
                 sway = sway * 0.7f,
                 secondaryFlicker = secondaryWave * 0.8f,
-                spiky = mood == FlameMood.ANGRY,
-                droopy = mood == FlameMood.SAD,
+                spiky = effectiveMood == FlameMood.ANGRY,
+                droopy = effectiveMood == FlameMood.SAD,
             )
             drawPath(
                 path = midPath,
@@ -442,12 +500,41 @@ fun ExpressiveFlameMascot(
                 }
             }
 
+            // 6b. One-shot water splash droplets + white steam sizzle cloud when splashed!
+            if (sp < 0.99f) {
+                val steamFade = (1f - sp) * (1f - sp * 0.25f)
+                // Expanding rising white steam puffs
+                for (i in 0 until 6) {
+                    val spreadX = ((i - 2.5f) / 2.5f) * w * 0.24f
+                    val px = bodyCx + spreadX + sin((sp * 5f + i).toDouble()).toFloat() * 10f
+                    val py = coreCy - h * 0.08f - sp * h * (0.28f + (i % 3) * 0.06f)
+                    val puffR = w * (0.06f + 0.08f * sp + (i % 2) * 0.02f)
+                    drawCircle(
+                        color = Color(0xFFE2E8F0).copy(alpha = steamFade * 0.42f),
+                        radius = puffR,
+                        center = Offset(px, py),
+                    )
+                }
+                // Splashing blue water droplets
+                for (i in 0 until 10) {
+                    val angle = -PI * 0.90 + (PI * 0.80) * (i / 9.0)
+                    val d = w * 0.34f * sp * (0.65f + (i % 3) * 0.2f)
+                    val wx = bodyCx + cos(angle).toFloat() * d
+                    val wy = coreCy + sin(angle).toFloat() * d * 0.7f + h * 0.14f * sp * sp
+                    drawCircle(
+                        color = Color(0xFF60A5FA).copy(alpha = steamFade * 0.95f),
+                        radius = (3.5f + (i % 3) * 1.4f).dp.toPx() * (1f - sp * 0.4f),
+                        center = Offset(wx, wy),
+                    )
+                }
+            }
+
             // 7. Expressive face inside the flame
             drawFlameFace(
-                cx = cx + anxiousTremor,
+                cx = bodyCx + anxiousTremor,
                 faceCy = coreCy + h * 0.015f,
                 faceW = outerHalfW * 1.15f,
-                mood = mood,
+                mood = effectiveMood,
                 phase = phase,
                 audio = smoothAudio,
                 flameEnergy = smoothEnergy,
@@ -456,6 +543,10 @@ fun ExpressiveFlameMascot(
                 blink = isBlinking,
                 thinkLookX = if (phase == VoicePhase.THINKING) sin(flicker.toDouble()).toFloat() * 0.07f else 0f,
                 glowColor = glowColor,
+                dragTargetOffset = dragTargetOffset,
+                waterThreatMode = waterThreatMode,
+                woodHoverActive = woodHoverActive,
+                emberPhase = emberPhase,
             )
         }
     }
@@ -551,30 +642,46 @@ private fun DrawScope.drawFlameFace(
     blink: Boolean,
     thinkLookX: Float,
     glowColor: Color,
+    dragTargetOffset: Offset? = null,
+    waterThreatMode: WaterThreatMode = WaterThreatMode.NONE,
+    woodHoverActive: Boolean = false,
+    emberPhase: Float = 0f,
 ) {
     val ink = Color(0xFF1A1210)
     val eyeOffsetX = faceW * 0.29f
     val eyeY = faceCy - faceW * 0.11f
-    val eyeW = faceW * 0.205f
-    val showAnxiousFuelLook = fuelGlance > 0.35f && phase == VoicePhase.IDLE
+    val eyeW = faceW * when {
+        mood == FlameMood.CUTE -> 0.245f
+        mood == FlameMood.CURIOUS -> 0.22f
+        else -> 0.205f
+    }
+    val showAnxiousFuelLook = fuelGlance > 0.35f && phase == VoicePhase.IDLE && waterThreatMode == WaterThreatMode.NONE && !woodHoverActive
     val eyeH = when {
-        blink && (mood != FlameMood.HAPPY || showAnxiousFuelLook) -> faceW * 0.04f
+        blink && (mood !in listOf(FlameMood.HAPPY, FlameMood.CUTE) || showAnxiousFuelLook) -> faceW * 0.04f
         showAnxiousFuelLook -> faceW * 0.22f
+        mood == FlameMood.CUTE -> faceW * 0.29f
+        mood == FlameMood.CURIOUS -> faceW * 0.255f
         mood == FlameMood.SAD -> faceW * 0.21f
         phase == VoicePhase.LISTENING -> faceW * 0.28f
         else -> faceW * 0.245f
     }
-    val lookX = thinkLookX * faceW
+    val lookX = when {
+        dragTargetOffset != null -> (dragTargetOffset.x.coerceIn(-1f, 1f)) * faceW * 0.12f
+        mood == FlameMood.CURIOUS -> faceW * 0.06f + thinkLookX * faceW * 0.5f
+        else -> thinkLookX * faceW
+    }
     val lookY = when {
+        dragTargetOffset != null -> (dragTargetOffset.y.coerceIn(-1f, 1f)) * faceW * 0.11f
         fuelGlance > 0.05f -> faceW * 0.15f * fuelGlance
         phase == VoicePhase.THINKING -> -faceW * 0.04f
         mood == FlameMood.SAD -> faceW * 0.04f
+        mood == FlameMood.CURIOUS -> -faceW * 0.04f
         else -> 0f
     }
 
-    // Rosy warm cheeks on HAPPY (hidden when anxiously glancing at dying fuel)
-    if (mood == FlameMood.HAPPY && !showAnxiousFuelLook) {
-        val cheekColor = Color(0xFFFF8BA7).copy(alpha = 0.52f)
+    // Rosy warm cheeks on HAPPY and CUTE
+    if ((mood == FlameMood.HAPPY || mood == FlameMood.CUTE) && !showAnxiousFuelLook) {
+        val cheekColor = Color(0xFFFF8BA7).copy(alpha = if (mood == FlameMood.CUTE) 0.68f else 0.52f)
         drawOval(
             color = cheekColor,
             topLeft = Offset(cx - eyeOffsetX - eyeW * 0.85f, eyeY + faceW * 0.14f),
@@ -588,7 +695,7 @@ private fun DrawScope.drawFlameFace(
     }
 
     when {
-        mood == FlameMood.HAPPY && !showAnxiousFuelLook -> {
+        mood == FlameMood.HAPPY && !woodHoverActive && !showAnxiousFuelLook -> {
             val arcStroke = Stroke(width = (faceW * 0.075f).coerceAtLeast(3.5f), cap = StrokeCap.Round)
             listOf(cx - eyeOffsetX, cx + eyeOffsetX).forEach { ex ->
                 val arcPath = Path().apply {
@@ -645,23 +752,36 @@ private fun DrawScope.drawFlameFace(
                     cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f),
                 )
                 if (!blink) {
+                    val isSparkly = mood == FlameMood.CUTE || woodHoverActive
                     drawCircle(
                         color = Color.White,
-                        radius = eyeW * if (mood == FlameMood.ANGRY && flameEnergy > 1.05f) 0.25f else 0.21f,
+                        radius = eyeW * when {
+                            isSparkly -> 0.30f
+                            mood == FlameMood.ANGRY && flameEnergy > 1.05f -> 0.25f
+                            else -> 0.21f
+                        },
                         center = Offset(ex - eyeW * 0.14f + lookX, eyeY - eyeH * 0.18f + lookY),
                     )
                     drawCircle(
-                        color = Color.White.copy(alpha = 0.72f),
-                        radius = eyeW * 0.10f,
+                        color = Color.White.copy(alpha = if (isSparkly) 0.92f else 0.72f),
+                        radius = eyeW * if (isSparkly) 0.15f else 0.10f,
                         center = Offset(ex + eyeW * 0.18f + lookX, eyeY + eyeH * 0.18f + lookY),
                     )
+                    if (isSparkly) {
+                        // Tiny third sparkle dot for irresistible puppy/cute eyes!
+                        drawCircle(
+                            color = Color.White,
+                            radius = eyeW * 0.07f,
+                            center = Offset(ex + eyeW * 0.18f + lookX, eyeY - eyeH * 0.22f + lookY),
+                        )
+                    }
                 }
             }
 
             val browStroke = (faceW * 0.072f).coerceAtLeast(3.5f)
             when {
-                showAnxiousFuelLook -> {
-                    // Worried, pleading eyebrows tilted upward in the center while peeking at the fuel bar
+                showAnxiousFuelLook || waterThreatMode == WaterThreatMode.SCARED -> {
+                    // Worried, pleading eyebrows tilted upward in the center
                     drawLine(
                         color = ink,
                         start = Offset(cx - eyeOffsetX - eyeW * 0.60f, eyeY - eyeH * 0.42f + lookY * 0.35f),
@@ -676,8 +796,8 @@ private fun DrawScope.drawFlameFace(
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
-                    // Anxious little sweat drop when fuel is running dangerously low
-                    if (fuelLevel < 0.34f) {
+                    // Anxious sweat drop when fuel is low OR threatened by water!
+                    if (fuelLevel < 0.34f || waterThreatMode == WaterThreatMode.SCARED) {
                         val dropX = cx + eyeOffsetX + eyeW * 0.72f
                         val dropY = eyeY - eyeH * 0.25f
                         val drop = Path().apply {
@@ -686,8 +806,23 @@ private fun DrawScope.drawFlameFace(
                             quadraticTo(dropX - faceW * 0.06f, dropY + faceW * 0.04f, dropX, dropY - faceW * 0.09f)
                             close()
                         }
-                        drawPath(drop, color = Color(0xFF93C5FD).copy(alpha = fuelGlance.coerceIn(0.4f, 0.95f)))
+                        drawPath(drop, color = Color(0xFF93C5FD).copy(alpha = 0.92f))
                     }
+                }
+                mood == FlameMood.CURIOUS -> {
+                    // Asymmetrical inquisitive brows: left flat, right playfully raised high!
+                    drawLine(
+                        color = ink,
+                        start = Offset(cx - eyeOffsetX - eyeW * 0.54f, eyeY - eyeH * 0.62f),
+                        end = Offset(cx - eyeOffsetX + eyeW * 0.48f, eyeY - eyeH * 0.52f),
+                        strokeWidth = browStroke,
+                        cap = StrokeCap.Round,
+                    )
+                    val raisedArc = Path().apply {
+                        moveTo(cx + eyeOffsetX - eyeW * 0.50f, eyeY - eyeH * 0.76f)
+                        quadraticTo(cx + eyeOffsetX, eyeY - eyeH * 1.12f, cx + eyeOffsetX + eyeW * 0.58f, eyeY - eyeH * 0.72f)
+                    }
+                    drawPath(raisedArc, color = ink, style = Stroke(width = browStroke, cap = StrokeCap.Round))
                 }
                 mood == FlameMood.ANGRY -> {
                     // Fierce yet cheeky confident V-brows
@@ -705,6 +840,18 @@ private fun DrawScope.drawFlameFace(
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
+                    // Anime-style pulsing anger vein mark on top-right temple when enraged / defiant
+                    if (flameEnergy > 0.98f || waterThreatMode == WaterThreatMode.DEFIANT) {
+                        val vx = cx + faceW * 0.56f
+                        val vy = eyeY - faceW * 0.34f
+                        val vr = faceW * 0.085f
+                        val vStroke = Stroke(width = (faceW * 0.045f).coerceAtLeast(2.5f), cap = StrokeCap.Round)
+                        val veinColor = Color(0xFFFFE4E6)
+                        drawArc(veinColor, startAngle = 0f, sweepAngle = 90f, useCenter = false, topLeft = Offset(vx - vr * 1.5f, vy - vr * 1.5f), size = Size(vr * 1.4f, vr * 1.4f), style = vStroke)
+                        drawArc(veinColor, startAngle = 90f, sweepAngle = 90f, useCenter = false, topLeft = Offset(vx + vr * 0.1f, vy - vr * 1.5f), size = Size(vr * 1.4f, vr * 1.4f), style = vStroke)
+                        drawArc(veinColor, startAngle = 180f, sweepAngle = 90f, useCenter = false, topLeft = Offset(vx + vr * 0.1f, vy + vr * 0.1f), size = Size(vr * 1.4f, vr * 1.4f), style = vStroke)
+                        drawArc(veinColor, startAngle = 270f, sweepAngle = 90f, useCenter = false, topLeft = Offset(vx - vr * 1.5f, vy + vr * 0.1f), size = Size(vr * 1.4f, vr * 1.4f), style = vStroke)
+                    }
                 }
                 mood == FlameMood.SAD -> {
                     drawLine(
@@ -721,15 +868,18 @@ private fun DrawScope.drawFlameFace(
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
+                    // Animated gliding teardrop!
+                    val tearSlide = (emberPhase * 1.2f) % 1f
                     val tearX = cx - eyeOffsetX - eyeW * 0.24f
-                    val tearY = eyeY + eyeH * 0.72f
+                    val tearY = eyeY + eyeH * 0.62f + tearSlide * faceW * 0.20f
+                    val tearAlpha = (1f - tearSlide * 0.85f).coerceIn(0.15f, 0.95f)
                     val tear = Path().apply {
                         moveTo(tearX, tearY - faceW * 0.08f)
                         quadraticTo(tearX + faceW * 0.055f, tearY + faceW * 0.04f, tearX, tearY + faceW * 0.065f)
                         quadraticTo(tearX - faceW * 0.055f, tearY + faceW * 0.04f, tearX, tearY - faceW * 0.08f)
                         close()
                     }
-                    drawPath(tear, color = Color(0xFFBAE6FD))
+                    drawPath(tear, color = Color(0xFFBAE6FD).copy(alpha = tearAlpha))
                 }
                 else -> Unit
             }
@@ -801,6 +951,32 @@ private fun DrawScope.drawFlameFace(
                 quadraticTo(cx, mouthY - faceW * 0.12f, cx + mouthW * 0.44f, mouthY + faceW * 0.11f)
             }
             drawPath(frown, color = ink, style = mouthStroke)
+        }
+        mood == FlameMood.CUTE -> {
+            // Adorable tiny cat-smile (ω) or pleading little mouth under water threat
+            if (waterThreatMode == WaterThreatMode.SCARED) {
+                val plead = Path().apply {
+                    moveTo(cx - mouthW * 0.32f, mouthY + faceW * 0.07f)
+                    quadraticTo(cx, mouthY - faceW * 0.07f, cx + mouthW * 0.32f, mouthY + faceW * 0.07f)
+                }
+                drawPath(plead, color = ink, style = mouthStroke)
+            } else {
+                val catSmile = Path().apply {
+                    moveTo(cx - mouthW * 0.42f, mouthY - faceW * 0.01f)
+                    quadraticTo(cx - mouthW * 0.20f, mouthY + faceW * 0.16f, cx, mouthY + faceW * 0.02f)
+                    quadraticTo(cx + mouthW * 0.20f, mouthY + faceW * 0.16f, cx + mouthW * 0.42f, mouthY - faceW * 0.01f)
+                }
+                drawPath(catSmile, color = ink, style = mouthStroke)
+            }
+        }
+        mood == FlameMood.CURIOUS -> {
+            // Small intrigued tilted "o" mouth
+            drawOval(
+                color = ink,
+                topLeft = Offset(cx + faceW * 0.02f - faceW * 0.07f, mouthY - faceW * 0.04f),
+                size = Size(faceW * 0.15f, faceW * 0.17f),
+                style = mouthStroke,
+            )
         }
         mood == FlameMood.DISGUST -> {
             val grimace = Path().apply {

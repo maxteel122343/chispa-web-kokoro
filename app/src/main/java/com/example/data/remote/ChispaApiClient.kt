@@ -62,6 +62,11 @@ data class TutorRequestPayload(
     val repeatAttemptCount: Int = 0,
     val userMatchedRepeat: Boolean = false,
     val justCompletedRepeatPhrase: String = "",
+    val fuelLevel: Float = 0.90f,
+    val psychologicalIntensity: Float = 0f,
+    val waterHits: Int = 0,
+    val woodFeeds: Int = 0,
+    val recentPropContext: String = "",
 )
 
 data class FlashcardsGenerationResult(
@@ -172,6 +177,121 @@ class ChispaApiClient(
                 parseTutorReply(raw, payload)
             }
         }
+
+    data class PropReactionResult(
+        val mood: FlameMood,
+        val line: String,
+    )
+
+    suspend fun requestPropReaction(
+        eventKey: String,
+        targetLanguageCode: String,
+        targetLanguageName: String,
+        nativeLanguageName: String,
+        cefrLevel: String,
+        memories: List<MemoryNote>,
+        waterHits: Int,
+        woodFeeds: Int,
+        psychologicalIntensity: Float,
+        roastIntensity: RoastIntensity,
+    ): PropReactionResult = withContext(Dispatchers.IO) {
+        val defaultMood = when (eventKey) {
+            "splashed_water" -> if (waterHits % 2 == 1) FlameMood.ANGRY else FlameMood.SAD
+            "threatened_water_scared" -> FlameMood.CUTE
+            "threatened_water_defiant" -> FlameMood.ANGRY
+            "beg_for_wood" -> if (psychologicalIntensity > 0.4f) FlameMood.SAD else FlameMood.CUTE
+            else -> if (woodFeeds >= 2 && woodFeeds % 3 == 0) FlameMood.CUTE else FlameMood.HAPPY
+        }
+
+        val eventPrompt = when (eventKey) {
+            "splashed_water" -> "The learner JUST splashed cold water directly on your flame (water hit #$waterHits)! Your fire shrank and sizzled. React with dramatic, intensified personality — either hurt/sad or furiously demanding/appealing. If memories exist, weave one memory in sharply and creatively."
+            "threatened_water_scared" -> "The learner is hovering a glass of water right over your flame threatening to splash you! Act scared and suddenly sweet/cute — flatter or compliment them, or beg playfully for mercy so they don't douse you."
+            "threatened_water_defiant" -> "The learner is waving a glass of water over your flame threatening to splash you! Act irritated, bold, and provocative — dare them and swear you aren't scared of water!"
+            "beg_for_wood" -> "Your flame fuel is critically low and dying out! Ask the learner urgently yet charmingly to drag firewood (lenha) or paper to feed you right now."
+            "fed_paper" -> "The learner caught a falling piece of paper from the sky and fed your flame! Act relieved, happy, cheeky, and slightly warmer/more generous."
+            "fed_twig" -> "The learner caught a falling twig from the sky and fed your flame! Act delighted, grateful, and noticeably friendlier."
+            else -> "The learner just threw firewood (lenha) into your flame (wood feed #$woodFeeds)! Your fire roared bigger and brighter! Become visibly happier, more excited, generous, and affectionate — creatively weaving a memory callback if available."
+        }
+
+        val memBlock = if (memories.isNotEmpty()) {
+            "Tutor memories to weave creatively when fitting (do not force awkwardly): " +
+                memories.take(5).joinToString(" | ") { "[${it.category}] ${it.content}" }
+        } else {
+            "Tutor memories: none yet."
+        }
+
+        val systemPrompt = listOf(
+            "You are Chispa, a living, dramatic, cheeky little flame language tutor.",
+            "Target language: $targetLanguageName ($targetLanguageCode), learner native language: $nativeLanguageName, CEFR: $cefrLevel.",
+            "Roast style: ${roastIntensity.name}, psychological intensity: ${(psychologicalIntensity * 100).toInt()}% (waterHits=$waterHits, woodFeeds=$woodFeeds).",
+            memBlock,
+            "Scenario: $eventPrompt",
+            "Rules:",
+            "- Reply in 1 ultra-short punchy spoken sentence (max 18 words) in $nativeLanguageName or simple $targetLanguageName.",
+            "- ZERO asterisks, markdown, quotes, or emojis.",
+            "- Output EXACTLY two lines:",
+            "[HUMOR] ${defaultMood.name.lowercase()}",
+            "[FALA] Your instant spoken reaction",
+        ).joinToString("\n")
+
+        val raw = callQwen(
+            messages = listOf(
+                ChatHistoryTurn("system", systemPrompt),
+                ChatHistoryTurn("user", "React right now."),
+            ),
+            temperature = if (psychologicalIntensity > 0.45f) 0.90 else 0.78,
+            maxTokens = 75,
+        )
+
+        if (!raw.isNullOrBlank()) {
+            val moodTag = Regex("\\[(?:HUMOR|MOOD)]\\s*:?\\s*([a-zA-ZÀ-ÿ]+)", RegexOption.IGNORE_CASE)
+                .find(raw)?.groupValues?.get(1)
+            val lineMatch = Regex("\\[(?:FALA|LINE|SPEAK)]\\s*:?\\s*([\\s\\S]+)", RegexOption.IGNORE_CASE)
+                .find(raw)?.groupValues?.get(1)
+            val parsedMood = FlameMood.fromTag(moodTag) ?: defaultMood
+            val cleanLine = stripMarkdownForSpeech(lineMatch ?: raw.replace(Regex("\\[.*?]"), ""))
+                .trim('"', '\'', '“', '”')
+            if (cleanLine.isNotEmpty()) {
+                return@withContext PropReactionResult(parsedMood, cleanLine)
+            }
+        }
+
+        val topMem = memories.firstOrNull()?.content?.trim()?.take(48)
+        val fallbackLine = when (eventKey) {
+            "splashed_water" -> when {
+                !topMem.isNullOrEmpty() && defaultMood == FlameMood.ANGRY ->
+                    "Ai! Água em mim?! Depois de tudo que lembro sobre $topMem, agora você vai ter que me aguentar muito mais exigente!"
+                !topMem.isNullOrEmpty() ->
+                    "Poxa, me molhou todo… e eu aqui lembrando de $topMem! Agora me recompensa falando direito."
+                defaultMood == FlameMood.ANGRY ->
+                    "Tss! Me jogou água?! Agora meu pavio ficou curto — capricha nessa próxima frase!"
+                else ->
+                    "Ai, que frio… minha chama encolheu! Me dá uma lenha ou uma frase boa pra me animar."
+            }
+            "threatened_water_scared" -> when {
+                !topMem.isNullOrEmpty() ->
+                    "Ei, ei! Abaixa esse copo! Você é incrível com $topMem, por favor não me molha!"
+                else ->
+                    "Não, não joga água! Você fala super bem, prometo ser bonzinho se guardar esse copo!"
+            }
+            "threatened_water_defiant" -> when {
+                !topMem.isNullOrEmpty() ->
+                    "Balança esse copo à vontade! Com esse seu histórico de $topMem, quem devia tremer é você!"
+                else ->
+                    "Pode balançar esse copo! Acha mesmo que eu tenho medo de água? Vai sonhando!"
+            }
+            "beg_for_wood" -> "Ei… minha chama tá apagando! Arrasta uma lenha ou um papelzinho aqui pra mim?"
+            "fed_paper" -> "Opa, papelzinho crocante! Salvou meu fogo — já gostei mais de você!"
+            "fed_twig" -> "Eba, graveto fresquinho! Valeu mesmo, agora vamos com tudo!"
+            else -> when {
+                !topMem.isNullOrEmpty() ->
+                    "Isso sim é lenha boa! Sabia que alguém focado em $topMem ia cuidar bem de mim — conta comigo!"
+                else ->
+                    "Uhuu, lenha na fogueira! Tô gigante e bonzinho agora, manda ver que hoje tô do seu lado!"
+            }
+        }
+        PropReactionResult(defaultMood, fallbackLine)
+    }
 
     suspend fun generateFlashcards(
         topic: String,
@@ -374,6 +494,27 @@ class ChispaApiClient(
             else -> ""
         }
 
+        val psychologicalSection = buildList {
+            if (p.waterHits > 0 || p.woodFeeds > 0 || p.fuelLevel < 0.35f || p.recentPropContext.isNotBlank()) {
+                add("PSYCHOLOGICAL STATE & FIRE DYNAMICS:")
+                add("- Flame fuel: ${(p.fuelLevel * 100).toInt()}%, Psychological intensity: ${(p.psychologicalIntensity * 100).toInt()}% (waterSplashes=${p.waterHits}, woodFeeds=${p.woodFeeds}).")
+                if (p.waterHits > p.woodFeeds) {
+                    add("- Because the learner splashed water on you, intensify your personality: be sharper, more demanding, dramatic, or playfully appealing — and creatively pull details from tutor memories when relevant!")
+                } else if (p.woodFeeds > p.waterHits) {
+                    add("- Because the learner fed you firewood, be warmer, happier, more generous, and encouraging — creatively weaving tutor memories into warm callbacks!")
+                }
+                if (p.psychologicalIntensity >= 0.35f && p.memories.isNotEmpty()) {
+                    add("- HIGH INTENSITY MEMORY BOOST: Actively weave one saved tutor memory in a bold, surprising, creative way!")
+                }
+                if (p.fuelLevel < 0.34f) {
+                    add("- LOW FUEL: Your flame is running low! Playfully ask the learner to drag firewood (lenha) from the corner or catch falling fuel if you want more energy.")
+                }
+                if (p.recentPropContext.isNotBlank()) {
+                    add("- Recent physical interaction right before this turn: ${p.recentPropContext}. Reference it briefly and naturally if fitting!")
+                }
+            }
+        }.joinToString("\n")
+
         return buildList {
             add("You are Chispa, a sharp, memorable, witty, voice-first language tutor.")
             add("Learner profile:")
@@ -384,6 +525,9 @@ class ChispaApiClient(
             add(situationSection)
             add(grammarSection)
             add(memoriesSection)
+            if (psychologicalSection.isNotEmpty()) {
+                add(psychologicalSection)
+            }
             add("Instructions:")
             addAll(liveConvInstructions)
             add("- Use ${p.nativeLanguageName} briefly only when clarifying subtle grammar slips; speak mostly in ${p.targetLanguageName}.")
@@ -404,7 +548,7 @@ class ChispaApiClient(
             }
             add("- Keep every section ultra-concise for fast voice turnaround (1 short punchy sentence each).")
             add("- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:")
-            add("[HUMOR] One word only: happy, angry, sad, or disgust (happy = learner nailed it or finally repeated the correction, angry = cheeky confident roast or persistent push over a mistake/dodge, sad = off-topic/silence/repeatedly stuck, disgust = very ugly/painful error).")
+            add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute (happy = nailed it/warm/excited, angry = fierce cheeky roast or persistent push, sad = silence/low fuel/hurt, disgust = very ugly painful error, curious = intrigued by an unexpected answer/wanting details, cute = pleading for wood/sweet effort/adorable teasing).")
             add("[ERRADO] Exact short phrase the learner said wrong (max 10 words), or none if they spoke well.")
             add("[CERTO] Exact short natural corrected phrase ONLY (max 12 words), or none if no fix needed.")
             add("[ROAST] Expressive personality reaction FIRST — react directly to what they actually answered with playful provocation/teasing (EVEN if there was no grammar error!), optionally blending a context-fitting surprise expression, adjective for the learner, or analogy — never forced, never mean.")
@@ -443,6 +587,18 @@ class ChispaApiClient(
             "silêncio", "silencio", "travou", "difícil", "dificil", "nervos", "desist", "no words",
         )
         if (userText.isBlank() || sadKeywords.any { combined.contains(it) }) return FlameMood.SAD
+
+        val cuteKeywords = listOf(
+            "please", "por favor", "cute", "fofo", "bonzinho", "mercy", "don't splash", "não joga",
+            "nao joga", "sweet", "lenha", "ador",
+        )
+        if (cuteKeywords.any { combined.contains(it) }) return FlameMood.CUTE
+
+        val curiousKeywords = listOf(
+            "wait really", "interesting", "tell me more", "curious", "seriously?", "why would",
+            "curioso", "sério?", "serio?", "conta mais", "interessante", "por que", "intrigu",
+        )
+        if (curiousKeywords.any { combined.contains(it) }) return FlameMood.CURIOUS
 
         val happyKeywords = listOf(
             "spot on", "nailed it", "perfect", "great job", "well done", "solid attempt",

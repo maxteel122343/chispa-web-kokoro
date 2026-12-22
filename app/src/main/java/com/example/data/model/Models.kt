@@ -130,18 +130,38 @@ enum class FlameMood {
     HAPPY,
     ANGRY,
     SAD,
-    DISGUST;
+    DISGUST,
+    CURIOUS,
+    CUTE;
 
     companion object {
         fun fromTag(raw: String?): FlameMood? = when (raw?.trim()?.lowercase()) {
-            "happy", "alegre", "feliz", "positive", "good", "great" -> HAPPY
-            "angry", "bravo", "roast", "mad", "furious", "error" -> ANGRY
+            "happy", "alegre", "feliz", "positive", "good", "great", "excited" -> HAPPY
+            "angry", "bravo", "roast", "mad", "furious", "raiva", "error" -> ANGRY
             "sad", "triste", "hard", "struggling", "nudge", "confused" -> SAD
             "disgust", "nojo", "gross", "terrible", "awful", "cringe" -> DISGUST
+            "curious", "curioso", "curiosidade", "intrigued", "wonder", "hmm" -> CURIOUS
+            "cute", "fofo", "adorable", "sweet", "shy", "pleading", "manhoso" -> CUTE
             "neutral", "neutro" -> NEUTRAL
             else -> null
         }
     }
+}
+
+enum class WaterThreatMode {
+    NONE,
+    SCARED,
+    DEFIANT,
+}
+
+enum class FuelDropKind(
+    val fuelGain: Float,
+    val energyGain: Float,
+    val label: String,
+) {
+    PAPER(fuelGain = 0.16f, energyGain = 0.12f, label = "papel"),
+    TWIG(fuelGain = 0.22f, energyGain = 0.18f, label = "graveto"),
+    LOG(fuelGain = 0.30f, energyGain = 0.26f, label = "lenha"),
 }
 
 enum class GameType(
@@ -439,6 +459,13 @@ data class VoiceInteractionState(
     val thinkingStageLabel: String = "Pensando…",
     val pendingRepeatPhrase: String = "",
     val repeatAttempts: Int = 0,
+    val splashEffectToken: Int = 0,
+    val waterHits: Int = 0,
+    val woodFeeds: Int = 0,
+    val psychologicalIntensity: Float = 0f,
+    val waterThreatMode: WaterThreatMode = WaterThreatMode.NONE,
+    val recentPropContext: String = "",
+    val propCaption: String = "",
 )
 
 data class AuthUser(

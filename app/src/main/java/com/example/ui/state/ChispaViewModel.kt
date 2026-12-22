@@ -23,6 +23,7 @@ import com.example.data.model.CefrLevel
 import com.example.data.model.CorrectionStage
 import com.example.data.model.DEFAULT_TARGET_CODE
 import com.example.data.model.FlameMood
+import com.example.data.model.FuelDropKind
 import com.example.data.model.GameMode
 import com.example.data.model.GameType
 import com.example.data.model.GlobalTutorPersonality
@@ -40,6 +41,7 @@ import com.example.data.model.TutorSituationType
 import com.example.data.model.UserPreferences
 import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
+import com.example.data.model.WaterThreatMode
 import com.example.data.model.getNativeLanguageName
 import com.example.data.model.getTargetLanguage
 import com.example.data.remote.ChatHistoryTurn
@@ -202,6 +204,11 @@ class ChispaViewModel(
     private var thinkingTimerJob: Job? = null
     private var correctionSyncJob: Job? = null
     private var fuelMonitorJob: Job? = null
+    private var propReactionJob: Job? = null
+    private var propCaptionClearJob: Job? = null
+    private var lastThreatSpeechMs: Long = 0L
+    private var lastWoodBegMs: Long = 0L
+    private var lastPropSpeechMs: Long = 0L
     private var estimatedThinkMs: Long = if (liveAiEnabled) 4200L else 850L
     private var chatConsecutiveMistakes = 0
     private var chatPendingRepeatPhrase = ""
@@ -270,6 +277,167 @@ class ChispaViewModel(
                         )
                     }
                 }
+                val nowMs = System.currentTimeMillis()
+                if (drainedFuel <= 0.22f &&
+                    snap.waterThreatMode == WaterThreatMode.NONE &&
+                    nowMs - lastWoodBegMs >= 26_000L &&
+                    nowMs - lastPropSpeechMs >= 6_000L
+                ) {
+                    lastWoodBegMs = nowMs
+                    triggerPropReaction("beg_for_wood", speakAllowed = true)
+                }
+            }
+        }
+    }
+
+    fun onWaterThreatChanged(isThreatening: Boolean) {
+        val current = _voiceState.value
+        if (!isThreatening) {
+            if (current.waterThreatMode != WaterThreatMode.NONE) {
+                _voiceState.update { it.copy(waterThreatMode = WaterThreatMode.NONE) }
+            }
+            return
+        }
+        if (current.waterThreatMode != WaterThreatMode.NONE) return
+        val scaredBias = if (current.waterHits >= 2) 0.40 else 0.58
+        val chosenMode = if (kotlin.random.Random.nextDouble() < scaredBias) {
+            WaterThreatMode.SCARED
+        } else {
+            WaterThreatMode.DEFIANT
+        }
+        _voiceState.update {
+            it.copy(
+                waterThreatMode = chosenMode,
+                recentPropContext = if (chosenMode == WaterThreatMode.SCARED) {
+                    "The learner threatened to splash water on your flame and you felt scared."
+                } else {
+                    "The learner threatened to splash water on your flame and you acted bold and defiant."
+                },
+            )
+        }
+    }
+
+    fun onWaterThreatHeldLong() {
+        val snap = _voiceState.value
+        if (snap.waterThreatMode == WaterThreatMode.NONE) return
+        val now = System.currentTimeMillis()
+        if (now - lastThreatSpeechMs < 4200L) return
+        lastThreatSpeechMs = now
+        val eventKey = if (snap.waterThreatMode == WaterThreatMode.SCARED) {
+            "threatened_water_scared"
+        } else {
+            "threatened_water_defiant"
+        }
+        triggerPropReaction(eventKey, speakAllowed = snap.phase == VoicePhase.IDLE)
+    }
+
+    fun onSplashWaterOnFlame() {
+        val now = System.currentTimeMillis()
+        _voiceState.update { prev ->
+            val nextHits = prev.waterHits + 1
+            val nextMood = if (nextHits % 2 == 1) FlameMood.ANGRY else FlameMood.SAD
+            prev.copy(
+                fuelLevel = (prev.fuelLevel - 0.28f).coerceIn(0.06f, 1f),
+                flameEnergy = (prev.flameEnergy - 0.22f).coerceIn(0.28f, 1.45f),
+                splashEffectToken = prev.splashEffectToken + 1,
+                waterHits = nextHits,
+                psychologicalIntensity = (prev.psychologicalIntensity + 0.22f).coerceIn(0f, 1f),
+                waterThreatMode = WaterThreatMode.NONE,
+                mood = nextMood,
+                recentPropContext = "The learner just splashed cold water on your flame (hit #$nextHits)!",
+            )
+        }
+        val canSpeak = _voiceState.value.phase == VoicePhase.IDLE && (now - lastPropSpeechMs >= 1400L)
+        triggerPropReaction("splashed_water", speakAllowed = canSpeak)
+    }
+
+    fun onFeedFuelToFlame(kind: FuelDropKind) {
+        val now = System.currentTimeMillis()
+        _voiceState.update { prev ->
+            val nextFeeds = prev.woodFeeds + 1
+            val nextMood = if (nextFeeds >= 2 && nextFeeds % 3 == 0) FlameMood.CUTE else FlameMood.HAPPY
+            prev.copy(
+                fuelLevel = (prev.fuelLevel + kind.fuelGain).coerceIn(0f, 1f),
+                flameEnergy = (prev.flameEnergy + kind.energyGain).coerceIn(0.28f, 1.45f),
+                sparkBurstToken = prev.sparkBurstToken + 1,
+                woodFeeds = nextFeeds,
+                psychologicalIntensity = (prev.psychologicalIntensity + 0.12f).coerceIn(0f, 1f),
+                waterThreatMode = WaterThreatMode.NONE,
+                glancingAtFuel = false,
+                mood = nextMood,
+                recentPropContext = "The learner fed you ${kind.label} (feed #$nextFeeds)!",
+            )
+        }
+        val eventKey = when (kind) {
+            FuelDropKind.PAPER -> "fed_paper"
+            FuelDropKind.TWIG -> "fed_twig"
+            FuelDropKind.LOG -> "fed_wood"
+        }
+        val canSpeak = _voiceState.value.phase == VoicePhase.IDLE && (now - lastPropSpeechMs >= 1400L)
+        triggerPropReaction(eventKey, speakAllowed = canSpeak)
+    }
+
+    private fun triggerPropReaction(eventKey: String, speakAllowed: Boolean) {
+        propReactionJob?.cancel()
+        propCaptionClearJob?.cancel()
+        val activeLang = activeLanguage.value
+        val prefs = preferences.value
+        val target = getTargetLanguage(activeLang.code)
+        val snap = _voiceState.value
+
+        propReactionJob = viewModelScope.launch {
+            val memories = repository.getRecentMemories(6).map { MemoryNote(it.category, it.content) }
+            val result = apiClient.requestPropReaction(
+                eventKey = eventKey,
+                targetLanguageCode = target.code,
+                targetLanguageName = target.nameEn,
+                nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                cefrLevel = activeLang.cefrLevel,
+                memories = memories,
+                waterHits = snap.waterHits,
+                woodFeeds = snap.woodFeeds,
+                psychologicalIntensity = snap.psychologicalIntensity,
+                roastIntensity = prefs.roastIntensity,
+            )
+            _voiceState.update { prev ->
+                prev.copy(
+                    mood = result.mood,
+                    propCaption = result.line,
+                )
+            }
+            propCaptionClearJob = viewModelScope.launch {
+                delay(4800L)
+                _voiceState.update { it.copy(propCaption = "") }
+            }
+            if (speakAllowed && _voiceState.value.phase == VoicePhase.IDLE) {
+                lastPropSpeechMs = System.currentTimeMillis()
+                val kokoroVoice = resolvedKokoroVoiceFor(activeLang.code)
+                ttsClient.speakSegments(
+                    scope = viewModelScope,
+                    segments = listOf(result.line),
+                    languageCode = activeLang.code,
+                    voiceMode = prefs.ttsVoiceMode,
+                    kokoroVoiceId = kokoroVoice,
+                    onStarted = {
+                        _isSpeakingText.value = true
+                        _voiceState.update { it.copy(phase = VoicePhase.SPEAKING, audioLevel = 0.42f) }
+                    },
+                    onSegmentStarted = {},
+                    onFinished = {
+                        _isSpeakingText.value = false
+                        _speakingKey.value = null
+                        _voiceState.update {
+                            if (it.phase == VoicePhase.SPEAKING) it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) else it
+                        }
+                    },
+                    onError = {
+                        _isSpeakingText.value = false
+                        _speakingKey.value = null
+                        _voiceState.update {
+                            if (it.phase == VoicePhase.SPEAKING) it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) else it
+                        }
+                    },
+                )
             }
         }
     }
@@ -762,6 +930,11 @@ class ChispaViewModel(
                     repeatAttemptCount = if (matchedRepeat) 0 else currentRepeatAttempts,
                     userMatchedRepeat = matchedRepeat,
                     justCompletedRepeatPhrase = if (matchedRepeat) currentPendingRepeat else "",
+                    fuelLevel = _voiceState.value.fuelLevel,
+                    psychologicalIntensity = _voiceState.value.psychologicalIntensity,
+                    waterHits = _voiceState.value.waterHits,
+                    woodFeeds = _voiceState.value.woodFeeds,
+                    recentPropContext = _voiceState.value.recentPropContext,
                 ),
             )
             recordUsedPersonalityItems(rawReply.spokenText, prefs.globalPersonality)
@@ -811,6 +984,8 @@ class ChispaViewModel(
                     thinkingProgress = if (prefs.autoSpeakEnabled || liveMode) 0.86f else 1f,
                     pendingRepeatPhrase = nextPendingRepeat,
                     repeatAttempts = nextRepeatAttempts,
+                    recentPropContext = "",
+                    psychologicalIntensity = (prev.psychologicalIntensity - 0.05f).coerceIn(0f, 1f),
                 )
             }
 
@@ -906,6 +1081,11 @@ class ChispaViewModel(
                     recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
                     pendingRepeatPhrase = pendingRepeat,
                     repeatAttemptCount = _voiceState.value.repeatAttempts,
+                    fuelLevel = _voiceState.value.fuelLevel,
+                    psychologicalIntensity = _voiceState.value.psychologicalIntensity,
+                    waterHits = _voiceState.value.waterHits,
+                    woodFeeds = _voiceState.value.woodFeeds,
+                    recentPropContext = _voiceState.value.recentPropContext,
                 ),
             )
             recordUsedPersonalityItems(reply.spokenText, prefs.globalPersonality)
@@ -970,6 +1150,17 @@ class ChispaViewModel(
                     consecutiveWins = 0,
                 )
             }
+            FlameMood.CURIOUS -> prev.copy(
+                mood = newMood,
+                flameEnergy = (prev.flameEnergy + 0.06f).coerceIn(0.35f, 1.40f),
+                fuelLevel = (prev.fuelLevel + 0.05f).coerceIn(0f, 1f),
+            )
+            FlameMood.CUTE -> prev.copy(
+                mood = newMood,
+                flameEnergy = (prev.flameEnergy + 0.08f).coerceIn(0.35f, 1.38f),
+                fuelLevel = (prev.fuelLevel + 0.06f).coerceIn(0f, 1f),
+                sparkBurstToken = prev.sparkBurstToken + 1,
+            )
             FlameMood.NEUTRAL -> prev.copy(
                 mood = newMood,
                 flameEnergy = (prev.flameEnergy * 0.9f + 0.85f * 0.1f).coerceIn(0.35f, 1.35f),
@@ -1259,9 +1450,9 @@ class ChispaViewModel(
                 }
             }
             chatConsecutiveMistakes = when (reply.mood) {
-                FlameMood.HAPPY -> 0
+                FlameMood.HAPPY, FlameMood.CUTE -> 0
                 FlameMood.ANGRY, FlameMood.DISGUST, FlameMood.SAD -> chatConsecutiveMistakes + 1
-                FlameMood.NEUTRAL -> chatConsecutiveMistakes
+                FlameMood.NEUTRAL, FlameMood.CURIOUS -> chatConsecutiveMistakes
             }
             recordUsedPersonalityItems(reply.spokenText, prefs.globalPersonality)
             val savedId = repository.persistTutorTurn(

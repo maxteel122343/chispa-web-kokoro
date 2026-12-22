@@ -225,6 +225,10 @@ fun ChispaApp(
                         onSaveFlashcard = viewModel::saveCorrectionToFlashcards,
                         onClearSituation = viewModel::clearSituation,
                         onClearGrammarContext = viewModel::clearGrammarContext,
+                        onSplashWater = viewModel::onSplashWaterOnFlame,
+                        onFeedFuel = viewModel::onFeedFuelToFlame,
+                        onWaterThreatChanged = viewModel::onWaterThreatChanged,
+                        onWaterThreatHeldLong = viewModel::onWaterThreatHeldLong,
                         onPermissionDenied = viewModel::onMicPermissionDenied,
                         onNavigate = viewModel::navigateTo,
                     )
