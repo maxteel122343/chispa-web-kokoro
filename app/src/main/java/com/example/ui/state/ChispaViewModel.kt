@@ -1,0 +1,1549 @@
+package com.example.ui.state
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.ChispaApplication
+import com.example.data.local.ConversationEntity
+import com.example.data.local.FlashcardEntity
+import com.example.data.local.GameSessionEntity
+import com.example.data.local.GrammarPracticeSessionEntity
+import com.example.data.local.GrammarTopicEntity
+import com.example.data.local.MessageEntity
+import com.example.data.local.PhrasebookEntryEntity
+import com.example.data.local.SituationHistoryEntity
+import com.example.data.local.StudyLessonEntity
+import com.example.data.local.TutorMemoryEntity
+import com.example.data.local.UserLanguageEntity
+import com.example.data.model.ActiveGrammarVoiceContext
+import com.example.data.model.AppRoute
+import com.example.data.model.AuthUiState
+import com.example.data.model.AuthUser
+import com.example.data.model.CefrLevel
+import com.example.data.model.CorrectionStage
+import com.example.data.model.DEFAULT_TARGET_CODE
+import com.example.data.model.FlameMood
+import com.example.data.model.GameMode
+import com.example.data.model.GameType
+import com.example.data.model.GlobalTutorPersonality
+import com.example.data.model.KokoroHelpers
+import com.example.data.model.KokoroVoice
+import com.example.data.model.MemoryCategory
+import com.example.data.model.PersonalityItemKind
+import com.example.data.model.RoastIntensity
+import com.example.data.model.SituationPersonalityConfig
+import com.example.data.model.Sm2Algorithm
+import com.example.data.model.StudySituation
+import com.example.data.model.TtsVoiceMode
+import com.example.data.model.TutorReply
+import com.example.data.model.TutorSituationType
+import com.example.data.model.UserPreferences
+import com.example.data.model.VoiceInteractionState
+import com.example.data.model.VoicePhase
+import com.example.data.model.getNativeLanguageName
+import com.example.data.model.getTargetLanguage
+import com.example.data.remote.ChatHistoryTurn
+import com.example.data.remote.ChispaApiClient
+import com.example.data.remote.KokoroTtsClient
+import com.example.data.remote.MemoryNote
+import com.example.data.remote.PersonalityPromptBuilder
+import com.example.data.remote.SupabaseRestClient
+import com.example.data.remote.TutorRequestPayload
+import com.example.data.repository.ChispaRepository
+import com.example.data.speech.VoiceSpeechEngine
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ChispaViewModel(
+    private val repository: ChispaRepository,
+    private val apiClient: ChispaApiClient,
+    private val ttsClient: KokoroTtsClient,
+    private val supabaseClient: SupabaseRestClient,
+    private val speechEngine: VoiceSpeechEngine,
+) : ViewModel() {
+
+    private val _isBootstrapped = MutableStateFlow(false)
+    val isBootstrapped: StateFlow<Boolean> = _isBootstrapped.asStateFlow()
+
+    val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
+
+    val languages: StateFlow<List<UserLanguageEntity>> = repository.languagesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val activeLanguage: StateFlow<UserLanguageEntity> = languages
+        .map { list ->
+            list.firstOrNull { it.isActive }
+                ?: list.firstOrNull()
+                ?: UserLanguageEntity(code = DEFAULT_TARGET_CODE, cefrLevel = CefrLevel.A1.code, isActive = true)
+        }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            UserLanguageEntity(code = DEFAULT_TARGET_CODE, cefrLevel = CefrLevel.A1.code, isActive = true),
+        )
+
+    private val activeCodeFlow = activeLanguage.map { it.code }.distinctUntilChanged()
+
+    val lessons: StateFlow<List<StudyLessonEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeLessons(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val flashcards: StateFlow<List<FlashcardEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeFlashcards(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val dueFlashcards: StateFlow<List<FlashcardEntity>> = flashcards
+        .map { list ->
+            val today = Sm2Algorithm.todayUtcEpochDay()
+            list.filter { !it.suspended && it.nextReviewEpochDay <= today }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val conversations: StateFlow<List<ConversationEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeConversations(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _selectedChatId = MutableStateFlow<Long?>(null)
+    val selectedChatId: StateFlow<Long?> = _selectedChatId.asStateFlow()
+
+    val activeChatMessages: StateFlow<List<MessageEntity>> = _selectedChatId
+        .flatMapLatest { id -> if (id != null) repository.observeMessages(id) else flowOf(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val memories: StateFlow<List<TutorMemoryEntity>> = repository.memoriesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val gameSessions: StateFlow<List<GameSessionEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeGameSessions(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val grammarTopics: StateFlow<List<GrammarTopicEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeGrammarTopics(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val grammarSessions: StateFlow<List<GrammarPracticeSessionEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeGrammarSessions(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val phrasebookEntries: StateFlow<List<PhrasebookEntryEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observePhrasebook(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val situationHistory: StateFlow<List<SituationHistoryEntity>> = activeCodeFlow
+        .flatMapLatest { repository.observeSituationHistory(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _currentRoute = MutableStateFlow(AppRoute.SPEAK)
+    val currentRoute: StateFlow<AppRoute> = _currentRoute.asStateFlow()
+    private val _previousRoute = MutableStateFlow(AppRoute.SPEAK)
+
+    private val _voiceState = MutableStateFlow(VoiceInteractionState())
+    val voiceState: StateFlow<VoiceInteractionState> = _voiceState.asStateFlow()
+
+    private val _isChatSending = MutableStateFlow(false)
+    val isChatSending: StateFlow<Boolean> = _isChatSending.asStateFlow()
+
+    private val _isSpeakingText = MutableStateFlow(false)
+    val isSpeakingText: StateFlow<Boolean> = _isSpeakingText.asStateFlow()
+
+    private val _speakingKey = MutableStateFlow<String?>(null)
+    val speakingKey: StateFlow<String?> = _speakingKey.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _kokoroVoices = MutableStateFlow<List<KokoroVoice>>(emptyList())
+    val kokoroVoices: StateFlow<List<KokoroVoice>> = _kokoroVoices.asStateFlow()
+
+    private val _isLoadingKokoroVoices = MutableStateFlow(false)
+    val isLoadingKokoroVoices: StateFlow<Boolean> = _isLoadingKokoroVoices.asStateFlow()
+
+    private val _kokoroVoicesError = MutableStateFlow<String?>(null)
+    val kokoroVoicesError: StateFlow<String?> = _kokoroVoicesError.asStateFlow()
+
+    private val _authState = MutableStateFlow<AuthUiState>(AuthUiState.Loading)
+    val authState: StateFlow<AuthUiState> = _authState.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _isAuthBusy = MutableStateFlow(false)
+    val isAuthBusy: StateFlow<Boolean> = _isAuthBusy.asStateFlow()
+
+    private val _authError = MutableStateFlow<String?>(null)
+    val authError: StateFlow<String?> = _authError.asStateFlow()
+
+    private val _authInfo = MutableStateFlow<String?>(null)
+    val authInfo: StateFlow<String?> = _authInfo.asStateFlow()
+
+    val liveAiEnabled: Boolean = apiClient.isLiveAiEnabled()
+
+    private var voiceConversationId: Long? = null
+    private var conversationSessionActive = false
+    private var nudgeCount = 0
+    private var nudgeJob: Job? = null
+    private var bargeInArmJob: Job? = null
+    private var pendingVoiceSubmitJob: Job? = null
+    private var restartListenJob: Job? = null
+    private var thinkingTimerJob: Job? = null
+    private var correctionSyncJob: Job? = null
+    private var fuelMonitorJob: Job? = null
+    private var estimatedThinkMs: Long = if (liveAiEnabled) 4200L else 850L
+    private var chatConsecutiveMistakes = 0
+    private var chatPendingRepeatPhrase = ""
+    private var chatRepeatAttempts = 0
+    private val recentlyUsedPersonalityItems = ArrayDeque<String>()
+    private var supabaseAccessToken: String? = null
+    private var bannerJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            repository.ensureInitialized()
+            _isBootstrapped.value = true
+            initAuth()
+        }
+        startFuelMonitor()
+    }
+
+    private fun startFuelMonitor() {
+        fuelMonitorJob?.cancel()
+        fuelMonitorJob = viewModelScope.launch {
+            var glanceCountdownMs = 2600L
+            var glanceRemainingMs = 0L
+            val tickMs = 500L
+            while (true) {
+                delay(tickMs)
+                if (_currentRoute.value != AppRoute.SPEAK) {
+                    if (_voiceState.value.glancingAtFuel) {
+                        _voiceState.update { it.copy(glancingAtFuel = false) }
+                    }
+                    continue
+                }
+                val snap = _voiceState.value
+                if (snap.phase != VoicePhase.IDLE) {
+                    glanceRemainingMs = 0L
+                    if (snap.glancingAtFuel) {
+                        _voiceState.update { it.copy(glancingAtFuel = false) }
+                    }
+                    continue
+                }
+                // Gentle passive drain so the learner feels motivated to keep feeding the fire
+                val drainedFuel = (snap.fuelLevel - 0.006f).coerceIn(0f, 1f)
+                val shouldGlance = if (drainedFuel <= 0.42f) {
+                    if (glanceRemainingMs > 0L) {
+                        glanceRemainingMs -= tickMs
+                        true
+                    } else {
+                        glanceCountdownMs -= tickMs
+                        if (glanceCountdownMs <= 0L) {
+                            glanceRemainingMs = if (drainedFuel < 0.22f) 2400L else 1700L
+                            glanceCountdownMs = if (drainedFuel < 0.22f) 1800L else 3200L
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    glanceRemainingMs = 0L
+                    glanceCountdownMs = 2400L
+                    false
+                }
+                if (drainedFuel != snap.fuelLevel || shouldGlance != snap.glancingAtFuel) {
+                    _voiceState.update {
+                        it.copy(
+                            fuelLevel = drainedFuel,
+                            glancingAtFuel = shouldGlance,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun initAuth() {
+        if (!supabaseClient.isConfigured()) {
+            _authState.value = AuthUiState.NotConfigured
+            return
+        }
+        val session = repository.preferencesStore.getSupabaseSession()
+        if (session != null) {
+            supabaseAccessToken = session.first
+            _authState.value = AuthUiState.SignedIn(
+                AuthUser(id = session.second, email = session.third.ifBlank { null }),
+            )
+        } else {
+            _authState.value = AuthUiState.SignedOut
+        }
+    }
+
+    fun navigateTo(route: AppRoute) {
+        if (route == _currentRoute.value) return
+        if (_currentRoute.value != AppRoute.SETTINGS &&
+            _currentRoute.value != AppRoute.AUTH &&
+            _currentRoute.value != AppRoute.PROGRESS
+        ) {
+            _previousRoute.value = _currentRoute.value
+        }
+        _currentRoute.value = route
+    }
+
+    fun navigateBack() {
+        val target = when (_currentRoute.value) {
+            AppRoute.GRAMMAR -> AppRoute.STUDY
+            AppRoute.AUTH -> if (preferences.value.onboardingCompleted) AppRoute.SETTINGS else AppRoute.SPEAK
+            AppRoute.SETTINGS, AppRoute.PROGRESS -> _previousRoute.value.takeIf { it != _currentRoute.value } ?: AppRoute.SPEAK
+            else -> AppRoute.SPEAK
+        }
+        _currentRoute.value = target
+    }
+
+    fun clearStatusBanner() {
+        bannerJob?.cancel()
+        _statusBanner.value = null
+    }
+
+    fun showBanner(message: String) {
+        bannerJob?.cancel()
+        _statusBanner.value = message
+        bannerJob = viewModelScope.launch {
+            delay(4500L)
+            _statusBanner.value = null
+        }
+    }
+
+    fun completeOnboarding(targetCode: String, level: CefrLevel, intensity: RoastIntensity, nativeCode: String) {
+        viewModelScope.launch {
+            repository.completeOnboarding(targetCode, level, intensity, nativeCode)
+            voiceConversationId = null
+            _selectedChatId.value = null
+            chatPendingRepeatPhrase = ""
+            chatRepeatAttempts = 0
+            _voiceState.value = VoiceInteractionState()
+            _currentRoute.value = AppRoute.SPEAK
+        }
+    }
+
+    fun switchOrAddLanguage(code: String) {
+        endConversationLoop()
+        viewModelScope.launch {
+            repository.switchOrAddLanguage(code)
+            voiceConversationId = null
+            _selectedChatId.value = null
+            chatPendingRepeatPhrase = ""
+            chatRepeatAttempts = 0
+            _voiceState.update {
+                it.copy(
+                    activeSituation = null,
+                    activeGrammarContext = null,
+                    lastReply = null,
+                    lastUserUtterance = "",
+                    partialTranscript = "",
+                    errorMessage = null,
+                    pendingRepeatPhrase = "",
+                    repeatAttempts = 0,
+                )
+            }
+            val target = getTargetLanguage(code)
+            showBanner("Idioma ativo: ${target.flagEmoji} ${target.name}")
+        }
+    }
+
+    fun setNativeLanguage(code: String) {
+        viewModelScope.launch { repository.preferencesStore.setNativeLanguage(code) }
+    }
+
+    fun setRoastIntensity(intensity: RoastIntensity) {
+        viewModelScope.launch { repository.preferencesStore.setRoastIntensity(intensity) }
+    }
+
+    fun cycleRoastIntensity() {
+        setRoastIntensity(preferences.value.roastIntensity.next())
+    }
+
+    // --- Global Tutor Personality ---
+
+    fun updateGeneralPersonality(text: String) {
+        val cleaned = text.trim().take(PersonalityPromptBuilder.MAX_GENERAL_CHARS)
+        viewModelScope.launch {
+            repository.preferencesStore.updateGlobalPersonality { current ->
+                current.copy(generalPersonality = cleaned)
+            }
+        }
+    }
+
+    fun setSituationEnabled(type: TutorSituationType, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.updateGlobalPersonality { current ->
+                val updatedMap = current.situations.toMutableMap()
+                updatedMap[type] = current.configFor(type).copy(enabled = enabled)
+                current.copy(situations = updatedMap)
+            }
+        }
+    }
+
+    fun setSituationTone(type: TutorSituationType, tone: String) {
+        viewModelScope.launch {
+            repository.preferencesStore.updateGlobalPersonality { current ->
+                val updatedMap = current.situations.toMutableMap()
+                updatedMap[type] = current.configFor(type).copy(tone = tone.trim().take(48))
+                current.copy(situations = updatedMap)
+            }
+        }
+    }
+
+    fun addSituationItem(type: TutorSituationType, kind: PersonalityItemKind, rawValue: String) {
+        val value = rawValue.trim().take(120)
+        if (value.isEmpty()) return
+        viewModelScope.launch {
+            repository.preferencesStore.updateGlobalPersonality { current ->
+                val cfg = current.configFor(type)
+                val updatedCfg = when (kind) {
+                    PersonalityItemKind.PHRASE -> cfg.copy(phrases = appendUnique(cfg.phrases, value, 12))
+                    PersonalityItemKind.WORD -> cfg.copy(words = appendUnique(cfg.words, value, 16))
+                    PersonalityItemKind.ADJECTIVE -> cfg.copy(adjectives = appendUnique(cfg.adjectives, value, 16))
+                    PersonalityItemKind.SURPRISE_EXPRESSION -> cfg.copy(surpriseExpressions = appendUnique(cfg.surpriseExpressions, value, 12))
+                    PersonalityItemKind.ANALOGY -> cfg.copy(analogies = appendUnique(cfg.analogies, value, 10))
+                }
+                val updatedMap = current.situations.toMutableMap()
+                updatedMap[type] = updatedCfg
+                current.copy(situations = updatedMap)
+            }
+        }
+    }
+
+    fun removeSituationItem(type: TutorSituationType, kind: PersonalityItemKind, value: String) {
+        viewModelScope.launch {
+            repository.preferencesStore.updateGlobalPersonality { current ->
+                val cfg = current.configFor(type)
+                val updatedCfg = when (kind) {
+                    PersonalityItemKind.PHRASE -> cfg.copy(phrases = cfg.phrases.filterNot { it == value })
+                    PersonalityItemKind.WORD -> cfg.copy(words = cfg.words.filterNot { it == value })
+                    PersonalityItemKind.ADJECTIVE -> cfg.copy(adjectives = cfg.adjectives.filterNot { it == value })
+                    PersonalityItemKind.SURPRISE_EXPRESSION -> cfg.copy(surpriseExpressions = cfg.surpriseExpressions.filterNot { it == value })
+                    PersonalityItemKind.ANALOGY -> cfg.copy(analogies = cfg.analogies.filterNot { it == value })
+                }
+                val updatedMap = current.situations.toMutableMap()
+                updatedMap[type] = updatedCfg
+                current.copy(situations = updatedMap)
+            }
+        }
+    }
+
+    private fun appendUnique(existing: List<String>, newValue: String, maxItems: Int): List<String> {
+        if (existing.any { it.equals(newValue, ignoreCase = true) }) return existing
+        if (existing.size >= maxItems) return existing
+        return existing + newValue
+    }
+
+    private fun recordUsedPersonalityItems(replyText: String, personality: GlobalTutorPersonality) {
+        val matched = PersonalityPromptBuilder.findUsedItemsInText(replyText, personality)
+        for (item in matched) {
+            recentlyUsedPersonalityItems.removeAll { it.equals(item, ignoreCase = true) }
+            recentlyUsedPersonalityItems.addLast(item)
+            while (recentlyUsedPersonalityItems.size > 6) {
+                recentlyUsedPersonalityItems.removeFirst()
+            }
+        }
+    }
+
+    fun setAutoSpeak(enabled: Boolean) {
+        viewModelScope.launch { repository.preferencesStore.setAutoSpeak(enabled) }
+    }
+
+    fun setTtsVoiceMode(mode: TtsVoiceMode) {
+        viewModelScope.launch {
+            repository.preferencesStore.setTtsVoiceMode(mode)
+            if (mode == TtsVoiceMode.KOKORO_FASTAPI && _kokoroVoices.value.isEmpty()) {
+                loadKokoroVoices()
+            }
+        }
+    }
+
+    fun setKokoroVoiceId(languageCode: String, voiceId: String) {
+        viewModelScope.launch { repository.preferencesStore.setKokoroVoiceId(languageCode, voiceId) }
+    }
+
+    fun resolvedKokoroVoiceFor(languageCode: String): String? =
+        preferences.value.kokoroVoiceIds[languageCode]?.takeIf { it.isNotBlank() }
+            ?: KokoroHelpers.recommendedKokoroVoice(languageCode)
+
+    fun loadKokoroVoices() {
+        if (_isLoadingKokoroVoices.value) return
+        _isLoadingKokoroVoices.value = true
+        _kokoroVoicesError.value = null
+        viewModelScope.launch {
+            runCatching { ttsClient.fetchKokoroVoices() }
+                .onSuccess { voices ->
+                    _kokoroVoices.value = voices
+                    _kokoroVoicesError.value = null
+                }
+                .onFailure { err ->
+                    _kokoroVoicesError.value = err.message ?: "Não foi possível carregar o catálogo Kokoro-FastAPI."
+                }
+            _isLoadingKokoroVoices.value = false
+        }
+    }
+
+    fun setConversationModeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setConversationMode(enabled)
+            if (!enabled) {
+                endConversationLoop()
+            } else {
+                nudgeCount = 0
+                showBanner("Modo Conversa ligado — toque no orbe para começar.")
+            }
+        }
+    }
+
+    // --- Speech & Voice Loop ---
+
+    private fun clearVoiceTimers() {
+        nudgeJob?.cancel()
+        nudgeJob = null
+        bargeInArmJob?.cancel()
+        bargeInArmJob = null
+        restartListenJob?.cancel()
+        restartListenJob = null
+        thinkingTimerJob?.cancel()
+        thinkingTimerJob = null
+        correctionSyncJob?.cancel()
+        correctionSyncJob = null
+    }
+
+    fun interruptAndListen() {
+        clearVoiceTimers()
+        pendingVoiceSubmitJob?.cancel()
+        ttsClient.stopAll()
+        _isSpeakingText.value = false
+        _speakingKey.value = null
+        startListeningInternal()
+    }
+
+    fun endConversationLoop() {
+        conversationSessionActive = false
+        nudgeCount = 0
+        clearVoiceTimers()
+        pendingVoiceSubmitJob?.cancel()
+        speechEngine.stopBargeInMonitor()
+        speechEngine.stopListening()
+        ttsClient.stopAll()
+        _isSpeakingText.value = false
+        _speakingKey.value = null
+        _voiceState.update {
+            it.copy(
+                phase = VoicePhase.IDLE,
+                partialTranscript = "",
+                audioLevel = 0f,
+                conversationSessionActive = false,
+            )
+        }
+    }
+
+    fun startVoiceListening() {
+        if (preferences.value.conversationModeEnabled) {
+            conversationSessionActive = true
+            nudgeCount = 0
+        }
+        startListeningInternal()
+    }
+
+    fun onMicPermissionDenied() {
+        _voiceState.update {
+            it.copy(
+                phase = VoicePhase.IDLE,
+                errorMessage = "Permissão de microfone negada. Use o botão Type para responder por texto.",
+            )
+        }
+    }
+
+    private fun startListeningInternal() {
+        clearVoiceTimers()
+        ttsClient.stopAll()
+        val activeLang = activeLanguage.value
+        val target = getTargetLanguage(activeLang.code)
+        val liveMode = preferences.value.conversationModeEnabled && conversationSessionActive
+
+        _voiceState.update {
+            it.copy(
+                phase = VoicePhase.LISTENING,
+                partialTranscript = "",
+                errorMessage = null,
+                conversationSessionActive = conversationSessionActive,
+                mood = FlameMood.NEUTRAL,
+                glancingAtFuel = false,
+                correctionStage = CorrectionStage.HIDDEN,
+            )
+        }
+
+        val started = speechEngine.startListening(
+            bcp47 = target.bcp47,
+            autoSubmitOnSilence = true,
+            silenceMs = 1650L,
+            onPartial = { partial ->
+                clearVoiceTimers()
+                _voiceState.update { it.copy(partialTranscript = partial, errorMessage = null) }
+            },
+            onFinal = { finalText ->
+                clearVoiceTimers()
+                if (finalText.isNotBlank()) {
+                    nudgeCount = 0
+                    submitVoiceUtterance(finalText)
+                } else {
+                    scheduleSilenceOrIdle()
+                }
+            },
+            onLevel = { level ->
+                _voiceState.update { it.copy(audioLevel = level) }
+            },
+            onError = { message, disableLive ->
+                clearVoiceTimers()
+                if (disableLive) {
+                    conversationSessionActive = false
+                }
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        audioLevel = 0f,
+                        errorMessage = message,
+                        conversationSessionActive = conversationSessionActive,
+                    )
+                }
+            },
+            onEnd = { hadSpeech ->
+                if (!hadSpeech) {
+                    scheduleSilenceOrIdle()
+                }
+            },
+        )
+
+        if (!started) {
+            conversationSessionActive = false
+            _voiceState.update {
+                it.copy(
+                    phase = VoicePhase.IDLE,
+                    audioLevel = 0f,
+                    conversationSessionActive = false,
+                )
+            }
+            return
+        }
+
+        if (liveMode) {
+            nudgeJob = viewModelScope.launch {
+                delay(10_000L)
+                if (conversationSessionActive && _voiceState.value.phase == VoicePhase.LISTENING) {
+                    if (nudgeCount < 2) {
+                        nudgeCount += 1
+                        speechEngine.stopListening()
+                        sendProactiveNudge()
+                    } else {
+                        endConversationLoop()
+                        showBanner("Modo Conversa pausado após silêncio prolongado.")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleSilenceOrIdle() {
+        val liveMode = preferences.value.conversationModeEnabled && conversationSessionActive
+        if (!liveMode) {
+            _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
+            return
+        }
+        if (nudgeCount >= 2) {
+            endConversationLoop()
+            showBanner("Modo Conversa pausado após silêncio prolongado.")
+            return
+        }
+        restartListenJob = viewModelScope.launch {
+            delay(180L)
+            if (conversationSessionActive && _voiceState.value.phase == VoicePhase.LISTENING) {
+                startListeningInternal()
+            }
+        }
+    }
+
+    fun finishVoiceListeningAndSubmit() {
+        clearVoiceTimers()
+        val captured = speechEngine.finishListening()
+        if (captured.isNotBlank()) {
+            nudgeCount = 0
+            submitVoiceUtterance(captured)
+        } else {
+            _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
+        }
+    }
+
+    fun submitVoiceUtterance(rawText: String) {
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        clearVoiceTimers()
+        speechEngine.stopListening()
+        speechEngine.stopBargeInMonitor()
+        nudgeCount = 0
+        pendingVoiceSubmitJob?.cancel()
+
+        val activeLang = activeLanguage.value
+        val prefs = preferences.value
+        val target = getTargetLanguage(activeLang.code)
+        val situation = _voiceState.value.activeSituation
+        val grammarContext = _voiceState.value.activeGrammarContext
+        val liveMode = prefs.conversationModeEnabled && conversationSessionActive
+
+        val thinkStartedMs = System.currentTimeMillis()
+        val targetEtaMs = estimatedThinkMs.coerceIn(1000L, 12_000L)
+
+        _voiceState.update { prev ->
+            val rescuedLowFuel = prev.fuelLevel < 0.35f
+            prev.copy(
+                phase = VoicePhase.THINKING,
+                partialTranscript = "",
+                lastUserUtterance = text,
+                errorMessage = null,
+                audioLevel = 0.25f,
+                fuelLevel = (prev.fuelLevel + 0.18f).coerceIn(0f, 1f),
+                sparkBurstToken = if (rescuedLowFuel) prev.sparkBurstToken + 1 else prev.sparkBurstToken,
+                glancingAtFuel = false,
+                correctionStage = CorrectionStage.HIDDEN,
+                thinkingCountdownSec = ((targetEtaMs + 999L) / 1000L).toInt().coerceAtLeast(1),
+                thinkingProgress = 0.05f,
+                thinkingStageLabel = "Analisando…",
+            )
+        }
+
+        startThinkingCountdown(thinkStartedMs, targetEtaMs)
+
+        pendingVoiceSubmitJob = viewModelScope.launch {
+            val recent = voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
+                .map { ChatHistoryTurn(it.role, it.content) }
+            val recentMemories = repository.getRecentMemories(8)
+                .map { MemoryNote(it.category, it.content) }
+
+            val currentPendingRepeat = _voiceState.value.pendingRepeatPhrase.trim()
+            val currentRepeatAttempts = _voiceState.value.repeatAttempts
+            val matchedRepeat = currentPendingRepeat.isNotEmpty() &&
+                ChispaApiClient.isRepeatAttemptMatched(text, currentPendingRepeat)
+
+            val rawReply = apiClient.requestTutorReply(
+                TutorRequestPayload(
+                    userText = text,
+                    targetLanguageCode = target.code,
+                    targetLanguageName = target.nameEn,
+                    nativeLanguageCode = prefs.nativeLanguage,
+                    nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                    cefrLevel = activeLang.cefrLevel,
+                    roastIntensity = prefs.roastIntensity,
+                    conversationMode = liveMode,
+                    isNudge = false,
+                    recentHistory = recent,
+                    activeSituation = situation,
+                    grammarContext = grammarContext,
+                    memories = recentMemories,
+                    globalPersonality = prefs.globalPersonality,
+                    consecutiveMistakes = _voiceState.value.consecutiveMistakes,
+                    recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
+                    pendingRepeatPhrase = if (matchedRepeat) "" else currentPendingRepeat,
+                    repeatAttemptCount = if (matchedRepeat) 0 else currentRepeatAttempts,
+                    userMatchedRepeat = matchedRepeat,
+                    justCompletedRepeatPhrase = if (matchedRepeat) currentPendingRepeat else "",
+                ),
+            )
+            recordUsedPersonalityItems(rawReply.spokenText, prefs.globalPersonality)
+
+            // Resolve persistent repeat state cleanly across turns
+            val nextPendingRepeat: String
+            val nextRepeatAttempts: Int
+            val reply: TutorReply = when {
+                currentPendingRepeat.isNotEmpty() && matchedRepeat -> {
+                    nextPendingRepeat = ""
+                    nextRepeatAttempts = 0
+                    rawReply.copy(
+                        mood = FlameMood.HAPPY,
+                        suggestedPhrase = "",
+                        wrongPhrase = "",
+                    )
+                }
+                currentPendingRepeat.isNotEmpty() -> {
+                    nextPendingRepeat = currentPendingRepeat
+                    nextRepeatAttempts = currentRepeatAttempts + 1
+                    rawReply.copy(
+                        suggestedPhrase = currentPendingRepeat,
+                        mood = if (nextRepeatAttempts >= 3 && rawReply.mood == FlameMood.HAPPY) FlameMood.SAD else if (rawReply.mood == FlameMood.HAPPY) FlameMood.ANGRY else rawReply.mood,
+                    )
+                }
+                rawReply.suggestedPhrase.isNotBlank() -> {
+                    nextPendingRepeat = rawReply.suggestedPhrase.trim()
+                    nextRepeatAttempts = 0
+                    rawReply
+                }
+                else -> {
+                    nextPendingRepeat = ""
+                    nextRepeatAttempts = 0
+                    rawReply
+                }
+            }
+
+            // Adapt future countdown ETA from actual measured LLM turnaround
+            val elapsedMs = (System.currentTimeMillis() - thinkStartedMs).coerceIn(500L, 15_000L)
+            estimatedThinkMs = (estimatedThinkMs * 0.6 + elapsedMs * 0.4).toLong()
+
+            _voiceState.update { prev ->
+                applyMoodVitality(prev, reply.mood).copy(
+                    lastReply = reply,
+                    audioLevel = 0f,
+                    thinkingStageLabel = "Preparando voz…",
+                    thinkingProgress = if (prefs.autoSpeakEnabled || liveMode) 0.86f else 1f,
+                    pendingRepeatPhrase = nextPendingRepeat,
+                    repeatAttempts = nextRepeatAttempts,
+                )
+            }
+
+            // Persist to Room asynchronously so TTS begins IMMEDIATELY without blocking on DB writes!
+            viewModelScope.launch {
+                val savedConvId = repository.persistTutorTurn(
+                    conversationId = voiceConversationId,
+                    languageCode = activeLang.code,
+                    userText = text,
+                    source = if (situation != null) "situation" else "voice",
+                    situation = situation,
+                    grammarContext = grammarContext,
+                    reply = reply,
+                )
+                voiceConversationId = savedConvId
+            }
+
+            if (prefs.autoSpeakEnabled || liveMode) {
+                speakTutorReply(reply, activeLang.code, isLiveTurn = liveMode)
+            } else {
+                thinkingTimerJob?.cancel()
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        thinkingCountdownSec = 0,
+                        thinkingProgress = 0f,
+                        correctionStage = if (reply.suggestedPhrase.isNotBlank()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startThinkingCountdown(startedMs: Long, etaMs: Long) {
+        thinkingTimerJob?.cancel()
+        thinkingTimerJob = viewModelScope.launch {
+            while (true) {
+                val state = _voiceState.value
+                if (state.phase != VoicePhase.THINKING) break
+                val elapsed = System.currentTimeMillis() - startedMs
+                val remainingMs = (etaMs - elapsed).coerceAtLeast(0L)
+                val sec = ((remainingMs + 999L) / 1000L).toInt()
+                val progress = (elapsed.toFloat() / etaMs.toFloat()).coerceIn(0.05f, 0.92f)
+                _voiceState.update {
+                    it.copy(
+                        thinkingCountdownSec = sec,
+                        thinkingProgress = maxOf(it.thinkingProgress, progress),
+                    )
+                }
+                delay(180L)
+            }
+        }
+    }
+
+    private fun sendProactiveNudge() {
+        val activeLang = activeLanguage.value
+        val prefs = preferences.value
+        val target = getTargetLanguage(activeLang.code)
+        val nudgeStartMs = System.currentTimeMillis()
+        _voiceState.update {
+            it.copy(
+                phase = VoicePhase.THINKING,
+                partialTranscript = "",
+                audioLevel = 0.2f,
+                glancingAtFuel = false,
+                thinkingCountdownSec = ((estimatedThinkMs + 999L) / 1000L).toInt().coerceAtLeast(1),
+                thinkingProgress = 0.08f,
+                thinkingStageLabel = "Analisando…",
+            )
+        }
+        startThinkingCountdown(nudgeStartMs, estimatedThinkMs)
+        pendingVoiceSubmitJob = viewModelScope.launch {
+            val recent = voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
+                .map { ChatHistoryTurn(it.role, it.content) }
+            val pendingRepeat = _voiceState.value.pendingRepeatPhrase.trim()
+            val reply = apiClient.requestTutorReply(
+                TutorRequestPayload(
+                    userText = "",
+                    targetLanguageCode = target.code,
+                    targetLanguageName = target.nameEn,
+                    nativeLanguageCode = prefs.nativeLanguage,
+                    nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                    cefrLevel = activeLang.cefrLevel,
+                    roastIntensity = prefs.roastIntensity,
+                    conversationMode = true,
+                    isNudge = true,
+                    recentHistory = recent,
+                    activeSituation = _voiceState.value.activeSituation,
+                    grammarContext = _voiceState.value.activeGrammarContext,
+                    memories = repository.getRecentMemories(6).map { MemoryNote(it.category, it.content) },
+                    globalPersonality = prefs.globalPersonality,
+                    consecutiveMistakes = _voiceState.value.consecutiveMistakes,
+                    recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
+                    pendingRepeatPhrase = pendingRepeat,
+                    repeatAttemptCount = _voiceState.value.repeatAttempts,
+                ),
+            )
+            recordUsedPersonalityItems(reply.spokenText, prefs.globalPersonality)
+            val nudgeReply = if (pendingRepeat.isNotEmpty()) reply.copy(suggestedPhrase = pendingRepeat) else reply
+            _voiceState.update { prev ->
+                applyMoodVitality(prev, nudgeReply.mood).copy(lastReply = nudgeReply)
+            }
+            speakTutorReply(nudgeReply, activeLang.code, isLiveTurn = conversationSessionActive)
+        }
+    }
+
+    private fun applyMoodVitality(
+        prev: VoiceInteractionState,
+        newMood: FlameMood,
+    ): VoiceInteractionState {
+        return when (newMood) {
+            FlameMood.HAPPY -> {
+                val nextEnergy = (prev.flameEnergy + 0.16f).coerceIn(0.30f, 1.42f)
+                prev.copy(
+                    mood = newMood,
+                    flameEnergy = nextEnergy,
+                    fuelLevel = (prev.fuelLevel + 0.14f).coerceIn(0f, 1f),
+                    sparkBurstToken = prev.sparkBurstToken + 1,
+                    consecutiveWins = prev.consecutiveWins + 1,
+                    consecutiveMistakes = 0,
+                )
+            }
+            FlameMood.ANGRY -> {
+                val nextMistakes = prev.consecutiveMistakes + 1
+                // Cheeky confident roast grows the flame like throwing firewood on a campfire,
+                // but if the learner keeps failing repeatedly (3+ in a row) it starts cooling down.
+                val delta = if (nextMistakes <= 2) 0.22f else -0.18f
+                val nextEnergy = (prev.flameEnergy + delta).coerceIn(0.30f, 1.42f)
+                prev.copy(
+                    mood = if (nextMistakes >= 4) FlameMood.SAD else newMood,
+                    flameEnergy = nextEnergy,
+                    fuelLevel = (prev.fuelLevel + if (nextMistakes <= 2) 0.08f else 0.02f).coerceIn(0f, 1f),
+                    sparkBurstToken = if (delta > 0f) prev.sparkBurstToken + 1 else prev.sparkBurstToken,
+                    consecutiveMistakes = nextMistakes,
+                    consecutiveWins = 0,
+                )
+            }
+            FlameMood.DISGUST -> {
+                val nextMistakes = prev.consecutiveMistakes + 1
+                val delta = if (nextMistakes == 1) 0.06f else -0.18f
+                val nextEnergy = (prev.flameEnergy + delta).coerceIn(0.28f, 1.35f)
+                prev.copy(
+                    mood = newMood,
+                    flameEnergy = nextEnergy,
+                    fuelLevel = (prev.fuelLevel + 0.03f).coerceIn(0f, 1f),
+                    sparkBurstToken = if (delta > 0f) prev.sparkBurstToken + 1 else prev.sparkBurstToken,
+                    consecutiveMistakes = nextMistakes,
+                    consecutiveWins = 0,
+                )
+            }
+            FlameMood.SAD -> {
+                val nextEnergy = (prev.flameEnergy - 0.20f).coerceIn(0.28f, 1.35f)
+                prev.copy(
+                    mood = newMood,
+                    flameEnergy = nextEnergy,
+                    consecutiveMistakes = prev.consecutiveMistakes + 1,
+                    consecutiveWins = 0,
+                )
+            }
+            FlameMood.NEUTRAL -> prev.copy(
+                mood = newMood,
+                flameEnergy = (prev.flameEnergy * 0.9f + 0.85f * 0.1f).coerceIn(0.35f, 1.35f),
+            )
+        }
+    }
+
+    private fun buildSpeechSegments(reply: TutorReply): List<String> {
+        // Speak expressive personality reaction FIRST, then didactic correction + next challenge
+        val reaction = reply.roast.trim()
+        val teaching = listOf(reply.correction.trim(), reply.nextChallenge.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        return listOf(reaction, teaching).filter { it.isNotEmpty() }.ifEmpty { listOf(reply.spokenText) }
+    }
+
+    private fun speakTutorReply(reply: TutorReply, languageCode: String, isLiveTurn: Boolean) {
+        val prefs = preferences.value
+        val kokoroVoice = resolvedKokoroVoiceFor(languageCode)
+        val segments = buildSpeechSegments(reply)
+        val hasReactionFirst = reply.roast.isNotBlank() && segments.size >= 2
+        val hasSuggestion = reply.suggestedPhrase.isNotBlank()
+        val hasWrong = reply.wrongPhrase.isNotBlank()
+
+        if (isLiveTurn && conversationSessionActive) {
+            bargeInArmJob?.cancel()
+            bargeInArmJob = viewModelScope.launch {
+                delay(280L)
+                if (conversationSessionActive && _voiceState.value.phase == VoicePhase.SPEAKING) {
+                    speechEngine.startBargeInMonitor(
+                        onBargeIn = { interruptAndListen() },
+                        onLevel = { level ->
+                            _voiceState.update { it.copy(audioLevel = maxOf(0.2f, level)) }
+                        },
+                    )
+                }
+            }
+        }
+
+        ttsClient.speakSegments(
+            scope = viewModelScope,
+            segments = segments,
+            languageCode = languageCode,
+            voiceMode = prefs.ttsVoiceMode,
+            kokoroVoiceId = kokoroVoice,
+            onStarted = {
+                thinkingTimerJob?.cancel()
+                _isSpeakingText.value = true
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.SPEAKING,
+                        audioLevel = 0.45f,
+                        thinkingCountdownSec = 0,
+                        thinkingProgress = 0f,
+                        correctionStage = when {
+                            hasWrong && hasSuggestion -> CorrectionStage.SHOW_WRONG
+                            hasSuggestion && !hasReactionFirst -> CorrectionStage.SHOW_CORRECT
+                            else -> CorrectionStage.HIDDEN
+                        },
+                    )
+                }
+                // If there is no separate reaction segment, fall back to a smooth timer inside segment 0
+                correctionSyncJob?.cancel()
+                if (!hasReactionFirst && hasWrong && hasSuggestion) {
+                    val wrongIntroMs = (segments.firstOrNull().orEmpty().length * 26L).coerceIn(1150L, 2600L)
+                    correctionSyncJob = viewModelScope.launch {
+                        delay(wrongIntroMs)
+                        if (_voiceState.value.phase == VoicePhase.SPEAKING) {
+                            _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
+                        }
+                    }
+                }
+            },
+            onSegmentStarted = { segmentIndex ->
+                // Segment 0 = personality reaction ([ROAST]); Segment 1 = didactic correction ([CORREÇÃO])
+                if (segmentIndex >= 1 && hasSuggestion) {
+                    correctionSyncJob?.cancel()
+                    _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
+                }
+            },
+            onFinished = {
+                bargeInArmJob?.cancel()
+                correctionSyncJob?.cancel()
+                thinkingTimerJob?.cancel()
+                speechEngine.stopBargeInMonitor()
+                _isSpeakingText.value = false
+                _speakingKey.value = null
+                if (isLiveTurn && conversationSessionActive && preferences.value.conversationModeEnabled) {
+                    startListeningInternal()
+                } else {
+                    _voiceState.update {
+                        it.copy(
+                            phase = VoicePhase.IDLE,
+                            audioLevel = 0f,
+                            thinkingCountdownSec = 0,
+                            thinkingProgress = 0f,
+                            correctionStage = if (hasSuggestion) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                        )
+                    }
+                }
+            },
+            onError = { message ->
+                bargeInArmJob?.cancel()
+                correctionSyncJob?.cancel()
+                thinkingTimerJob?.cancel()
+                speechEngine.stopBargeInMonitor()
+                _isSpeakingText.value = false
+                _speakingKey.value = null
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        audioLevel = 0f,
+                        thinkingCountdownSec = 0,
+                        thinkingProgress = 0f,
+                        errorMessage = message,
+                    )
+                }
+                showBanner(message)
+            },
+        )
+    }
+
+    fun replayLastReply() {
+        val reply = _voiceState.value.lastReply ?: return
+        speakTutorReply(reply, activeLanguage.value.code, isLiveTurn = false)
+    }
+
+    fun speakText(text: String, key: String, languageCode: String = activeLanguage.value.code) {
+        if (text.isBlank()) return
+        if (_speakingKey.value == key && _isSpeakingText.value) {
+            stopSpeaking()
+            return
+        }
+        val prefs = preferences.value
+        _speakingKey.value = key
+        ttsClient.speak(
+            scope = viewModelScope,
+            text = text,
+            languageCode = languageCode,
+            voiceMode = prefs.ttsVoiceMode,
+            kokoroVoiceId = resolvedKokoroVoiceFor(languageCode),
+            onStarted = { _isSpeakingText.value = true },
+            onFinished = {
+                _isSpeakingText.value = false
+                _speakingKey.value = null
+            },
+            onError = { message ->
+                _isSpeakingText.value = false
+                _speakingKey.value = null
+                showBanner(message)
+            },
+        )
+    }
+
+    fun stopSpeaking() {
+        ttsClient.stopAll()
+        _isSpeakingText.value = false
+        _speakingKey.value = null
+        if (_voiceState.value.phase == VoicePhase.SPEAKING) {
+            _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
+        }
+    }
+
+    fun launchSituation(situation: StudySituation) {
+        val activeLang = activeLanguage.value
+        voiceConversationId = null
+        _voiceState.update {
+            it.copy(
+                activeSituation = situation,
+                activeGrammarContext = null,
+                lastReply = null,
+                lastUserUtterance = "",
+                errorMessage = null,
+            )
+        }
+        viewModelScope.launch { repository.recordSituationStart(activeLang.code, situation) }
+        _currentRoute.value = AppRoute.SPEAK
+    }
+
+    fun clearSituation() {
+        voiceConversationId = null
+        _voiceState.update { it.copy(activeSituation = null) }
+    }
+
+    fun launchGrammarVoiceContinuation(ctx: ActiveGrammarVoiceContext) {
+        voiceConversationId = null
+        _voiceState.update {
+            it.copy(
+                activeGrammarContext = ctx,
+                activeSituation = null,
+                lastReply = null,
+                lastUserUtterance = "",
+                errorMessage = null,
+            )
+        }
+        _currentRoute.value = AppRoute.SPEAK
+    }
+
+    fun clearGrammarContext() {
+        voiceConversationId = null
+        _voiceState.update { it.copy(activeGrammarContext = null) }
+    }
+
+    // --- Chat ---
+
+    fun selectChat(id: Long?) {
+        _selectedChatId.value = id
+    }
+
+    fun createNewChat() {
+        viewModelScope.launch {
+            val id = repository.createNewChat(activeLanguage.value.code)
+            _selectedChatId.value = id
+        }
+    }
+
+    fun deleteConversation(id: Long) {
+        viewModelScope.launch {
+            repository.deleteConversation(id)
+            if (_selectedChatId.value == id) _selectedChatId.value = null
+        }
+    }
+
+    fun sendChatMessage(rawText: String) {
+        val text = rawText.trim()
+        if (text.isEmpty() || _isChatSending.value) return
+        _isChatSending.value = true
+        val activeLang = activeLanguage.value
+        val prefs = preferences.value
+        val target = getTargetLanguage(activeLang.code)
+        val convId = _selectedChatId.value
+
+        viewModelScope.launch {
+            val recent = convId?.let { repository.getRecentMessages(it, 8) }.orEmpty()
+                .map { ChatHistoryTurn(it.role, it.content) }
+            val recentMemories = repository.getRecentMemories(10)
+                .map { MemoryNote(it.category, it.content) }
+            val currentPendingRepeat = chatPendingRepeatPhrase.trim()
+            val currentRepeatAttempts = chatRepeatAttempts
+            val matchedRepeat = currentPendingRepeat.isNotEmpty() &&
+                ChispaApiClient.isRepeatAttemptMatched(text, currentPendingRepeat)
+
+            val rawReply = apiClient.requestTutorReply(
+                TutorRequestPayload(
+                    userText = text,
+                    targetLanguageCode = target.code,
+                    targetLanguageName = target.nameEn,
+                    nativeLanguageCode = prefs.nativeLanguage,
+                    nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                    cefrLevel = activeLang.cefrLevel,
+                    roastIntensity = prefs.roastIntensity,
+                    conversationMode = false,
+                    recentHistory = recent,
+                    memories = recentMemories,
+                    globalPersonality = prefs.globalPersonality,
+                    consecutiveMistakes = chatConsecutiveMistakes,
+                    recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
+                    pendingRepeatPhrase = if (matchedRepeat) "" else currentPendingRepeat,
+                    repeatAttemptCount = if (matchedRepeat) 0 else currentRepeatAttempts,
+                    userMatchedRepeat = matchedRepeat,
+                    justCompletedRepeatPhrase = if (matchedRepeat) currentPendingRepeat else "",
+                ),
+            )
+            val reply = when {
+                currentPendingRepeat.isNotEmpty() && matchedRepeat -> {
+                    chatPendingRepeatPhrase = ""
+                    chatRepeatAttempts = 0
+                    rawReply.copy(mood = FlameMood.HAPPY, suggestedPhrase = "", wrongPhrase = "")
+                }
+                currentPendingRepeat.isNotEmpty() -> {
+                    chatPendingRepeatPhrase = currentPendingRepeat
+                    chatRepeatAttempts = currentRepeatAttempts + 1
+                    rawReply.copy(
+                        suggestedPhrase = currentPendingRepeat,
+                        mood = if (chatRepeatAttempts >= 3 && rawReply.mood == FlameMood.HAPPY) FlameMood.SAD else if (rawReply.mood == FlameMood.HAPPY) FlameMood.ANGRY else rawReply.mood,
+                    )
+                }
+                rawReply.suggestedPhrase.isNotBlank() -> {
+                    chatPendingRepeatPhrase = rawReply.suggestedPhrase.trim()
+                    chatRepeatAttempts = 0
+                    rawReply
+                }
+                else -> {
+                    chatPendingRepeatPhrase = ""
+                    chatRepeatAttempts = 0
+                    rawReply
+                }
+            }
+            chatConsecutiveMistakes = when (reply.mood) {
+                FlameMood.HAPPY -> 0
+                FlameMood.ANGRY, FlameMood.DISGUST, FlameMood.SAD -> chatConsecutiveMistakes + 1
+                FlameMood.NEUTRAL -> chatConsecutiveMistakes
+            }
+            recordUsedPersonalityItems(reply.spokenText, prefs.globalPersonality)
+            val savedId = repository.persistTutorTurn(
+                conversationId = convId,
+                languageCode = activeLang.code,
+                userText = text,
+                source = "chat",
+                situation = null,
+                grammarContext = null,
+                reply = reply,
+            )
+            _selectedChatId.value = savedId
+            _isChatSending.value = false
+        }
+    }
+
+    // --- Study & Placement ---
+
+    fun toggleLessonCompleted(lesson: StudyLessonEntity) {
+        viewModelScope.launch { repository.toggleLessonCompleted(lesson) }
+    }
+
+    fun completePlacementTest(answers: Map<String, String>) {
+        viewModelScope.launch {
+            val level = repository.completePlacementTest(activeLanguage.value.code, answers)
+            showBanner("Nível atualizado para ${level.code} · Plano reconstruído.")
+        }
+    }
+
+    // --- Flashcards ---
+
+    fun reviewCard(card: FlashcardEntity, quality: Int) {
+        viewModelScope.launch { repository.reviewCard(card, quality) }
+    }
+
+    fun addFlashcard(word: String, definition: String, translation: String, exampleSentence: String) {
+        viewModelScope.launch {
+            repository.addFlashcard(activeLanguage.value.code, word, definition, translation, exampleSentence)
+            showBanner("Flashcard salvo no baralho.")
+        }
+    }
+
+    fun saveCorrectionToFlashcards(correction: String, example: String) {
+        val word = correction.trim().take(48)
+        if (word.isEmpty()) return
+        addFlashcard(
+            word = word,
+            definition = correction.trim(),
+            translation = "Salvo do tutor",
+            exampleSentence = example.trim(),
+        )
+    }
+
+    fun generateFlashcards(topic: String, count: Int, onDone: (Boolean) -> Unit) {
+        val activeLang = activeLanguage.value
+        val prefs = preferences.value
+        val target = getTargetLanguage(activeLang.code)
+        viewModelScope.launch {
+            val res = apiClient.generateFlashcards(
+                topic = topic,
+                count = count,
+                targetLanguageCode = target.code,
+                targetLanguageName = target.nameEn,
+                nativeLanguageCode = prefs.nativeLanguage,
+                nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                cefrLevel = activeLang.cefrLevel,
+            )
+            repository.addGeneratedFlashcards(activeLang.code, res.cards, res.isPlaceholder)
+            showBanner(
+                if (res.isPlaceholder) {
+                    "${res.cards.size} cards de exemplo adicionados (configure QWEN_API_KEY para geração ao vivo)."
+                } else {
+                    "${res.cards.size} cards gerados por IA e adicionados."
+                },
+            )
+            onDone(res.isPlaceholder)
+        }
+    }
+
+    fun toggleCardSuspended(card: FlashcardEntity) {
+        viewModelScope.launch { repository.toggleCardSuspended(card) }
+    }
+
+    fun deleteCard(id: Long) {
+        viewModelScope.launch { repository.deleteCard(id) }
+    }
+
+    // --- Games ---
+
+    fun recordGameCompletion(
+        gameType: GameType,
+        mode: GameMode,
+        score: Int,
+        maxScore: Int,
+        onAwarded: (Int) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val awarded = repository.recordGameCompletion(activeLanguage.value.code, gameType, mode, score, maxScore)
+            onAwarded(awarded)
+            showBanner(if (awarded > 0) "+$awarded XP conquistados!" else "Limite diário de 45 XP em jogos atingido hoje (UTC).")
+        }
+    }
+
+    // --- Grammar & Phrasebook ---
+
+    fun recordGrammarPractice(topicSlug: String, topicTitle: String, level: CefrLevel, score: Int, total: Int) {
+        viewModelScope.launch {
+            repository.recordGrammarPractice(activeLanguage.value.code, topicSlug, topicTitle, level, score, total)
+        }
+    }
+
+    fun addPhrasebookEntry(phrase: String, translation: String, category: String, note: String) {
+        viewModelScope.launch {
+            repository.addPhrasebookEntry(activeLanguage.value.code, phrase, translation, category, note)
+            showBanner("Frase salva no livro de expressões.")
+        }
+    }
+
+    fun deletePhrasebookEntry(id: Long) {
+        viewModelScope.launch { repository.deletePhrasebookEntry(id) }
+    }
+
+    // --- Global Memories ---
+
+    fun addMemory(content: String, category: MemoryCategory) {
+        viewModelScope.launch { repository.addMemory(activeLanguage.value.code, content, category) }
+    }
+
+    fun deleteMemory(id: Long) {
+        viewModelScope.launch { repository.deleteMemory(id) }
+    }
+
+    // --- Optional Supabase Auth & Sync ---
+
+    fun clearAuthMessages() {
+        _authError.value = null
+        _authInfo.value = null
+    }
+
+    fun signIn(email: String, password: String, onSuccess: () -> Unit) {
+        if (email.isBlank() || password.length < 6) {
+            _authError.value = "Informe um e-mail válido e senha com pelo menos 6 caracteres."
+            return
+        }
+        _isAuthBusy.value = true
+        clearAuthMessages()
+        viewModelScope.launch {
+            supabaseClient.signIn(email, password)
+                .onSuccess { session ->
+                    supabaseAccessToken = session.accessToken
+                    recentlyUsedPersonalityItems.clear()
+                    chatConsecutiveMistakes = 0
+                    chatPendingRepeatPhrase = ""
+                    chatRepeatAttempts = 0
+                    repository.preferencesStore.saveSupabaseSession(session.accessToken, session.userId, session.email)
+                    _authState.value = AuthUiState.SignedIn(AuthUser(session.userId, session.email))
+                    _authInfo.value = "Conectado com sucesso!"
+                    viewModelScope.launch {
+                        syncGlobalPersonality(session.accessToken, session.userId)
+                    }
+                    onSuccess()
+                }
+                .onFailure { _authError.value = it.message ?: "Não foi possível entrar." }
+            _isAuthBusy.value = false
+        }
+    }
+
+    fun signUp(email: String, password: String, onSuccess: () -> Unit) {
+        if (email.isBlank() || password.length < 6) {
+            _authError.value = "Informe um e-mail válido e senha com pelo menos 6 caracteres."
+            return
+        }
+        _isAuthBusy.value = true
+        clearAuthMessages()
+        viewModelScope.launch {
+            supabaseClient.signUp(email, password)
+                .onSuccess { session ->
+                    if (session != null) {
+                        supabaseAccessToken = session.accessToken
+                        recentlyUsedPersonalityItems.clear()
+                        chatConsecutiveMistakes = 0
+                        chatPendingRepeatPhrase = ""
+                        chatRepeatAttempts = 0
+                        repository.preferencesStore.saveSupabaseSession(session.accessToken, session.userId, session.email)
+                        _authState.value = AuthUiState.SignedIn(AuthUser(session.userId, session.email))
+                        _authInfo.value = "Conta criada e conectada!"
+                        viewModelScope.launch {
+                            syncGlobalPersonality(session.accessToken, session.userId)
+                        }
+                        onSuccess()
+                    } else {
+                        _authInfo.value = "Conta criada! Verifique seu e-mail para confirmar antes de entrar."
+                    }
+                }
+                .onFailure { _authError.value = it.message ?: "Não foi possível criar a conta." }
+            _isAuthBusy.value = false
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            supabaseAccessToken?.let { supabaseClient.signOut(it) }
+            supabaseAccessToken = null
+            recentlyUsedPersonalityItems.clear()
+            chatConsecutiveMistakes = 0
+            chatPendingRepeatPhrase = ""
+            chatRepeatAttempts = 0
+            repository.preferencesStore.clearSupabaseSession()
+            _authState.value = if (supabaseClient.isConfigured()) AuthUiState.SignedOut else AuthUiState.NotConfigured
+            showBanner("Você saiu da conta Supabase. Modo offline ativo.")
+        }
+    }
+
+    private suspend fun syncGlobalPersonality(token: String, userId: String): String {
+        val local = repository.preferencesStore.getGlobalPersonalityForUser(userId)
+        val pullResult = supabaseClient.pullTutorPersonality(token, userId)
+        if (pullResult.isFailure) {
+            val msg = pullResult.exceptionOrNull()?.message ?: "tabela ainda não criada"
+            return "personalidade local mantida ($msg)"
+        }
+        val remote = pullResult.getOrNull()
+        return when {
+            remote != null && remote.updatedAt > local.updatedAt -> {
+                repository.preferencesStore.replaceGlobalPersonalityForUser(userId, remote)
+                "personalidade baixada da nuvem"
+            }
+            local.hasAnyCustomization() && local.updatedAt > (remote?.updatedAt ?: 0L) -> {
+                val pushRes = supabaseClient.pushTutorPersonality(token, userId, local)
+                if (pushRes.isSuccess) "personalidade enviada" else "falha ao enviar personalidade"
+            }
+            local.updatedAt > (remote?.updatedAt ?: 0L) && remote != null -> {
+                val pushRes = supabaseClient.pushTutorPersonality(token, userId, local)
+                if (pushRes.isSuccess) "personalidade enviada" else "falha ao enviar personalidade"
+            }
+            else -> "personalidade em dia"
+        }
+    }
+
+    fun syncWithCloud() {
+        val currentAuth = _authState.value
+        val token = supabaseAccessToken
+        if (currentAuth !is AuthUiState.SignedIn || token.isNullOrBlank()) {
+            showBanner("Entre com sua conta Supabase para sincronizar.")
+            return
+        }
+        _isSyncing.value = true
+        viewModelScope.launch {
+            val payload = repository.getSyncSnapshot(activeLanguage.value.code)
+            val personalityStatus = syncGlobalPersonality(token, currentAuth.user.id)
+            supabaseClient.syncTables(
+                accessToken = token,
+                userId = currentAuth.user.id,
+                languages = payload.languages,
+                memories = payload.memories,
+                gameSessions = payload.gameSessions,
+                grammarTopics = payload.grammarTopics,
+                phrasebookEntries = payload.phrasebookEntries,
+                situationHistory = payload.situationHistory,
+            ).onSuccess { (pushed, pulled) ->
+                showBanner("Sincronização concluída: $pushed enviados, $pulled idiomas · $personalityStatus.")
+            }.onFailure { err ->
+                showBanner("Falha ao sincronizar: ${err.message ?: "verifique as tabelas e a conexão."} · $personalityStatus.")
+            }
+            _isSyncing.value = false
+        }
+    }
+
+    override fun onCleared() {
+        endConversationLoop()
+        super.onCleared()
+    }
+
+    class Factory(private val app: ChispaApplication) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return ChispaViewModel(
+                repository = app.repository,
+                apiClient = app.apiClient,
+                ttsClient = app.ttsClient,
+                supabaseClient = app.supabaseClient,
+                speechEngine = app.speechEngine,
+            ) as T
+        }
+    }
+}

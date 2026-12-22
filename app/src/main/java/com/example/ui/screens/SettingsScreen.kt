@@ -1,0 +1,558 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.local.TutorMemoryEntity
+import com.example.data.local.UserLanguageEntity
+import com.example.data.model.AuthUiState
+import com.example.data.model.KokoroHelpers
+import com.example.data.model.KokoroVoice
+import com.example.data.model.MemoryCategory
+import com.example.data.model.NATIVE_LANGUAGE_OPTIONS
+import com.example.data.model.PersonalityItemKind
+import com.example.data.model.RoastIntensity
+import com.example.data.model.TtsVoiceMode
+import com.example.data.model.TutorSituationType
+import com.example.data.model.UserPreferences
+import com.example.data.model.getNativeLanguageName
+import com.example.data.model.getTargetLanguage
+import com.example.ui.components.ChispaCard
+import com.example.ui.components.GlobalTutorPersonalityCard
+import com.example.ui.components.InlineErrorBanner
+import com.example.ui.components.LanguagePickerDialog
+import com.example.ui.theme.ChispaBorder
+import com.example.ui.theme.ChispaCream
+import com.example.ui.theme.ChispaInk
+import com.example.ui.theme.ChispaInkMuted
+import com.example.ui.theme.ChispaInkSecondary
+import com.example.ui.theme.ChispaSpark
+import com.example.ui.theme.ChispaSparkDark
+import com.example.ui.theme.ChispaSparkSoft
+import com.example.ui.theme.ChispaSuccess
+import com.example.ui.theme.ChispaSurface
+import com.example.ui.theme.DisplayFontFamily
+import com.example.ui.theme.MonoFontFamily
+
+@Composable
+fun SettingsScreen(
+    activeLanguage: UserLanguageEntity,
+    allLanguages: List<UserLanguageEntity>,
+    preferences: UserPreferences,
+    memories: List<TutorMemoryEntity>,
+    kokoroVoices: List<KokoroVoice>,
+    isLoadingKokoroVoices: Boolean,
+    kokoroVoicesError: String?,
+    authState: AuthUiState,
+    isSyncing: Boolean,
+    onBack: () -> Unit,
+    onSwitchLanguage: (String) -> Unit,
+    onSetNativeLanguage: (String) -> Unit,
+    onSetRoastIntensity: (RoastIntensity) -> Unit,
+    onSetAutoSpeak: (Boolean) -> Unit,
+    onSetVoiceMode: (TtsVoiceMode) -> Unit,
+    onSetKokoroVoiceId: (String, String) -> Unit,
+    onLoadKokoroVoices: () -> Unit,
+    onAddMemory: (String, MemoryCategory) -> Unit,
+    onDeleteMemory: (Long) -> Unit,
+    onUpdateGeneralPersonality: (String) -> Unit,
+    onSetSituationEnabled: (TutorSituationType, Boolean) -> Unit,
+    onSetSituationTone: (TutorSituationType, String) -> Unit,
+    onAddSituationItem: (TutorSituationType, PersonalityItemKind, String) -> Unit,
+    onRemoveSituationItem: (TutorSituationType, PersonalityItemKind, String) -> Unit,
+    onOpenAuth: () -> Unit,
+    onSignOut: () -> Unit,
+    onSyncCloud: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+
+    var showLanguagePicker by remember { mutableStateOf(false) }
+    var showNativeMenu by remember { mutableStateOf(false) }
+    var showKokoroMenu by remember { mutableStateOf(false) }
+    var showCategoryMenu by remember { mutableStateOf(false) }
+    var newMemoryText by remember { mutableStateOf("") }
+    var newMemoryCategory by remember { mutableStateOf(MemoryCategory.RECURRING_ERROR) }
+
+    val selectedVoiceId = preferences.kokoroVoiceIds[activeLanguage.code]
+        ?: KokoroHelpers.recommendedKokoroVoice(activeLanguage.code)
+        ?: ""
+    val selectedVoiceLabel = remember(selectedVoiceId, kokoroVoices) {
+        kokoroVoices.firstOrNull { it.id == selectedVoiceId }?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
+            ?: selectedVoiceId.ifBlank { "Select a Kokoro voice" }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ChispaCream)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 640.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = ChispaInk)
+                }
+                Text("Settings", style = MaterialTheme.typography.headlineSmall.copy(fontFamily = DisplayFontFamily))
+            }
+
+            // Optional Supabase Auth & Sync
+            ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Cloud, contentDescription = null, tint = ChispaSparkDark)
+                        Text("Optional Cloud Sync (Supabase)", style = MaterialTheme.typography.titleMedium)
+                    }
+                    when (authState) {
+                        is AuthUiState.SignedIn -> {
+                            Text(
+                                "Signed in as ${authState.user.email ?: authState.user.id}",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaSuccess),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onSyncCloud,
+                                    enabled = !isSyncing,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                                ) {
+                                    if (isSyncing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = ChispaSurface, strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Sync Now")
+                                    }
+                                }
+                                OutlinedButton(onClick = onSignOut, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text("Sign Out", color = ChispaInk)
+                                }
+                            }
+                        }
+                        AuthUiState.NotConfigured -> {
+                            Text(
+                                "Offline-first Room database active. Set SUPABASE_URL & SUPABASE_ANON_KEY in AI Studio Secrets to enable optional cloud sync.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                            )
+                            OutlinedButton(onClick = onOpenAuth, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text("View Cloud Setup", color = ChispaInk)
+                            }
+                        }
+                        else -> {
+                            Text(
+                                "Sign in to back up language progress, memories, grammar stats, and phrasebook entries.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                            )
+                            Button(
+                                onClick = onOpenAuth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                            ) {
+                                Text("Sign In / Create Account")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // My Languages (isolated progress)
+            ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("My Languages", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { showLanguagePicker = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add / Switch", color = ChispaSparkDark)
+                        }
+                    }
+                    allLanguages.forEach { langEntity ->
+                        val meta = getTargetLanguage(langEntity.code)
+                        val isCurrent = langEntity.code == activeLanguage.code
+                        Surface(
+                            onClick = { onSwitchLanguage(langEntity.code) },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isCurrent) ChispaSparkSoft else ChispaCream,
+                            border = BorderStroke(1.dp, if (isCurrent) ChispaSpark else ChispaBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(meta.flagEmoji, fontSize = 20.sp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(meta.name, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                                    Text(
+                                        "${langEntity.cefrLevel} · ${langEntity.xpTotal} XP · ${langEntity.streakDays}d streak",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = ChispaInkSecondary),
+                                    )
+                                }
+                                if (isCurrent) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = "Active", tint = ChispaSpark)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Native language & Roast intensity
+            ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Tutor Preferences", style = MaterialTheme.typography.titleMedium)
+
+                    Box {
+                        Surface(
+                            onClick = { showNativeMenu = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ChispaCream,
+                            border = BorderStroke(1.dp, ChispaBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Native: ${getNativeLanguageName(preferences.nativeLanguage)}")
+                                Icon(Icons.Default.ExpandMore, contentDescription = null)
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showNativeMenu,
+                            onDismissRequest = { showNativeMenu = false },
+                            modifier = Modifier.background(ChispaSurface),
+                        ) {
+                            NATIVE_LANGUAGE_OPTIONS.forEach { (code, name) ->
+                                DropdownMenuItem(
+                                    text = { Text(name) },
+                                    onClick = {
+                                        onSetNativeLanguage(code)
+                                        showNativeMenu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Text("Roast Intensity", style = MaterialTheme.typography.labelLarge)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RoastIntensity.entries.forEach { item ->
+                            val selected = preferences.roastIntensity == item
+                            Surface(
+                                onClick = { onSetRoastIntensity(item) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) ChispaSparkSoft else ChispaCream,
+                                border = BorderStroke(1.5.dp, if (selected) ChispaSpark else ChispaBorder),
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(6.dp)) {
+                                    Text(
+                                        "${item.emoji} ${item.title}",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            color = if (selected) ChispaSparkDark else ChispaInk,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-speak tutor replies", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+                            Text("Play feedback aloud automatically after each turn.", style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted))
+                        }
+                        Switch(
+                            checked = preferences.autoSpeakEnabled,
+                            onCheckedChange = onSetAutoSpeak,
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+                }
+            }
+
+            // Voice Engine (Kokoro-FastAPI vs System Offline)
+            ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Voice Engine (TTS)", style = MaterialTheme.typography.titleMedium)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val isKokoro = preferences.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI
+                        Surface(
+                            onClick = { onSetVoiceMode(TtsVoiceMode.KOKORO_FASTAPI) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("voice_mode_kokoro"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isKokoro) ChispaSparkSoft else ChispaCream,
+                            border = BorderStroke(1.5.dp, if (isKokoro) ChispaSpark else ChispaBorder),
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(8.dp)) {
+                                Text("Kokoro-FastAPI", style = MaterialTheme.typography.labelMedium.copy(color = if (isKokoro) ChispaSparkDark else ChispaInk))
+                            }
+                        }
+                        Surface(
+                            onClick = { onSetVoiceMode(TtsVoiceMode.SYSTEM) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("voice_mode_system"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (!isKokoro) ChispaSparkSoft else ChispaCream,
+                            border = BorderStroke(1.5.dp, if (!isKokoro) ChispaSpark else ChispaBorder),
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(8.dp)) {
+                                Text("Voz do sistema (Offline)", style = MaterialTheme.typography.labelMedium.copy(color = if (!isKokoro) ChispaSparkDark else ChispaInk))
+                            }
+                        }
+                    }
+
+                    if (preferences.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                Surface(
+                                    onClick = {
+                                        if (kokoroVoices.isEmpty()) onLoadKokoroVoices()
+                                        showKokoroMenu = true
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = ChispaCream,
+                                    border = BorderStroke(1.dp, ChispaBorder),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(selectedVoiceLabel, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                        Icon(Icons.Default.ExpandMore, contentDescription = null)
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = showKokoroMenu,
+                                    onDismissRequest = { showKokoroMenu = false },
+                                    modifier = Modifier.background(ChispaSurface),
+                                ) {
+                                    kokoroVoices.forEach { voice ->
+                                        DropdownMenuItem(
+                                            text = { Text(KokoroHelpers.formatKokoroVoiceDisplay(voice)) },
+                                            onClick = {
+                                                onSetKokoroVoiceId(activeLanguage.code, voice.id)
+                                                showKokoroMenu = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(onClick = onLoadKokoroVoices, enabled = !isLoadingKokoroVoices) {
+                                if (isLoadingKokoroVoices) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = ChispaSpark)
+                                } else {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Refresh Kokoro voices", tint = ChispaInk)
+                                }
+                            }
+                        }
+                        if (kokoroVoicesError != null) {
+                            InlineErrorBanner(message = kokoroVoicesError, onDismiss = onLoadKokoroVoices)
+                        }
+                    }
+                }
+            }
+
+            // Global Tutor Memories
+            ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Global Tutor Memories", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Shared across all target languages so Chispa remembers your habits and goals.",
+                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = newMemoryText,
+                            onValueChange = { newMemoryText = it },
+                            placeholder = { Text("Add a memory note…") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        Button(
+                            onClick = {
+                                if (newMemoryText.isNotBlank()) {
+                                    onAddMemory(newMemoryText, newMemoryCategory)
+                                    newMemoryText = ""
+                                }
+                            },
+                            enabled = newMemoryText.isNotBlank(),
+                            modifier = Modifier.heightIn(min = 52.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Add memory")
+                        }
+                    }
+                    Box {
+                        Surface(
+                            onClick = { showCategoryMenu = true },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = ChispaCream,
+                            border = BorderStroke(1.dp, ChispaBorder),
+                        ) {
+                            Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Category: ${newMemoryCategory.label}", style = MaterialTheme.typography.labelMedium)
+                                Icon(Icons.Default.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        DropdownMenu(expanded = showCategoryMenu, onDismissRequest = { showCategoryMenu = false }, modifier = Modifier.background(ChispaSurface)) {
+                            MemoryCategory.entries.forEach { cat ->
+                                DropdownMenuItem(
+                                    text = { Text(cat.label) },
+                                    onClick = {
+                                        newMemoryCategory = cat
+                                        showCategoryMenu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    memories.forEach { mem ->
+                        Surface(
+                            color = ChispaCream,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        mem.category.replace('_', ' '),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = ChispaSparkDark),
+                                    )
+                                    Text(mem.content, style = MaterialTheme.typography.bodyMedium)
+                                }
+                                IconButton(onClick = { onDeleteMemory(mem.id) }) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete memory", tint = ChispaInkMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Global Tutor Personality (immediately below Global Tutor Memories)
+            val personalityAccountScope = when (authState) {
+                is AuthUiState.SignedIn -> authState.user.id
+                else -> "local"
+            }
+            GlobalTutorPersonalityCard(
+                accountScope = personalityAccountScope,
+                personality = preferences.globalPersonality,
+                onUpdateGeneral = onUpdateGeneralPersonality,
+                onSetSituationEnabled = onSetSituationEnabled,
+                onSetSituationTone = onSetSituationTone,
+                onAddSituationItem = onAddSituationItem,
+                onRemoveSituationItem = onRemoveSituationItem,
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+
+    if (showLanguagePicker) {
+        LanguagePickerDialog(
+            activeCode = activeLanguage.code,
+            userLanguages = allLanguages,
+            onSelect = onSwitchLanguage,
+            onDismiss = { showLanguagePicker = false },
+        )
+    }
+}

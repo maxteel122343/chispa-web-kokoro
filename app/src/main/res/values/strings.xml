@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">Chispa</string>
+    <string name="cd_chispa_mascot">Chispa mascot tutor</string>
+    <string name="cd_chispa_logo">Chispa logo</string>
+    <string name="cd_study_banner">Study plan header illustration</string>
+    <string name="cd_open_settings">Open settings</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_dismiss_error">Dismiss error</string>
+    <string name="cd_send_utterance">Send utterance</string>
+    <string name="cd_send_message">Send message</string>
+    <string name="cd_delete_conversation">Delete conversation</string>
+    <string name="cd_pronounce_word">Pronounce word</string>
+    <string name="cd_speak_card">Speak card</string>
+    <string name="cd_pause_card">Pause card</string>
+    <string name="cd_resume_card">Resume card</string>
+    <string name="cd_delete_card">Delete card</string>
+    <string name="cd_delete_memory">Delete memory</string>
+    <string name="cd_speak_phrase">Listen to phrase</string>
+    <string name="cd_delete_phrase">Delete phrase</string>
+    <string name="cd_exit_roleplay">Exit roleplay</string>
+    <string name="cd_exit_grammar">Exit grammar voice session</string>
+    <string name="cd_toggle_password">Toggle password visibility</string>
+</resources>

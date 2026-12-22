@@ -1,0 +1,183 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.GlobalTutorPersonality
+import com.example.data.model.RoastIntensity
+import com.example.data.model.TtsVoiceMode
+import com.example.data.model.UserPreferences
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+private val Context.chispaDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "chispa_preferences",
+)
+
+class PreferencesStore(private val context: Context) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private object Keys {
+        val NATIVE_LANGUAGE = stringPreferencesKey("native_language")
+        val ROAST_INTENSITY = stringPreferencesKey("roast_intensity")
+        val AUTO_SPEAK = booleanPreferencesKey("auto_speak_enabled")
+        val CONVERSATION_MODE = booleanPreferencesKey("conversation_mode_enabled")
+        val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
+        val KOKORO_VOICE_IDS = stringPreferencesKey("kokoro_voice_ids_json")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val SUPABASE_ACCESS_TOKEN = stringPreferencesKey("supabase_access_token")
+        val SUPABASE_USER_ID = stringPreferencesKey("supabase_user_id")
+        val SUPABASE_USER_EMAIL = stringPreferencesKey("supabase_user_email")
+
+        fun globalPersonalityKey(userId: String?): Preferences.Key<String> {
+            val scope = userId?.trim()?.takeIf { it.isNotEmpty() } ?: "local"
+            return stringPreferencesKey("global_tutor_personality_$scope")
+        }
+    }
+
+    val preferencesFlow: Flow<UserPreferences> = context.chispaDataStore.data.map { prefs ->
+        val rawMap = prefs[Keys.KOKORO_VOICE_IDS]
+        val parsedVoices = if (!rawMap.isNullOrBlank()) {
+            runCatching { json.decodeFromString<Map<String, String>>(rawMap) }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+        val modeRaw = prefs[Keys.TTS_VOICE_MODE]
+        val voiceMode = if (modeRaw == TtsVoiceMode.SYSTEM.name) {
+            TtsVoiceMode.SYSTEM
+        } else {
+            TtsVoiceMode.KOKORO_FASTAPI
+        }
+        val activeUserId = prefs[Keys.SUPABASE_USER_ID]
+        val rawPersonality = prefs[Keys.globalPersonalityKey(activeUserId)]
+        val parsedPersonality = if (!rawPersonality.isNullOrBlank()) {
+            runCatching { json.decodeFromString<GlobalTutorPersonality>(rawPersonality) }
+                .getOrDefault(GlobalTutorPersonality())
+        } else {
+            GlobalTutorPersonality()
+        }
+        UserPreferences(
+            nativeLanguage = prefs[Keys.NATIVE_LANGUAGE] ?: "en",
+            roastIntensity = RoastIntensity.fromName(prefs[Keys.ROAST_INTENSITY] ?: "SPICY"),
+            autoSpeakEnabled = prefs[Keys.AUTO_SPEAK] ?: true,
+            conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: false,
+            ttsVoiceMode = voiceMode,
+            kokoroVoiceIds = parsedVoices,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            globalPersonality = parsedPersonality,
+        )
+    }
+
+    suspend fun current(): UserPreferences = preferencesFlow.first()
+
+    suspend fun setNativeLanguage(code: String) {
+        context.chispaDataStore.edit { it[Keys.NATIVE_LANGUAGE] = code }
+    }
+
+    suspend fun setRoastIntensity(intensity: RoastIntensity) {
+        context.chispaDataStore.edit { it[Keys.ROAST_INTENSITY] = intensity.name }
+    }
+
+    suspend fun setAutoSpeak(enabled: Boolean) {
+        context.chispaDataStore.edit { it[Keys.AUTO_SPEAK] = enabled }
+    }
+
+    suspend fun setConversationMode(enabled: Boolean) {
+        context.chispaDataStore.edit { it[Keys.CONVERSATION_MODE] = enabled }
+    }
+
+    suspend fun setTtsVoiceMode(mode: TtsVoiceMode) {
+        context.chispaDataStore.edit { it[Keys.TTS_VOICE_MODE] = mode.name }
+    }
+
+    suspend fun setKokoroVoiceId(languageCode: String, voiceId: String) {
+        context.chispaDataStore.edit { prefs ->
+            val currentMap = prefs[Keys.KOKORO_VOICE_IDS]?.let {
+                runCatching { json.decodeFromString<Map<String, String>>(it) }.getOrDefault(emptyMap())
+            } ?: emptyMap()
+            val updated = currentMap.toMutableMap()
+            if (voiceId.isBlank()) {
+                updated.remove(languageCode)
+            } else {
+                updated[languageCode] = voiceId.trim()
+            }
+            prefs[Keys.KOKORO_VOICE_IDS] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun updateGlobalPersonality(
+        transform: (GlobalTutorPersonality) -> GlobalTutorPersonality,
+    ) {
+        context.chispaDataStore.edit { prefs ->
+            val key = Keys.globalPersonalityKey(prefs[Keys.SUPABASE_USER_ID])
+            val current = prefs[key]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { json.decodeFromString<GlobalTutorPersonality>(it) }
+                    .getOrDefault(GlobalTutorPersonality())
+            } ?: GlobalTutorPersonality()
+            val updated = transform(current).copy(
+                updatedAt = System.currentTimeMillis(),
+                schemaVersion = 1,
+            )
+            prefs[key] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun getGlobalPersonalityForUser(userId: String?): GlobalTutorPersonality {
+        val prefs = context.chispaDataStore.data.first()
+        val raw = prefs[Keys.globalPersonalityKey(userId)]
+        return if (!raw.isNullOrBlank()) {
+            runCatching { json.decodeFromString<GlobalTutorPersonality>(raw) }
+                .getOrDefault(GlobalTutorPersonality())
+        } else {
+            GlobalTutorPersonality()
+        }
+    }
+
+    suspend fun replaceGlobalPersonalityForUser(
+        userId: String,
+        personality: GlobalTutorPersonality,
+    ) {
+        context.chispaDataStore.edit { prefs ->
+            prefs[Keys.globalPersonalityKey(userId)] = json.encodeToString(personality)
+        }
+    }
+
+    suspend fun completeOnboarding(nativeCode: String, intensity: RoastIntensity) {
+        context.chispaDataStore.edit { prefs ->
+            prefs[Keys.NATIVE_LANGUAGE] = nativeCode
+            prefs[Keys.ROAST_INTENSITY] = intensity.name
+            prefs[Keys.ONBOARDING_COMPLETED] = true
+        }
+    }
+
+    suspend fun saveSupabaseSession(accessToken: String, userId: String, email: String?) {
+        context.chispaDataStore.edit { prefs ->
+            prefs[Keys.SUPABASE_ACCESS_TOKEN] = accessToken
+            prefs[Keys.SUPABASE_USER_ID] = userId
+            prefs[Keys.SUPABASE_USER_EMAIL] = email.orEmpty()
+        }
+    }
+
+    suspend fun clearSupabaseSession() {
+        context.chispaDataStore.edit { prefs ->
+            prefs.remove(Keys.SUPABASE_ACCESS_TOKEN)
+            prefs.remove(Keys.SUPABASE_USER_ID)
+            prefs.remove(Keys.SUPABASE_USER_EMAIL)
+        }
+    }
+
+    suspend fun getSupabaseSession(): Triple<String, String, String>? {
+        val prefs = context.chispaDataStore.data.first()
+        val token = prefs[Keys.SUPABASE_ACCESS_TOKEN].orEmpty()
+        val userId = prefs[Keys.SUPABASE_USER_ID].orEmpty()
+        val email = prefs[Keys.SUPABASE_USER_EMAIL].orEmpty()
+        return if (token.isNotBlank() && userId.isNotBlank()) Triple(token, userId, email) else null
+    }
+}

@@ -1,41 +1,34 @@
-# Chispa (React + Express)
+# Chispa (Android)
 
-Voice-first AI language tutor rewritten from the Android Jetpack Compose app into a React 19, Vite, Tailwind CSS v4, and Express full-stack web application.
+Chispa is a voice-first AI language tutor rebuilt as a native Android application using **Kotlin**, **Jetpack Compose**, **Material 3**, **Room**, and **DataStore**.
 
-## Ported Features
+## Features
 
-- **Onboarding & 20 Isolated Target Languages**: Canonical default `en-GB` (`en-US` and 18 other languages). Every language isolates its study plan, lessons, flashcards, conversations, games, grammar drills, phrasebook, roleplay history, XP, and streak.
-- **Voice-First Coaching (`Speak`)**: Animated Chispa mascot aura, Web Speech API recognition with **Tap to Speak** and persistent **Modo Conversa** toggle, keyboard **Type** fallback, barge-in interruption, and structured `[CORREÇÃO]`, `[ROAST]`, `[DESAFIO]` feedback tuned to CEFR level (`A1`–`C2`) and Roast Intensity (`Playful`, `Spicy`, `Surgical`).
-- **Chat (`Chat`)**: Multi-conversation history per language, structured Correction/Roast/Challenge replies, TTS playback, and one-tap save to flashcards.
-- **Games (`Games`)**: **Error Detective**, **Sentence Order**, and **Vocabulary Pairs** with `Livre` / `Revisar` / `Preparar` modes, session history, TTS playback, and a 45 XP daily game cap (UTC).
-- **Study Plan & 50 Everyday Situations (`Study`)**: CEFR-tiered unit lessons (+25 XP each), 12-question adaptive placement test, and 50 everyday roleplay situations with category filters and direct handoff to Voice coaching.
-- **Grammar Practice & Phrasebook (`Grammar`)**: 5 grammar topics (5 questions each: 3 MCQ + 2 fill-in-the-blank), **Continuar em voz com Chispa** context handoff, and a searchable personal phrasebook with TTS playback.
-- **SM-2 Flashcards (`Cards`)**: Full spaced-repetition review (`Again` / `Hard` / `Good` / `Easy` with interval previews), manual card creation, topic-based card generation via `/api/flashcards`, pause/resume, delete, and pronunciation playback.
-- **Progress Dashboard (`Progress`)**: Streak, total XP, daily UTC game XP cap, skill progress bars, recurring error memories, and recent activity feed.
-- **Settings & Optional Cloud Sync (`Settings` / `Auth`)**: Global tutor memories CRUD, per-language **Kokoro-FastAPI** voice selection via `GET /api/tts`, manual **Voz do sistema** (browser Web Speech API) offline option, and optional Supabase Auth + 7-table sync.
+- **Onboarding**: Choose from 20 isolated target languages (default `en-GB`), native language for tips, starting CEFR level (`A1`–`C2`), and roast intensity (`Playful`, `Spicy`, `Surgical`).
+- **Voice Home (`Speak`)**: Animated mascot aura reactive to microphone audio, native `SpeechRecognizer` + `AudioRecord` RMS barge-in monitor for hands-free **Modo Conversa** (auto-submit on silence, proactive silence nudges, interrupt), inline **Type** fallback, roleplay & grammar voice continuation banners, and structured `[CORREÇÃO]` / `[ROAST]` / `[DESAFIO]` feedback cards.
+- **Chat**: Persistent per-language threads with structured tutor replies, read-aloud playback, and one-tap save to flashcards.
+- **Games**: *Error Detective*, *Sentence Order*, and *Vocabulary Pairs* across `Livre`, `Revisar`, and `Preparar` modes with a 45 XP/day UTC cap and session history.
+- **Study Plan**: CEFR unit lessons (+25 XP each), 12-question CEFR placement test that updates your level and rebuilds the plan, and 50 everyday roleplay situations across 5 categories.
+- **Flashcards (SM-2)**: Spaced-repetition review queue with interval previews (`Again`/`Hard`/`Good`/`Easy`), pronunciation playback, pause/resume/delete deck controls, manual add, and batch card generation.
+- **Grammar & Phrasebook**: 5 interactive grammar topics (multiple choice + fill-in-the-blank) with voice continuation into Chispa, plus a searchable per-language phrasebook.
+- **Progress**: Streak, total XP, daily games XP (UTC), situations practiced, skills breakdown, global recurring errors, and recent activity feed.
+- **Settings & Optional Cloud Sync**: Isolated language progress switcher, native language, roast intensity, auto-speak toggle, **Kokoro-FastAPI** vs **Voz do sistema (Offline)** TTS selector with voice catalog refresh, global tutor memories, and optional Supabase authentication & REST sync.
 
-## Architecture & Proxy Routes
+## Architecture & Persistence
 
-- `server.ts` serves the Vite dev server (or `dist/` in production) and proxies external services server-side so secrets never reach the browser:
-  - `GET /api/config`: reports AI key availability and public Supabase configuration.
-  - `POST /api/chat`: proxies Qwen (`qwen4-35b-a3b-uncensored`) when `QWEN_API_KEY` is configured; transparently falls back to local sample replies otherwise.
-  - `POST /api/flashcards`: generates flashcards via Qwen or local sample drafts.
-  - `GET /api/tts` and `POST /api/tts`: proxies the Kokoro-FastAPI `/v1/audio/voices` catalog and `/v1/audio/speech` audio synthesis. If Kokoro fails, the error is surfaced honestly without silently switching to system TTS.
-- Local persistence uses browser `localStorage` as the offline-first source of truth (replacing Room + DataStore).
+- **UI**: Jetpack Compose + Material 3 with adaptive `NavigationBar` (Compact) and `NavigationRail` (Medium/Expanded).
+- **Typography**: Local bundled Google Fonts (`Space Grotesk`, `Plus Jakarta Sans`, `JetBrains Mono`).
+- **Local Storage**: Room (`ChispaDatabase`) for isolated per-language data and global memories; DataStore (`PreferencesStore`) for preferences and optional Supabase session tokens.
 
-## Running Locally
+## Optional Configuration (AI Studio Secrets)
 
-```bash
-cp .env.example .env
-# Optional: configure QWEN_API_KEY, KOKORO_FASTAPI_TTS_ENDPOINT, KOKORO_TTS_API_KEY,
-# VITE_SUPABASE_URL, and VITE_SUPABASE_ANON_KEY
-npm install
-npm run dev
-```
+Configure any of these keys in the **Secrets panel in AI Studio** (mapped via `.env` / `.env.example` into `BuildConfig`). When unset, the app runs fully offline with sample coaching feedback, sample flashcards, and on-device system TTS:
 
-For production:
+- `QWEN_API_KEY` — Live Qwen tutoring replies & flashcard generation
+- `KOKORO_FASTAPI_TTS_ENDPOINT` / `CHISPA_TTS_URL` — Kokoro-FastAPI speech endpoint
+- `KOKORO_TTS_API_KEY` — Optional bearer token for Kokoro-FastAPI
+- `KOKORO_TTS_MODEL` — Kokoro model name (defaults to `kokoro`)
+- `SUPABASE_URL` / `VITE_SUPABASE_URL` — Optional Supabase project URL
+- `SUPABASE_ANON_KEY` / `VITE_SUPABASE_ANON_KEY` — Optional Supabase anon key
 
-```bash
-npm run build
-NODE_ENV=production npm start
-```
+> **Security note:** Values placed into `BuildConfig` are embedded in prototype APK builds and can be inspected if extracted. Use a backend proxy before shipping production APKs with sensitive third-party API keys.
