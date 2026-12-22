@@ -89,7 +89,7 @@ class VoiceController(
 
     fun startListening(bcp47Language: String, continuousMode: Boolean = false) {
         mainHandler.post {
-            stopSpeakingInternal()
+            stopSpeakingInternal(notifyStopped = false)
             clearSilenceTimer()
             latestPartialText = ""
             isContinuousSession = continuousMode
@@ -173,7 +173,7 @@ class VoiceController(
 
     fun speak(text: String, bcp47Language: String, kokoroVoiceId: String?) {
         mainHandler.post {
-            stopSpeakingInternal()
+            stopSpeakingInternal(notifyStopped = false)
             if (text.isBlank()) {
                 onSpeakingChanged(false)
                 return@post
@@ -183,11 +183,13 @@ class VoiceController(
                 .let { it.startsWith("http://") || it.startsWith("https://") } &&
                 !BuildConfig.CHISPA_TTS_URL.contains("DEFAULT_VALUE")
             if (useKokoroFastApi() && !canUseKokoro) {
+                onSpeakingChanged(false)
                 onError("Kokoro-FastAPI URL is not configured. Choose Voz do sistema to speak offline.")
                 return@post
             }
             if (useKokoroFastApi()) {
                 if (kokoroVoiceId.isNullOrBlank()) {
+                    onSpeakingChanged(false)
                     onError("No Kokoro voice is selected for this language. Choose a voice or use Voz do sistema.")
                     return@post
                 }
@@ -230,14 +232,16 @@ class VoiceController(
         }
     }
 
-    private fun stopSpeakingInternal() {
+    private fun stopSpeakingInternal(notifyStopped: Boolean = true) {
         kokoroTtsPlayer.stop()
         try {
             tts?.stop()
         } catch (_: Throwable) {
             // Safe cleanup
         }
-        onSpeakingChanged(false)
+        if (notifyStopped) {
+            onSpeakingChanged(false)
+        }
     }
 
     fun stopSpeaking() {
