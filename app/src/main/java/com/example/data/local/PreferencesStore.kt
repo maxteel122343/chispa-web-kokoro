@@ -7,6 +7,8 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.AdminFilterConfig
+import com.example.data.model.DEFAULT_MY_LANGUAGE_CODE
 import com.example.data.model.GlobalTutorPersonality
 import com.example.data.model.RoastIntensity
 import com.example.data.model.TtsVoiceMode
@@ -26,12 +28,15 @@ class PreferencesStore(private val context: Context) {
 
     private object Keys {
         val NATIVE_LANGUAGE = stringPreferencesKey("native_language")
+        val EXPLANATION_LANGUAGE = stringPreferencesKey("explanation_language")
         val ROAST_INTENSITY = stringPreferencesKey("roast_intensity")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak_enabled")
         val CONVERSATION_MODE = booleanPreferencesKey("conversation_mode_enabled")
         val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
         val KOKORO_VOICE_IDS = stringPreferencesKey("kokoro_voice_ids_json")
+        val TUTOR_KOKORO_VOICE_ID = stringPreferencesKey("tutor_kokoro_voice_id")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val ADMIN_FILTER_CONFIG = stringPreferencesKey("admin_filter_config_json")
         val SUPABASE_ACCESS_TOKEN = stringPreferencesKey("supabase_access_token")
         val SUPABASE_USER_ID = stringPreferencesKey("supabase_user_id")
         val SUPABASE_USER_EMAIL = stringPreferencesKey("supabase_user_email")
@@ -63,22 +68,55 @@ class PreferencesStore(private val context: Context) {
         } else {
             GlobalTutorPersonality()
         }
+        val rawAdminConfig = prefs[Keys.ADMIN_FILTER_CONFIG]
+        val parsedAdminConfig = if (!rawAdminConfig.isNullOrBlank()) {
+            runCatching { json.decodeFromString<AdminFilterConfig>(rawAdminConfig) }
+                .getOrDefault(AdminFilterConfig())
+        } else {
+            AdminFilterConfig()
+        }
         UserPreferences(
-            nativeLanguage = prefs[Keys.NATIVE_LANGUAGE] ?: "en",
+            nativeLanguage = prefs[Keys.NATIVE_LANGUAGE] ?: DEFAULT_MY_LANGUAGE_CODE,
+            explanationLanguage = prefs[Keys.EXPLANATION_LANGUAGE].orEmpty(),
             roastIntensity = RoastIntensity.fromName(prefs[Keys.ROAST_INTENSITY] ?: "SPICY"),
             autoSpeakEnabled = prefs[Keys.AUTO_SPEAK] ?: true,
-            conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: false,
+            conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: true,
             ttsVoiceMode = voiceMode,
             kokoroVoiceIds = parsedVoices,
+            tutorKokoroVoiceId = prefs[Keys.TUTOR_KOKORO_VOICE_ID].orEmpty(),
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             globalPersonality = parsedPersonality,
+            adminFilterConfig = parsedAdminConfig,
         )
+
     }
 
     suspend fun current(): UserPreferences = preferencesFlow.first()
 
     suspend fun setNativeLanguage(code: String) {
         context.chispaDataStore.edit { it[Keys.NATIVE_LANGUAGE] = code }
+    }
+
+    suspend fun setExplanationLanguage(code: String) {
+        context.chispaDataStore.edit { prefs ->
+            val trimmed = code.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.EXPLANATION_LANGUAGE)
+            } else {
+                prefs[Keys.EXPLANATION_LANGUAGE] = trimmed
+            }
+        }
+    }
+
+    suspend fun setTutorKokoroVoiceId(voiceId: String) {
+        context.chispaDataStore.edit { prefs ->
+            val trimmed = voiceId.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.TUTOR_KOKORO_VOICE_ID)
+            } else {
+                prefs[Keys.TUTOR_KOKORO_VOICE_ID] = trimmed
+            }
+        }
     }
 
     suspend fun setRoastIntensity(intensity: RoastIntensity) {
@@ -123,13 +161,26 @@ class PreferencesStore(private val context: Context) {
             } ?: GlobalTutorPersonality()
             val updated = transform(current).copy(
                 updatedAt = System.currentTimeMillis(),
-                schemaVersion = 1,
+                schemaVersion = 2,
             )
             prefs[key] = json.encodeToString(updated)
         }
     }
 
+    suspend fun updateAdminFilterConfig(
+        transform: (AdminFilterConfig) -> AdminFilterConfig,
+    ) {
+        context.chispaDataStore.edit { prefs ->
+            val current = prefs[Keys.ADMIN_FILTER_CONFIG]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { json.decodeFromString<AdminFilterConfig>(it) }
+                    .getOrDefault(AdminFilterConfig())
+            } ?: AdminFilterConfig()
+            prefs[Keys.ADMIN_FILTER_CONFIG] = json.encodeToString(transform(current))
+        }
+    }
+
     suspend fun getGlobalPersonalityForUser(userId: String?): GlobalTutorPersonality {
+
         val prefs = context.chispaDataStore.data.first()
         val raw = prefs[Keys.globalPersonalityKey(userId)]
         return if (!raw.isNullOrBlank()) {

@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.model.ALL_TARGET_LANGUAGES
 import com.example.data.model.CefrLevel
+import com.example.data.model.DEFAULT_MY_LANGUAGE_CODE
 import com.example.data.model.DEFAULT_TARGET_CODE
 import com.example.data.model.NATIVE_LANGUAGE_OPTIONS
 import com.example.data.model.RoastIntensity
@@ -77,7 +78,7 @@ fun OnboardingScreen(
     onComplete: (targetCode: String, level: CefrLevel, intensity: RoastIntensity, nativeCode: String) -> Unit,
 ) {
     var targetCode by remember { mutableStateOf(DEFAULT_TARGET_CODE) }
-    var nativeCode by remember { mutableStateOf("en") }
+    var nativeCode by remember { mutableStateOf(DEFAULT_MY_LANGUAGE_CODE) }
     var level by remember { mutableStateOf(CefrLevel.A1) }
     var intensity by remember { mutableStateOf(RoastIntensity.SPICY) }
     var showTargetPicker by remember { mutableStateOf(false) }

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -31,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -70,11 +72,14 @@ fun GlobalTutorPersonalityCard(
     onSetSituationTone: (TutorSituationType, String) -> Unit,
     onAddSituationItem: (TutorSituationType, PersonalityItemKind, String) -> Unit,
     onRemoveSituationItem: (TutorSituationType, PersonalityItemKind, String) -> Unit,
+    onSetUseCommunityReactions: (Boolean) -> Unit,
+    onSetShareTraitsConsent: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var generalDraft by remember(accountScope) { mutableStateOf(personality.generalPersonality) }
     var hasUserEditedGeneral by remember(accountScope) { mutableStateOf(false) }
     var expandedSituation by remember(accountScope) { mutableStateOf<TutorSituationType?>(null) }
+    var showShareConsentDialog by remember(accountScope) { mutableStateOf(false) }
 
     // Hydrate once if DataStore finishes emitting after initial composition without overwriting active typing
     LaunchedEffect(accountScope, personality.generalPersonality) {
@@ -155,6 +160,88 @@ fun GlobalTutorPersonalityCard(
                 },
             )
 
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = ChispaCream,
+                border = BorderStroke(1.dp, ChispaBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Reações da comunidade",
+                        style = MaterialTheme.typography.labelLarge.copy(color = ChispaInk),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                        ) {
+                            Text(
+                                text = "Use community reactions",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                text = "Usa a biblioteca compartilhada de reações anonimizadas, sempre na situação correta.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                            )
+
+                        }
+                        Switch(
+                            checked = personality.useCommunityReactions,
+                            onCheckedChange = onSetUseCommunityReactions,
+                            modifier = Modifier.testTag("personality_use_community_toggle"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                        ) {
+                            Text(
+                                text = "Compartilhar traços anonimamente",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                text = if (personality.shareTraitsAnonymously) {
+                                    "Consentimento ativo. Apenas traços anônimos de reação podem ser compartilhados; memórias pessoais e textos privados nunca são enviados."
+                                } else {
+                                    "Desativado por padrão. Ao ativar, pediremos sua permissão explícita garantindo anonimato total."
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = if (personality.shareTraitsAnonymously) ChispaSparkDark else ChispaInkSecondary,
+                                ),
+                            )
+                        }
+                        Switch(
+                            checked = personality.shareTraitsAnonymously,
+                            onCheckedChange = { wantEnable ->
+                                if (wantEnable) {
+                                    showShareConsentDialog = true
+                                } else {
+                                    onSetShareTraitsConsent(false)
+                                }
+                            },
+                            modifier = Modifier.testTag("personality_share_traits_toggle"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+                }
+            }
+
             Text(
                 text = "Reações por situação",
                 style = MaterialTheme.typography.labelLarge.copy(color = ChispaInk),
@@ -178,7 +265,49 @@ fun GlobalTutorPersonalityCard(
             }
         }
     }
+
+    if (showShareConsentDialog) {
+        AlertDialog(
+            onDismissRequest = { showShareConsentDialog = false },
+            modifier = Modifier.testTag("personality_share_consent_dialog"),
+            title = {
+                Text("Permitir compartilhamento anônimo?")
+            },
+            text = {
+                Text(
+                    "Ao confirmar, você autoriza que apenas traços de reação aprovados e totalmente anonimizados (tons, frases curtas, expressões e analogias desta seção) possam contribuir para a biblioteca da comunidade.\n\n" +
+                        "Suas memórias pessoais (Global Tutor Memories), conversas, áudios, e-mail e identificador de conta nunca são compartilhados. Você pode revogar essa permissão a qualquer momento desligando o toggle.",
+                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showShareConsentDialog = false
+                        onSetShareTraitsConsent(true)
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("personality_share_consent_confirm"),
+                    colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                ) {
+                    Text("Concordo e ativar")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showShareConsentDialog = false },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("personality_share_consent_cancel"),
+                ) {
+                    Text("Cancelar", color = ChispaInkSecondary)
+                }
+            },
+        )
+    }
 }
+
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

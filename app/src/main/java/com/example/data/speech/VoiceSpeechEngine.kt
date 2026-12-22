@@ -12,6 +12,8 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -29,19 +31,27 @@ class VoiceSpeechEngine(private val context: Context) {
     private var speechStartMs: Long = 0L
     private var lastPartialMs: Long = 0L
     private var lastVoiceEnergyMs: Long = 0L
+    private var lastRmsDispatchMs: Long = 0L
     private var smoothedPauseMs: Double = 420.0
     private var partialUpdateCount: Int = 0
     private var adaptiveSilenceMsActive: Long = 1650L
 
     // Lightweight AudioRecord RMS monitor for live barge-in while speaking
-    private var monitorThread: Thread? = null
+    private val monitorExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "chispa-barge-in").apply { isDaemon = true }
+    }
+    private val recordLock = Any()
+    private var activeRecord: AudioRecord? = null
+    private val monitorToken = AtomicInteger(0)
     @Volatile
     private var monitoring = false
     @Volatile
     private var bargeInArmed = false
     private var bargeAboveSinceMs: Long = 0L
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
+    fun isAvailable(): Boolean = runCatching {
+        SpeechRecognizer.isRecognitionAvailable(context)
+    }.getOrDefault(false)
 
     fun createRecognitionIntent(bcp47: String): Intent =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -51,13 +61,13 @@ class VoiceSpeechEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            // Keep Android's built-in endpointing generous so slow speakers and thinking pauses
-            // aren't cut off; our adaptive timer handles natural turn-taking.
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            // Keep endpointing crisp yet tolerant of natural micro-pauses.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1700L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 700L)
         }
+
 
     fun startListening(
         bcp47: String,
@@ -93,9 +103,10 @@ class VoiceSpeechEngine(private val context: Context) {
             speechStartMs = 0L
             lastPartialMs = 0L
             lastVoiceEnergyMs = 0L
+            lastRmsDispatchMs = 0L
             smoothedPauseMs = 420.0
             partialUpdateCount = 0
-            adaptiveSilenceMsActive = silenceMs.coerceIn(1100L, 2600L)
+            adaptiveSilenceMsActive = silenceMs.coerceIn(750L, 1650L)
 
             val rec = runCatching {
                 SpeechRecognizer.createSpeechRecognizer(context)
@@ -139,8 +150,8 @@ class VoiceSpeechEngine(private val context: Context) {
                 override fun onRmsChanged(rmsdB: Float) {
                     if (myToken != sessionToken.get()) return
                     val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                    val now = System.currentTimeMillis()
                     if (normalized > 0.22f) {
-                        val now = System.currentTimeMillis()
                         lastVoiceEnergyMs = now
                         // User is still actively vocalizing: postpone auto-submit so we never cut off mid-word.
                         if (autoSubmitOnSilence && transcript.isNotBlank()) {
@@ -152,7 +163,10 @@ class VoiceSpeechEngine(private val context: Context) {
                             )
                         }
                     }
-                    onLevel(normalized)
+                    if (now - lastRmsDispatchMs >= 60L) {
+                        lastRmsDispatchMs = now
+                        onLevel(normalized)
+                    }
                 }
 
                 override fun onBufferReceived(buffer: ByteArray?) {}
@@ -162,38 +176,39 @@ class VoiceSpeechEngine(private val context: Context) {
                 override fun onError(error: Int) {
                     if (myToken != sessionToken.get()) return
                     clearTimers()
-                    destroyRecognizerNow()
+                    val hadPartial = transcript.isNotBlank()
+                    destroyRecognizerDeferred()
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH,
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                            onEnd(transcript.isNotBlank())
+                            mainHandler.post { onEnd(hadPartial) }
                         }
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                            onError("Permissão de microfone negada. Libere nas configurações do app ou use Type.", true)
+                            mainHandler.post { onError("Permissão de microfone negada. Libere nas configurações do app ou use Type.", true) }
                         }
                         SpeechRecognizer.ERROR_AUDIO -> {
-                            onError("Erro ao capturar áudio do microfone. Tente novamente ou digite.", true)
+                            mainHandler.post { onError("Erro ao capturar áudio do microfone. Tente novamente ou digite.", true) }
                         }
                         SpeechRecognizer.ERROR_NETWORK,
                         SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
-                            onError("Reconhecimento de voz sem rede. Verifique a conexão ou use o modo Type.", true)
+                            mainHandler.post { onError("Reconhecimento de voz sem rede. Verifique a conexão ou use o modo Type.", true) }
                         }
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                            onError("Microfone ocupado. Aguarde um instante e tente novamente.", false)
+                            mainHandler.post { onError("Microfone ocupado. Aguarde um instante e tente novamente.", false) }
                         }
                         SpeechRecognizer.ERROR_SERVER,
                         11 -> { // ERROR_SERVER_DISCONNECTED
-                            onError("Serviço de reconhecimento de voz desconectado. Tente novamente ou use Type.", false)
+                            mainHandler.post { onError("Serviço de reconhecimento de voz desconectado. Tente novamente ou use Type.", false) }
                         }
                         12, // ERROR_LANGUAGE_NOT_SUPPORTED
                         13 -> { // ERROR_LANGUAGE_UNAVAILABLE
-                            onError("Idioma ($bcp47) indisponível para reconhecimento de voz neste aparelho. Use Type ou baixe o pacote de voz.", true)
+                            mainHandler.post { onError("Idioma ($bcp47) indisponível para reconhecimento de voz neste aparelho. Use Type ou baixe o pacote de voz.", true) }
                         }
                         SpeechRecognizer.ERROR_CLIENT -> {
-                            onError("Falha ao iniciar o microfone. Tente novamente ou use Type.", false)
+                            mainHandler.post { onError("Falha ao iniciar o microfone. Tente novamente ou use Type.", false) }
                         }
                         else -> {
-                            onError("Erro no reconhecimento de voz ($error). Tente novamente ou digite.", false)
+                            mainHandler.post { onError("Erro no reconhecimento de voz ($error). Tente novamente ou digite.", false) }
                         }
                     }
                 }
@@ -201,18 +216,16 @@ class VoiceSpeechEngine(private val context: Context) {
                 override fun onResults(results: Bundle?) {
                     if (myToken != sessionToken.get()) return
                     clearTimers()
-                    val best = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
+                    val best = pickBestHypothesis(results)
                     val finalText = best.ifEmpty { transcript.trim() }
                     transcript = finalText
-                    destroyRecognizerNow()
-                    if (finalText.isNotEmpty()) {
-                        onFinal(finalText)
-                    } else {
-                        onEnd(false)
+                    destroyRecognizerDeferred()
+                    mainHandler.post {
+                        if (finalText.isNotEmpty()) {
+                            onFinal(finalText)
+                        } else {
+                            onEnd(false)
+                        }
                     }
                 }
 
@@ -266,11 +279,33 @@ class VoiceSpeechEngine(private val context: Context) {
         if (wasMonitoring) {
             pendingStartRunnable = launch
             // Brief delay for audio HAL to release AudioRecord before SpeechRecognizer grabs the mic.
-            mainHandler.postDelayed(launch, 90L)
+            mainHandler.postDelayed(launch, 160L)
         } else {
             runOnMain(launch)
         }
         return true
+    }
+
+    private fun pickBestHypothesis(results: Bundle?): String {
+        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        if (matches.isEmpty()) return ""
+        val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+        if (scores != null && scores.size == matches.size) {
+            var bestIdx = 0
+            var bestScore = scores[0]
+            for (i in 1 until matches.size) {
+                val s = scores[i]
+                if (s > bestScore + 0.03f) {
+                    bestScore = s
+                    bestIdx = i
+                }
+            }
+            return matches[bestIdx]
+        }
+        return matches.first()
     }
 
     private fun computeAdaptiveSilenceMs(text: String, baseSilenceMs: Long, nowMs: Long): Long {
@@ -294,24 +329,21 @@ class VoiceSpeechEngine(private val context: Context) {
             trimmed.endsWith("...") ||
             lastWord in trailingConnectors
 
-        // Estimate speaker pace from elapsed time vs words spoken.
-        val elapsedSec = if (speechStartMs > 0L) ((nowMs - speechStartMs) / 1000.0).coerceAtLeast(0.6) else 1.0
+        val elapsedSec = if (speechStartMs > 0L) ((nowMs - speechStartMs) / 1000.0).coerceAtLeast(0.5) else 0.9
         val wpm = (wordCount / elapsedSec) * 60.0
 
         var target = baseSilenceMs.toDouble()
-        // Adapt to user's observed pause rhythm
         if (partialUpdateCount >= 2) {
-            target = (smoothedPauseMs * 1.9).coerceIn(1200.0, 2500.0)
+            target = (smoothedPauseMs * 1.45).coerceIn(800.0, 1450.0)
         }
-        // Slow speakers get extra breathing room; fast steady speakers get snappier response
         when {
-            wpm < 85.0 && wordCount >= 2 -> target += 450.0
-            wpm > 155.0 && wordCount >= 5 && !looksIncomplete -> target -= 250.0
+            wpm < 85.0 && wordCount >= 2 -> target += 240.0
+            wpm > 145.0 && wordCount >= 4 && !looksIncomplete -> target -= 200.0
         }
-        if (looksIncomplete) target += 600.0
-        if (endsWithFinalPunct && wordCount >= 3) target -= 350.0
+        if (looksIncomplete) target += 320.0
+        if (endsWithFinalPunct && wordCount >= 2) target -= 250.0
 
-        return target.toLong().coerceIn(1150L, 2800L)
+        return target.toLong().coerceIn(750L, 1650L)
     }
 
     private fun scheduleAdaptiveSubmit(
@@ -328,14 +360,32 @@ class VoiceSpeechEngine(private val context: Context) {
                 val now = System.currentTimeMillis()
                 val sinceEnergy = now - lastVoiceEnergyMs
                 val sincePartial = now - lastPartialMs
-                // If user still produced vocal energy or a partial recently, keep waiting.
-                if (lastVoiceEnergyMs > 0L && sinceEnergy < 650L) {
-                    mainHandler.postDelayed(this, 450L)
+                if (lastVoiceEnergyMs > 0L && sinceEnergy < 400L) {
+                    mainHandler.postDelayed(this, 260L)
                     return
                 }
-                if (lastPartialMs > 0L && sincePartial < adaptiveSilenceMsActive - 80L) {
-                    val remaining = (adaptiveSilenceMsActive - sincePartial).coerceIn(200L, 1200L)
+                if (lastPartialMs > 0L && sincePartial < adaptiveSilenceMsActive - 60L) {
+                    val remaining = (adaptiveSilenceMsActive - sincePartial).coerceIn(140L, 800L)
                     mainHandler.postDelayed(this, remaining)
+                    return
+                }
+                val rec = recognizer
+                if (rec != null) {
+                    runCatching { rec.stopListening() }
+                    val fallbackRunnable = Runnable {
+                        if (myToken != sessionToken.get()) return@Runnable
+                        val captured = transcript.trim()
+                        sessionToken.incrementAndGet()
+                        clearTimers()
+                        destroyRecognizerNow()
+                        if (captured.isNotEmpty()) {
+                            onFinal(captured)
+                        } else {
+                            onEnd(false)
+                        }
+                    }
+                    silenceRunnable = fallbackRunnable
+                    mainHandler.postDelayed(fallbackRunnable, 420L)
                     return
                 }
                 val captured = transcript.trim()
@@ -367,10 +417,24 @@ class VoiceSpeechEngine(private val context: Context) {
         }
     }
 
+    private fun destroyRecognizerDeferred() {
+        val current = recognizer
+        recognizer = null
+        if (current != null) {
+            runCatching { current.setRecognitionListener(null) }
+            mainHandler.post {
+                runCatching { current.stopListening() }
+                runCatching { current.cancel() }
+                runCatching { current.destroy() }
+            }
+        }
+    }
+
     private fun destroyRecognizerNow() {
         val current = recognizer
         recognizer = null
         if (current != null) {
+            runCatching { current.setRecognitionListener(null) }
             runCatching { current.stopListening() }
             runCatching { current.cancel() }
             runCatching { current.destroy() }
@@ -388,80 +452,119 @@ class VoiceSpeechEngine(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun startBargeInMonitor(onBargeIn: () -> Unit, onLevel: (Float) -> Unit) {
         stopBargeInMonitor()
+        val myMonitorToken = monitorToken.incrementAndGet()
         monitoring = true
         bargeInArmed = true
         bargeAboveSinceMs = 0L
 
-        monitorThread = Thread {
-            val sampleRate = 16_000
-            val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-            if (minBuf <= 0) return@Thread
-            val bufferSize = maxOf(minBuf, 2048)
-            val record = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize,
-                )
-            }.getOrNull() ?: return@Thread
+        runCatching {
+            monitorExecutor.execute {
+                if (!monitoring || myMonitorToken != monitorToken.get()) return@execute
+                val sampleRate = 16_000
+                val minBuf = runCatching {
+                    AudioRecord.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                    )
+                }.getOrDefault(-1)
+                if (minBuf <= 0 || myMonitorToken != monitorToken.get()) return@execute
+                val bufferSize = maxOf(minBuf, 2048)
+                val record = runCatching {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufferSize,
+                    )
+                }.getOrNull() ?: return@execute
 
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { record.release() }
-                return@Thread
-            }
+                if (record.state != AudioRecord.STATE_INITIALIZED || myMonitorToken != monitorToken.get()) {
+                    runCatching { record.release() }
+                    return@execute
+                }
 
-            val samples = ShortArray(1024)
-            runCatching { record.startRecording() }
-            try {
-                while (monitoring) {
-                    val read = record.read(samples, 0, samples.size)
-                    if (read > 0) {
-                        var sum = 0.0
-                        for (i in 0 until read) {
-                            val norm = samples[i] / 32768.0
-                            sum += norm * norm
-                        }
-                        val rms = sqrt(sum / read)
-                        val level = min(1.0, rms * 5.0).toFloat()
-                        mainHandler.post { onLevel(level) }
+                synchronized(recordLock) {
+                    if (!monitoring || myMonitorToken != monitorToken.get()) {
+                        runCatching { record.release() }
+                        return@execute
+                    }
+                    activeRecord = record
+                }
 
-                        if (bargeInArmed) {
-                            if (level > 0.42f) {
-                                val now = System.currentTimeMillis()
-                                if (bargeAboveSinceMs == 0L) {
-                                    bargeAboveSinceMs = now
-                                } else if (now - bargeAboveSinceMs > 250L) {
-                                    bargeInArmed = false
-                                    bargeAboveSinceMs = 0L
-                                    mainHandler.post { onBargeIn() }
-                                    break
+                val samples = ShortArray(1024)
+                val startedOk = runCatching { record.startRecording() }.isSuccess
+                if (!startedOk) {
+                    synchronized(recordLock) {
+                        if (activeRecord === record) activeRecord = null
+                        runCatching { record.release() }
+                    }
+                    return@execute
+                }
+                var lastUiPostMs = 0L
+                try {
+                    while (monitoring && myMonitorToken == monitorToken.get()) {
+                        val read = runCatching {
+                            record.read(samples, 0, samples.size)
+                        }.getOrDefault(-1)
+                        if (read < 0) break
+                        if (read > 0) {
+                            var sum = 0.0
+                            for (i in 0 until read) {
+                                val norm = samples[i] / 32768.0
+                                sum += norm * norm
+                            }
+                            val rms = sqrt(sum / read)
+                            val level = min(1.0, rms * 5.0).toFloat()
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiPostMs >= 65L) {
+                                lastUiPostMs = now
+                                mainHandler.post {
+                                    if (monitoring && myMonitorToken == monitorToken.get()) {
+                                        onLevel(level)
+                                    }
                                 }
-                            } else {
-                                bargeAboveSinceMs = 0L
+                            }
+
+                            if (bargeInArmed) {
+                                if (level > 0.42f) {
+                                    if (bargeAboveSinceMs == 0L) {
+                                        bargeAboveSinceMs = now
+                                    } else if (now - bargeAboveSinceMs > 250L) {
+                                        bargeInArmed = false
+                                        bargeAboveSinceMs = 0L
+                                        mainHandler.post {
+                                            if (myMonitorToken == monitorToken.get()) {
+                                                onBargeIn()
+                                            }
+                                        }
+                                        break
+                                    }
+                                } else {
+                                    bargeAboveSinceMs = 0L
+                                }
                             }
                         }
                     }
+                } finally {
+                    synchronized(recordLock) {
+                        if (activeRecord === record) activeRecord = null
+                        runCatching { record.stop() }
+                        runCatching { record.release() }
+                    }
                 }
-            } finally {
-                runCatching { record.stop() }
-                runCatching { record.release() }
             }
-        }.apply {
-            isDaemon = true
-            start()
         }
     }
 
     fun stopBargeInMonitor() {
         bargeInArmed = false
         monitoring = false
-        monitorThread = null
+        monitorToken.incrementAndGet()
+        synchronized(recordLock) {
+            runCatching { activeRecord?.stop() }
+        }
     }
 
     private fun clearTimers() {

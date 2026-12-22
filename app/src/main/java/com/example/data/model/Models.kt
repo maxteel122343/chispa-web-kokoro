@@ -7,6 +7,7 @@ import java.util.Locale
 import java.util.TimeZone
 
 const val DEFAULT_TARGET_CODE = "en-GB"
+const val DEFAULT_MY_LANGUAGE_CODE = "en-US"
 
 data class TargetLanguage(
     val code: String,
@@ -41,9 +42,12 @@ val ALL_TARGET_LANGUAGES: List<TargetLanguage> = listOf(
 )
 
 val NATIVE_LANGUAGE_OPTIONS: List<Pair<String, String>> = listOf(
+    "en-US" to "English (US)",
+    "en-GB" to "English (UK)",
     "en" to "English",
     "es" to "Español",
     "fr" to "Français",
+    "pt-BR" to "Português (BR)",
     "pt" to "Português",
     "de" to "Deutsch",
     "it" to "Italiano",
@@ -68,7 +72,14 @@ fun getTargetLanguage(code: String): TargetLanguage =
         ?: ALL_TARGET_LANGUAGES.first { it.code == DEFAULT_TARGET_CODE }
 
 fun getNativeLanguageName(code: String): String =
-    NATIVE_LANGUAGE_OPTIONS.firstOrNull { it.first == code }?.second ?: "English"
+    NATIVE_LANGUAGE_OPTIONS.firstOrNull { it.first.equals(code, ignoreCase = true) }?.second
+        ?: when (code.lowercase()) {
+            "pt-br" -> "Português (BR)"
+            "pt-pt" -> "Português"
+            "en-us" -> "English (US)"
+            "en-gb" -> "English (UK)"
+            else -> "English (US)"
+        }
 
 enum class CefrLevel(val code: String, val label: String, val roastTone: String) {
     A1("A1", "Beginner", "Playful & gentle spark"),
@@ -415,26 +426,57 @@ data class SituationPersonalityConfig(
 data class GlobalTutorPersonality(
     val generalPersonality: String = "",
     val situations: Map<TutorSituationType, SituationPersonalityConfig> = emptyMap(),
+    val useCommunityReactions: Boolean = true,
+    val shareTraitsAnonymously: Boolean = false,
+    val shareTraitsConsentAt: Long = 0L,
     val updatedAt: Long = 0L,
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
 ) {
     fun configFor(type: TutorSituationType): SituationPersonalityConfig =
         situations[type] ?: SituationPersonalityConfig()
 
     fun hasAnyCustomization(): Boolean =
-        generalPersonality.isNotBlank() || situations.values.any { it.enabled && it.hasContent() }
+        generalPersonality.isNotBlank() ||
+            situations.values.any { it.enabled && it.hasContent() } ||
+            useCommunityReactions
+}
+
+@Serializable
+data class AdminFilterConfig(
+    val requireLightEncouragingTone: Boolean = false,
+    val blockHumiliationTerms: Boolean = false,
+    val blockProfanityTerms: Boolean = false,
+    val customBlockedTerms: List<String> = emptyList(),
+    val customAllowedTerms: List<String> = emptyList(),
+    val customFilterNote: String = "",
+    val showAdminIconInSettings: Boolean = false,
+) {
+    fun hasActiveRestrictions(): Boolean =
+        requireLightEncouragingTone ||
+            blockHumiliationTerms ||
+            blockProfanityTerms ||
+            customBlockedTerms.isNotEmpty() ||
+            customAllowedTerms.isNotEmpty() ||
+            customFilterNote.isNotBlank()
 }
 
 data class UserPreferences(
-    val nativeLanguage: String = "en",
+    val nativeLanguage: String = DEFAULT_MY_LANGUAGE_CODE,
+    val explanationLanguage: String = "",
     val roastIntensity: RoastIntensity = RoastIntensity.SPICY,
     val autoSpeakEnabled: Boolean = true,
-    val conversationModeEnabled: Boolean = false,
+    val conversationModeEnabled: Boolean = true,
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
+    val tutorKokoroVoiceId: String = "",
     val onboardingCompleted: Boolean = false,
     val globalPersonality: GlobalTutorPersonality = GlobalTutorPersonality(),
-)
+    val adminFilterConfig: AdminFilterConfig = AdminFilterConfig(),
+) {
+    fun effectiveExplanationLanguageCode(): String =
+        explanationLanguage.trim().ifEmpty { nativeLanguage.trim().ifEmpty { DEFAULT_MY_LANGUAGE_CODE } }
+}
+
 
 data class VoiceInteractionState(
     val phase: VoicePhase = VoicePhase.IDLE,
@@ -466,6 +508,7 @@ data class VoiceInteractionState(
     val waterThreatMode: WaterThreatMode = WaterThreatMode.NONE,
     val recentPropContext: String = "",
     val propCaption: String = "",
+    val micUsesNativeLanguage: Boolean = false,
 )
 
 data class AuthUser(
@@ -490,7 +533,9 @@ enum class AppRoute {
     PROGRESS,
     SETTINGS,
     AUTH,
+    ADMIN,
 }
+
 
 fun formatUtcDate(epochMillis: Long = System.currentTimeMillis()): String {
     val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)

@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,12 +24,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
+
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -99,10 +103,12 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSwitchLanguage: (String) -> Unit,
     onSetNativeLanguage: (String) -> Unit,
+    onSetExplanationLanguage: (String) -> Unit,
     onSetRoastIntensity: (RoastIntensity) -> Unit,
     onSetAutoSpeak: (Boolean) -> Unit,
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
+    onSetTutorKokoroVoiceId: (String) -> Unit,
     onLoadKokoroVoices: () -> Unit,
     onAddMemory: (String, MemoryCategory) -> Unit,
     onDeleteMemory: (Long) -> Unit,
@@ -111,26 +117,65 @@ fun SettingsScreen(
     onSetSituationTone: (TutorSituationType, String) -> Unit,
     onAddSituationItem: (TutorSituationType, PersonalityItemKind, String) -> Unit,
     onRemoveSituationItem: (TutorSituationType, PersonalityItemKind, String) -> Unit,
+    onSetUseCommunityReactions: (Boolean) -> Unit,
+    onSetShareTraitsConsent: (Boolean) -> Unit,
     onOpenAuth: () -> Unit,
     onSignOut: () -> Unit,
     onSyncCloud: () -> Unit,
+    onOpenAdmin: () -> Unit,
+    onRevealAdminIcon: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
 
     var showLanguagePicker by remember { mutableStateOf(false) }
     var showNativeMenu by remember { mutableStateOf(false) }
+    var showExplanationMenu by remember { mutableStateOf(false) }
     var showKokoroMenu by remember { mutableStateOf(false) }
+    var showTutorKokoroMenu by remember { mutableStateOf(false) }
     var showCategoryMenu by remember { mutableStateOf(false) }
     var newMemoryText by remember { mutableStateOf("") }
     var newMemoryCategory by remember { mutableStateOf(MemoryCategory.RECURRING_ERROR) }
+    var footerTapCount by remember { mutableStateOf(0) }
+
 
     val selectedVoiceId = preferences.kokoroVoiceIds[activeLanguage.code]
         ?: KokoroHelpers.recommendedKokoroVoice(activeLanguage.code)
         ?: ""
     val selectedVoiceLabel = remember(selectedVoiceId, kokoroVoices) {
         kokoroVoices.firstOrNull { it.id == selectedVoiceId }?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
-            ?: selectedVoiceId.ifBlank { "Select a Kokoro voice" }
+            ?: selectedVoiceId.ifBlank { "Select a target pronunciation voice" }
     }
+    val resolvedTutorVoiceId = remember(
+        preferences.tutorKokoroVoiceId,
+        preferences.explanationLanguage,
+        preferences.nativeLanguage,
+        kokoroVoices,
+    ) {
+        KokoroHelpers.resolveDefaultTutorVoice(
+            availableVoices = kokoroVoices,
+            explanationLanguageCode = preferences.effectiveExplanationLanguageCode(),
+            savedTutorVoiceId = preferences.tutorKokoroVoiceId,
+        ).orEmpty()
+    }
+    val pmSantaAvailable = remember(kokoroVoices) {
+        kokoroVoices.any { it.id.equals(KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID, ignoreCase = true) }
+    }
+    val selectedTutorVoiceLabel = remember(resolvedTutorVoiceId, kokoroVoices, preferences.tutorKokoroVoiceId, pmSantaAvailable) {
+        when {
+            resolvedTutorVoiceId.isNotBlank() -> {
+                val base = kokoroVoices.firstOrNull { it.id.equals(resolvedTutorVoiceId, ignoreCase = true) }
+                    ?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
+                    ?: resolvedTutorVoiceId
+                if (preferences.tutorKokoroVoiceId.isBlank() && resolvedTutorVoiceId.equals(KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID, ignoreCase = true)) {
+                    "$base · padrão"
+                } else {
+                    base
+                }
+            }
+            else -> "Padrão (pm_santa · PT-BR, se disponível no catálogo)"
+        }
+    }
+
 
     Column(
         modifier = Modifier
@@ -273,7 +318,8 @@ fun SettingsScreen(
                             onClick = { showNativeMenu = true },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_my_language_picker"),
                             shape = RoundedCornerShape(12.dp),
                             color = ChispaCream,
                             border = BorderStroke(1.dp, ChispaBorder),
@@ -283,7 +329,7 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text("Native: ${getNativeLanguageName(preferences.nativeLanguage)}")
+                                Text("My Language: ${getNativeLanguageName(preferences.nativeLanguage)}")
                                 Icon(Icons.Default.ExpandMore, contentDescription = null)
                             }
                         }
@@ -303,6 +349,60 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    val explanationLabel = if (preferences.explanationLanguage.isBlank()) {
+                        "Idioma das explicações: Igual a My Language (${getNativeLanguageName(preferences.nativeLanguage)})"
+                    } else {
+                        "Idioma das explicações: ${getNativeLanguageName(preferences.explanationLanguage)}"
+                    }
+                    Box {
+                        Surface(
+                            onClick = { showExplanationMenu = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_explanation_language_picker"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ChispaCream,
+                            border = BorderStroke(1.dp, ChispaBorder),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(explanationLabel, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                Icon(Icons.Default.ExpandMore, contentDescription = null)
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showExplanationMenu,
+                            onDismissRequest = { showExplanationMenu = false },
+                            modifier = Modifier.background(ChispaSurface),
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Seguir My Language (${getNativeLanguageName(preferences.nativeLanguage)})") },
+                                onClick = {
+                                    onSetExplanationLanguage("")
+                                    showExplanationMenu = false
+                                },
+                            )
+                            NATIVE_LANGUAGE_OPTIONS.forEach { (code, name) ->
+                                DropdownMenuItem(
+                                    text = { Text(name) },
+                                    onClick = {
+                                        onSetExplanationLanguage(code)
+                                        showExplanationMenu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Separado do idioma de estudo (${activeLanguage.code}): trocar o idioma estudado não muda o idioma das explicações.",
+                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                    )
+
 
                     Text("Roast Intensity", style = MaterialTheme.typography.labelLarge)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -384,6 +484,10 @@ fun SettingsScreen(
                     }
 
                     if (preferences.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                        Text(
+                            text = "Pronúncia do idioma de estudo (${activeLanguage.code})",
+                            style = MaterialTheme.typography.labelMedium.copy(color = ChispaInk),
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -397,7 +501,8 @@ fun SettingsScreen(
                                     },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_target_voice_picker"),
                                     shape = RoundedCornerShape(12.dp),
                                     color = ChispaCream,
                                     border = BorderStroke(1.dp, ChispaBorder),
@@ -435,10 +540,66 @@ fun SettingsScreen(
                                 }
                             }
                         }
+
+                        Text(
+                            text = "Voz do tutor (explicações e reações)",
+                            style = MaterialTheme.typography.labelMedium.copy(color = ChispaInk),
+                        )
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                onClick = {
+                                    if (kokoroVoices.isEmpty()) onLoadKokoroVoices()
+                                    showTutorKokoroMenu = true
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_tutor_voice_picker"),
+                                shape = RoundedCornerShape(12.dp),
+                                color = ChispaCream,
+                                border = BorderStroke(1.dp, ChispaBorder),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(selectedTutorVoiceLabel, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                    Icon(Icons.Default.ExpandMore, contentDescription = null)
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showTutorKokoroMenu,
+                                onDismissRequest = { showTutorKokoroMenu = false },
+                                modifier = Modifier.background(ChispaSurface),
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Padrão (pm_santa · PT-BR, se disponível)") },
+                                    onClick = {
+                                        onSetTutorKokoroVoiceId("")
+                                        showTutorKokoroMenu = false
+                                    },
+                                )
+                                kokoroVoices.forEach { voice ->
+                                    DropdownMenuItem(
+                                        text = { Text(KokoroHelpers.formatKokoroVoiceDisplay(voice)) },
+                                        onClick = {
+                                            onSetTutorKokoroVoiceId(voice.id)
+                                            showTutorKokoroMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "A voz do tutor não altera a pronúncia-alvo dos flashcards, frases ou jogos.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                        )
                         if (kokoroVoicesError != null) {
                             InlineErrorBanner(message = kokoroVoicesError, onDismiss = onLoadKokoroVoices)
                         }
                     }
+
                 }
             }
 
@@ -541,11 +702,55 @@ fun SettingsScreen(
                 onSetSituationTone = onSetSituationTone,
                 onAddSituationItem = onAddSituationItem,
                 onRemoveSituationItem = onRemoveSituationItem,
+                onSetUseCommunityReactions = onSetUseCommunityReactions,
+                onSetShareTraitsConsent = onSetShareTraitsConsent,
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Chispa · v1.0.0",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = MonoFontFamily,
+                        color = ChispaInkMuted,
+                    ),
+                    modifier = Modifier
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            footerTapCount += 1
+                            if (footerTapCount >= 7) {
+                                footerTapCount = 0
+                                onRevealAdminIcon()
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 12.dp)
+                        .testTag("settings_version_footer"),
+                )
+                if (preferences.adminFilterConfig.showAdminIconInSettings) {
+                    IconButton(
+                        onClick = onOpenAdmin,
+                        modifier = Modifier.testTag("settings_admin_footer_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AdminPanelSettings,
+                            contentDescription = "Painel admin",
+                            tint = ChispaInkMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
         }
     }
+
 
     if (showLanguagePicker) {
         LanguagePickerDialog(

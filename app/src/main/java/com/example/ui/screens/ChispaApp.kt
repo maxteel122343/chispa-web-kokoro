@@ -30,12 +30,16 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AppRoute
 import com.example.ui.state.ChispaViewModel
@@ -95,6 +99,21 @@ fun ChispaApp(
     val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
     val authError by viewModel.authError.collectAsStateWithLifecycle()
     val authInfo by viewModel.authInfo.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> viewModel.setAppForeground(true)
+                Lifecycle.Event.ON_STOP -> viewModel.setAppForeground(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(statusBanner) {
@@ -216,6 +235,7 @@ fun ChispaApp(
                         onSwitchLanguage = viewModel::switchOrAddLanguage,
                         onCycleRoast = viewModel::cycleRoastIntensity,
                         onToggleConversationMode = viewModel::setConversationModeEnabled,
+                        onToggleMicLanguage = viewModel::toggleMicLanguage,
                         onStartListening = viewModel::startVoiceListening,
                         onFinishListening = viewModel::finishVoiceListeningAndSubmit,
                         onInterruptAndListen = viewModel::interruptAndListen,
@@ -302,10 +322,12 @@ fun ChispaApp(
                         onBack = viewModel::navigateBack,
                         onSwitchLanguage = viewModel::switchOrAddLanguage,
                         onSetNativeLanguage = viewModel::setNativeLanguage,
+                        onSetExplanationLanguage = viewModel::setExplanationLanguage,
                         onSetRoastIntensity = viewModel::setRoastIntensity,
                         onSetAutoSpeak = viewModel::setAutoSpeak,
                         onSetVoiceMode = viewModel::setTtsVoiceMode,
                         onSetKokoroVoiceId = viewModel::setKokoroVoiceId,
+                        onSetTutorKokoroVoiceId = viewModel::setTutorKokoroVoiceId,
                         onLoadKokoroVoices = viewModel::loadKokoroVoices,
                         onAddMemory = viewModel::addMemory,
                         onDeleteMemory = viewModel::deleteMemory,
@@ -314,9 +336,18 @@ fun ChispaApp(
                         onSetSituationTone = viewModel::setSituationTone,
                         onAddSituationItem = viewModel::addSituationItem,
                         onRemoveSituationItem = viewModel::removeSituationItem,
+                        onSetUseCommunityReactions = viewModel::setUseCommunityReactions,
+                        onSetShareTraitsConsent = viewModel::setShareTraitsConsent,
                         onOpenAuth = { viewModel.navigateTo(AppRoute.AUTH) },
                         onSignOut = viewModel::signOut,
                         onSyncCloud = viewModel::syncWithCloud,
+                        onOpenAdmin = { viewModel.navigateTo(AppRoute.ADMIN) },
+                        onRevealAdminIcon = viewModel::revealAdminIconInSettings,
+                    )
+                    AppRoute.ADMIN -> AdminPanelScreen(
+                        config = preferences.adminFilterConfig,
+                        onBack = viewModel::navigateBack,
+                        onUpdateConfig = viewModel::updateAdminFilterConfig,
                     )
                     AppRoute.AUTH -> AuthScreen(
                         authState = authState,
@@ -333,3 +364,4 @@ fun ChispaApp(
         }
     }
 }
+

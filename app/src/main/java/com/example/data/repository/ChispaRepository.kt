@@ -217,8 +217,22 @@ class ChispaRepository(
     suspend fun getRecentMessages(conversationId: Long, limit: Int = 8): List<MessageEntity> =
         db.messageDao().getRecent(conversationId, limit).reversed()
 
-    suspend fun getRecentMemories(limit: Int = 10): List<TutorMemoryEntity> =
+    suspend fun getRecentMemories(limit: Int = 16): List<TutorMemoryEntity> =
         db.tutorMemoryDao().getRecent(limit)
+
+    suspend fun getExpressionMemories(languageCode: String, limit: Int = 12): List<String> {
+        val phrases = db.phrasebookDao().getRecent(languageCode, limit)
+            .map { entry ->
+                if (entry.translation.isNotBlank()) "\"${entry.phrase}\" (${entry.translation})" else "\"${entry.phrase}\""
+            }
+        val cards = db.flashcardDao().getRecent(languageCode, limit)
+            .map { card ->
+                val label = card.word.trim()
+                val hint = card.translation.trim().takeIf { it.isNotEmpty() && !it.equals("Salvo do tutor", ignoreCase = true) }
+                if (hint != null) "\"$label\" ($hint)" else "\"$label\""
+            }
+        return (phrases + cards).distinctBy { it.lowercase() }.take(limit)
+    }
 
     suspend fun persistTutorTurn(
         conversationId: Long?,
@@ -269,8 +283,30 @@ class ChispaRepository(
                 createdAt = now + 1,
             ),
         )
+        autoSaveExpressionMemory(languageCode, reply)
         awardXpAndStreak(languageCode, reply.xpAwarded)
         return convId
+    }
+
+    private suspend fun autoSaveExpressionMemory(languageCode: String, reply: TutorReply) {
+        val suggested = reply.suggestedPhrase.trim().take(96)
+        if (suggested.length < 3) return
+        val wrong = reply.wrongPhrase.trim().take(64)
+        val memoryText = if (wrong.isNotEmpty() && !wrong.equals(suggested, ignoreCase = true)) {
+            "Expressão: \"$wrong\" -> \"$suggested\""
+        } else {
+            "Expressão: \"$suggested\""
+        }
+        val category = if (wrong.isNotEmpty()) MemoryCategory.RECURRING_ERROR else MemoryCategory.PROGRESS
+        if (db.tutorMemoryDao().countByContent(memoryText) == 0) {
+            db.tutorMemoryDao().insert(
+                TutorMemoryEntity(
+                    content = memoryText,
+                    category = category.name,
+                    studyLanguageCode = languageCode,
+                ),
+            )
+        }
     }
 
     suspend fun createNewChat(languageCode: String): Long {

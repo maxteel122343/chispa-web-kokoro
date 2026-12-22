@@ -123,6 +123,28 @@ private data class SparkSeed(
     val swirl: Float,
 )
 
+private val EMBER_OFFSETS = listOf(
+    Triple(-0.76f, 0.00f, 3.8f),
+    Triple(0.72f, 0.20f, 3.2f),
+    Triple(-0.46f, 0.42f, 2.8f),
+    Triple(0.48f, 0.62f, 3.6f),
+    Triple(0.14f, 0.35f, 2.4f),
+    Triple(-0.22f, 0.78f, 2.6f),
+    Triple(0.60f, 0.86f, 2.2f),
+    Triple(-0.62f, 0.55f, 2.9f),
+)
+
+private class FlamePathScratch {
+    val leftWisp = Path()
+    val rightWisp = Path()
+    val outer = Path()
+    val mid = Path()
+    val eye = Path()
+    val brow = Path()
+    val tear = Path()
+    val mouth = Path()
+}
+
 @Composable
 fun ExpressiveFlameMascot(
     phase: VoicePhase,
@@ -257,6 +279,7 @@ fun ExpressiveFlameMascot(
     )
 
     val isBlinking = blinkCycle > 0.94f
+    val pathScratch = remember { FlamePathScratch() }
     val description = when (phase) {
         VoicePhase.IDLE -> "Tocar no fogo para começar a falar"
         VoicePhase.LISTENING -> "Ouvindo sua voz. Tocar no fogo para enviar"
@@ -399,6 +422,7 @@ fun ExpressiveFlameMascot(
             if (smoothEnergy > 0.55f) {
                 val wispAlpha = ((smoothEnergy - 0.50f) * 0.65f).coerceIn(0f, 0.55f)
                 val leftWisp = buildFlamePath(
+                    target = pathScratch.leftWisp,
                     cx = bodyCx - outerHalfW * 0.52f,
                     bottomY = outerBottom - h * 0.05f,
                     topY = outerTop + h * 0.22f - smoothAudio * h * 0.04f,
@@ -409,6 +433,7 @@ fun ExpressiveFlameMascot(
                     droopy = effectiveMood == FlameMood.SAD,
                 )
                 val rightWisp = buildFlamePath(
+                    target = pathScratch.rightWisp,
                     cx = bodyCx + outerHalfW * 0.52f,
                     bottomY = outerBottom - h * 0.06f,
                     topY = outerTop + h * 0.26f - smoothAudio * h * 0.04f,
@@ -424,6 +449,7 @@ fun ExpressiveFlameMascot(
 
             // Main outer flame silhouette
             val outerPath = buildFlamePath(
+                target = pathScratch.outer,
                 cx = bodyCx,
                 bottomY = outerBottom,
                 topY = outerTop,
@@ -444,6 +470,7 @@ fun ExpressiveFlameMascot(
 
             // Mid glowing body
             val midPath = buildFlamePath(
+                target = pathScratch.mid,
                 cx = bodyCx,
                 bottomY = outerBottom - h * 0.02f,
                 topY = outerTop + h * 0.14f * scale,
@@ -531,6 +558,7 @@ fun ExpressiveFlameMascot(
 
             // 7. Expressive face inside the flame
             drawFlameFace(
+                scratch = pathScratch,
                 cx = bodyCx + anxiousTremor,
                 faceCy = coreCy + h * 0.015f,
                 faceW = outerHalfW * 1.15f,
@@ -553,6 +581,7 @@ fun ExpressiveFlameMascot(
 }
 
 private fun buildFlamePath(
+    target: Path,
     cx: Float,
     bottomY: Float,
     topY: Float,
@@ -565,7 +594,8 @@ private fun buildFlamePath(
     val h = bottomY - topY
     val sideLick = if (spiky) halfWidth * 0.28f else halfWidth * 0.07f
     val tipX = cx + sway + (if (droopy) halfWidth * 0.28f else 0f)
-    return Path().apply {
+    return target.apply {
+        reset()
         moveTo(cx, bottomY)
         cubicTo(
             cx - halfWidth * 1.06f, bottomY - h * 0.04f,
@@ -600,25 +630,16 @@ private fun DrawScope.drawAmbientEmbers(
     vitality: Float,
     mood: FlameMood,
 ) {
-    val allOffsets = listOf(
-        Triple(-0.76f, 0.00f, 3.8f),
-        Triple(0.72f, 0.20f, 3.2f),
-        Triple(-0.46f, 0.42f, 2.8f),
-        Triple(0.48f, 0.62f, 3.6f),
-        Triple(0.14f, 0.35f, 2.4f),
-        Triple(-0.22f, 0.78f, 2.6f),
-        Triple(0.60f, 0.86f, 2.2f),
-        Triple(-0.62f, 0.55f, 2.9f),
-    )
     // Fewer sparks when discouraged/dying, full campfire sparkle when energized
     val activeCount = when {
         vitality < 0.48f || mood == FlameMood.SAD -> 2
         vitality < 0.78f -> 4
         vitality < 1.08f -> 6
-        else -> allOffsets.size
+        else -> EMBER_OFFSETS.size
     }
     val alphaScale = (vitality * 0.8f).coerceIn(0.22f, 0.95f)
-    allOffsets.take(activeCount).forEach { (xNorm, startOffset, dotSize) ->
+    for (i in 0 until activeCount) {
+        val (xNorm, startOffset, dotSize) = EMBER_OFFSETS[i]
         val t = (phase + startOffset) % 1f
         val ex = cx + xNorm * radius + sin((t * 2f * PI + startOffset * 6f).toDouble()).toFloat() * 14f
         val ey = cy - radius * 0.08f - t * radius * 1.15f
@@ -630,6 +651,7 @@ private fun DrawScope.drawAmbientEmbers(
 }
 
 private fun DrawScope.drawFlameFace(
+    scratch: FlamePathScratch,
     cx: Float,
     faceCy: Float,
     faceW: Float,
@@ -697,8 +719,10 @@ private fun DrawScope.drawFlameFace(
     when {
         mood == FlameMood.HAPPY && !woodHoverActive && !showAnxiousFuelLook -> {
             val arcStroke = Stroke(width = (faceW * 0.075f).coerceAtLeast(3.5f), cap = StrokeCap.Round)
-            listOf(cx - eyeOffsetX, cx + eyeOffsetX).forEach { ex ->
-                val arcPath = Path().apply {
+            for (side in 0..1) {
+                val ex = if (side == 0) cx - eyeOffsetX else cx + eyeOffsetX
+                val arcPath = scratch.eye.apply {
+                    reset()
                     moveTo(ex - eyeW * 0.58f, eyeY + eyeW * 0.16f)
                     quadraticTo(ex, eyeY - eyeW * 0.50f, ex + eyeW * 0.58f, eyeY + eyeW * 0.16f)
                 }
@@ -709,7 +733,8 @@ private fun DrawScope.drawFlameFace(
         mood == FlameMood.DISGUST && !showAnxiousFuelLook -> {
             val strokeW = (faceW * 0.07f).coerceAtLeast(3.5f)
             val leftEx = cx - eyeOffsetX
-            val squint = Path().apply {
+            val squint = scratch.eye.apply {
+                reset()
                 moveTo(leftEx - eyeW * 0.55f, eyeY - eyeW * 0.25f)
                 lineTo(leftEx + eyeW * 0.42f, eyeY + eyeW * 0.02f)
                 lineTo(leftEx - eyeW * 0.55f, eyeY + eyeW * 0.28f)
@@ -744,7 +769,8 @@ private fun DrawScope.drawFlameFace(
         }
 
         else -> {
-            listOf(cx - eyeOffsetX, cx + eyeOffsetX).forEach { ex ->
+            for (side in 0..1) {
+                val ex = if (side == 0) cx - eyeOffsetX else cx + eyeOffsetX
                 drawRoundRect(
                     color = ink,
                     topLeft = Offset(ex - eyeW / 2f + lookX, eyeY - eyeH / 2f + lookY),
@@ -800,7 +826,8 @@ private fun DrawScope.drawFlameFace(
                     if (fuelLevel < 0.34f || waterThreatMode == WaterThreatMode.SCARED) {
                         val dropX = cx + eyeOffsetX + eyeW * 0.72f
                         val dropY = eyeY - eyeH * 0.25f
-                        val drop = Path().apply {
+                        val drop = scratch.tear.apply {
+                            reset()
                             moveTo(dropX, dropY - faceW * 0.09f)
                             quadraticTo(dropX + faceW * 0.06f, dropY + faceW * 0.04f, dropX, dropY + faceW * 0.07f)
                             quadraticTo(dropX - faceW * 0.06f, dropY + faceW * 0.04f, dropX, dropY - faceW * 0.09f)
@@ -818,7 +845,8 @@ private fun DrawScope.drawFlameFace(
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
-                    val raisedArc = Path().apply {
+                    val raisedArc = scratch.brow.apply {
+                        reset()
                         moveTo(cx + eyeOffsetX - eyeW * 0.50f, eyeY - eyeH * 0.76f)
                         quadraticTo(cx + eyeOffsetX, eyeY - eyeH * 1.12f, cx + eyeOffsetX + eyeW * 0.58f, eyeY - eyeH * 0.72f)
                     }
@@ -873,7 +901,8 @@ private fun DrawScope.drawFlameFace(
                     val tearX = cx - eyeOffsetX - eyeW * 0.24f
                     val tearY = eyeY + eyeH * 0.62f + tearSlide * faceW * 0.20f
                     val tearAlpha = (1f - tearSlide * 0.85f).coerceIn(0.15f, 0.95f)
-                    val tear = Path().apply {
+                    val tear = scratch.tear.apply {
+                        reset()
                         moveTo(tearX, tearY - faceW * 0.08f)
                         quadraticTo(tearX + faceW * 0.055f, tearY + faceW * 0.04f, tearX, tearY + faceW * 0.065f)
                         quadraticTo(tearX - faceW * 0.055f, tearY + faceW * 0.04f, tearX, tearY - faceW * 0.08f)
@@ -895,7 +924,8 @@ private fun DrawScope.drawFlameFace(
     when {
         showAnxiousFuelLook -> {
             // Worried small anxious "o" mouth while peeking down at dying fuel
-            val wobble = Path().apply {
+            val wobble = scratch.mouth.apply {
+                reset()
                 moveTo(cx - mouthW * 0.36f, mouthY + faceW * 0.04f)
                 quadraticTo(cx - mouthW * 0.16f, mouthY - faceW * 0.05f, cx, mouthY + faceW * 0.03f)
                 quadraticTo(cx + mouthW * 0.16f, mouthY + faceW * 0.10f, cx + mouthW * 0.36f, mouthY + faceW * 0.02f)
@@ -917,7 +947,8 @@ private fun DrawScope.drawFlameFace(
             )
         }
         mood == FlameMood.HAPPY -> {
-            val grin = Path().apply {
+            val grin = scratch.mouth.apply {
+                reset()
                 moveTo(cx - mouthW * 0.62f, mouthY - faceW * 0.03f)
                 quadraticTo(cx, mouthY + faceW * 0.30f, cx + mouthW * 0.62f, mouthY - faceW * 0.03f)
                 close()
@@ -932,13 +963,15 @@ private fun DrawScope.drawFlameFace(
         mood == FlameMood.ANGRY -> {
             // Cheeky, confident smirk-laugh when fierce/high-energy (like playfully roasting the learner!)
             if (flameEnergy >= 0.92f) {
-                val smirk = Path().apply {
+                val smirk = scratch.mouth.apply {
+                    reset()
                     moveTo(cx - mouthW * 0.48f, mouthY + faceW * 0.06f)
                     quadraticTo(cx + mouthW * 0.08f, mouthY + faceW * 0.14f, cx + mouthW * 0.54f, mouthY - faceW * 0.10f)
                 }
                 drawPath(smirk, color = ink, style = mouthStroke)
             } else {
-                val scowl = Path().apply {
+                val scowl = scratch.mouth.apply {
+                    reset()
                     moveTo(cx - mouthW * 0.48f, mouthY + faceW * 0.08f)
                     quadraticTo(cx, mouthY - faceW * 0.14f, cx + mouthW * 0.48f, mouthY + faceW * 0.08f)
                 }
@@ -946,7 +979,8 @@ private fun DrawScope.drawFlameFace(
             }
         }
         mood == FlameMood.SAD -> {
-            val frown = Path().apply {
+            val frown = scratch.mouth.apply {
+                reset()
                 moveTo(cx - mouthW * 0.44f, mouthY + faceW * 0.11f)
                 quadraticTo(cx, mouthY - faceW * 0.12f, cx + mouthW * 0.44f, mouthY + faceW * 0.11f)
             }
@@ -955,13 +989,15 @@ private fun DrawScope.drawFlameFace(
         mood == FlameMood.CUTE -> {
             // Adorable tiny cat-smile (ω) or pleading little mouth under water threat
             if (waterThreatMode == WaterThreatMode.SCARED) {
-                val plead = Path().apply {
+                val plead = scratch.mouth.apply {
+                    reset()
                     moveTo(cx - mouthW * 0.32f, mouthY + faceW * 0.07f)
                     quadraticTo(cx, mouthY - faceW * 0.07f, cx + mouthW * 0.32f, mouthY + faceW * 0.07f)
                 }
                 drawPath(plead, color = ink, style = mouthStroke)
             } else {
-                val catSmile = Path().apply {
+                val catSmile = scratch.mouth.apply {
+                    reset()
                     moveTo(cx - mouthW * 0.42f, mouthY - faceW * 0.01f)
                     quadraticTo(cx - mouthW * 0.20f, mouthY + faceW * 0.16f, cx, mouthY + faceW * 0.02f)
                     quadraticTo(cx + mouthW * 0.20f, mouthY + faceW * 0.16f, cx + mouthW * 0.42f, mouthY - faceW * 0.01f)
@@ -979,7 +1015,8 @@ private fun DrawScope.drawFlameFace(
             )
         }
         mood == FlameMood.DISGUST -> {
-            val grimace = Path().apply {
+            val grimace = scratch.mouth.apply {
+                reset()
                 moveTo(cx - mouthW * 0.56f, mouthY + faceW * 0.04f)
                 quadraticTo(cx - mouthW * 0.28f, mouthY - faceW * 0.12f, cx, mouthY + faceW * 0.02f)
                 quadraticTo(cx + mouthW * 0.28f, mouthY + faceW * 0.16f, cx + mouthW * 0.56f, mouthY - faceW * 0.04f)
@@ -994,7 +1031,8 @@ private fun DrawScope.drawFlameFace(
             )
         }
         else -> {
-            val smile = Path().apply {
+            val smile = scratch.mouth.apply {
+                reset()
                 moveTo(cx - mouthW * 0.42f, mouthY - faceW * 0.02f)
                 quadraticTo(cx, mouthY + faceW * 0.15f, cx + mouthW * 0.42f, mouthY - faceW * 0.02f)
             }

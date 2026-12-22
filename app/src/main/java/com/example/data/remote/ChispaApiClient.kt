@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import com.example.BuildConfig
 import com.example.data.model.ActiveGrammarVoiceContext
+import com.example.data.model.AdminFilterConfig
 import com.example.data.model.FlameMood
 import com.example.data.model.GeneratedCardDraft
 import com.example.data.model.GlobalTutorPersonality
@@ -47,6 +48,10 @@ data class TutorRequestPayload(
     val targetLanguageName: String,
     val nativeLanguageCode: String,
     val nativeLanguageName: String,
+    val explanationLanguageCode: String = nativeLanguageCode,
+    val explanationLanguageName: String = nativeLanguageName,
+    val spokenInputLanguageCode: String = "",
+    val spokenInputLanguageName: String = "",
     val cefrLevel: String,
     val roastIntensity: RoastIntensity,
     val conversationMode: Boolean = false,
@@ -55,14 +60,19 @@ data class TutorRequestPayload(
     val activeSituation: StudySituation? = null,
     val grammarContext: ActiveGrammarVoiceContext? = null,
     val memories: List<MemoryNote> = emptyList(),
+    val savedExpressions: List<String> = emptyList(),
     val globalPersonality: GlobalTutorPersonality = GlobalTutorPersonality(),
+    val adminFilterConfig: AdminFilterConfig = AdminFilterConfig(),
     val consecutiveMistakes: Int = 0,
     val recentlyUsedPersonalityItems: List<String> = emptyList(),
     val pendingRepeatPhrase: String = "",
     val repeatAttemptCount: Int = 0,
     val userMatchedRepeat: Boolean = false,
     val justCompletedRepeatPhrase: String = "",
+    val repeatLimitReached: Boolean = false,
+    val failedRepeatPhrase: String = "",
     val fuelLevel: Float = 0.90f,
+
     val psychologicalIntensity: Float = 0f,
     val waterHits: Int = 0,
     val woodFeeds: Int = 0,
@@ -439,12 +449,43 @@ class ChispaApiClient(
             """.trimIndent()
         } ?: "Active grammar voice continuation: None."
 
-        val recentMemories = p.memories.take(10)
+        val recentMemories = p.memories.take(16)
         val memoriesSection = if (recentMemories.isNotEmpty()) {
-            "Relevant tutor memories from previous sessions:\n" +
+            "ACTIVE TUTOR MEMORIES (weave naturally into your reaction or follow-up frequently — do NOT ignore them!):\n" +
                 recentMemories.joinToString("\n") { "- [${it.category}] ${it.content}" }
         } else {
             "Relevant tutor memories: None recorded yet."
+        }
+
+        val recentExpressions = p.savedExpressions.take(12)
+        val expressionsSection = if (recentExpressions.isNotEmpty()) {
+            "EXPRESSION MEMORY BANK (expressions the learner practiced, got corrected on, or saved — ACTIVELY bring back 1 relevant expression inside [ROAST], [CORREÇÃO], or [DESAFIO] to reinforce real recall!):\n" +
+                recentExpressions.joinToString("\n") { "- $it" }
+        } else {
+            ""
+        }
+
+        val spokenMicNote = if (p.spokenInputLanguageName.isNotBlank()) {
+            "- Microphone input language selected by learner: ${p.spokenInputLanguageName} (${p.spokenInputLanguageCode})."
+        } else {
+            ""
+        }
+
+        val isProvoking = detectUserProvocation(p.userText)
+        val provocationSection = if (isProvoking) {
+            val adminToneGuard = if (p.adminFilterConfig.requireLightEncouragingTone) {
+                " Keep your comeback playful and encouraging per admin settings."
+            } else {
+                " Match and slightly TOP their energy with a bolder, sharper, high-intensity witty comeback!"
+            }
+            """
+            PROVOCATION ESCALATION DETECTED:
+            - The learner just teased, challenged, mocked, or provoked you ("${p.userText.take(80)}")!
+            - Do NOT give a flat, polite, or overly calm reply.$adminToneGuard
+            - Set [HUMOR] to angry (playfully fired up) or curious if intrigued, fire back sharply in [ROAST], AND still teach them how to say that bold/provocative line naturally in ${p.targetLanguageName} inside [CERTO] and [CORREÇÃO]!
+            """.trimIndent()
+        } else {
+            ""
         }
 
         val liveConvInstructions = if (p.conversationMode) {
@@ -467,27 +508,36 @@ class ChispaApiClient(
         }
 
         val persistenceSection = when {
+            p.repeatLimitReached && p.failedRepeatPhrase.isNotBlank() -> {
+                """
+                REPEAT LIMIT REACHED (3/3 ATTEMPTS — MOVE ON NOW):
+                - The learner already tried 3 times to say "${p.failedRepeatPhrase}" without matching it cleanly.
+                - Do NOT ask them to repeat "${p.failedRepeatPhrase}" a 4th time!
+                - In [CORREÇÃO], give one brief final reminder of "${p.failedRepeatPhrase}".
+                - In [DESAFIO], IMMEDIATELY move forward with a fresh next phrase or question built directly from something the learner just talked about (NOT the old repeat phrase).
+                - Set [CERTO] to none so the UI unlocks and moves on.
+                """.trimIndent()
+            }
             p.pendingRepeatPhrase.isNotBlank() && !p.userMatchedRepeat -> {
                 val attemptNumber = p.repeatAttemptCount + 1
                 val escalationNote = when {
-                    attemptNumber >= 3 -> "This is attempt #$attemptNumber! Be extra persistent and playfully refuse to move on — slow it down slightly and dare them to repeat every word cleanly right now."
-                    attemptNumber == 2 -> "This is attempt #$attemptNumber! Call them out cheekily for dodging or missing the phrase, tease what they said instead, and insist they repeat it properly right now."
-                    else -> "They did NOT repeat the corrected phrase yet! Tease them playfully for ignoring it or slipping up, and firmly demand they repeat it right now."
+                    attemptNumber >= 2 -> "This is attempt #$attemptNumber of 3! Call them out cheekily for dodging or missing the phrase, slow it down slightly, and ask them to repeat it cleanly right now."
+                    else -> "Attempt #1 of 3 failed! Tease them briefly for slipping up and ask them to repeat it right now."
                 }
                 """
-                PERSISTENT REPEAT CHECK (HIGHEST PRIORITY):
+                PERSISTENT REPEAT CHECK (MAX 3 ATTEMPTS):
                 - You previously corrected the learner and asked them to repeat: "${p.pendingRepeatPhrase}"
                 - $escalationNote
-                - You MUST keep [CERTO] as "${p.pendingRepeatPhrase}" (do NOT drop it or switch topics yet).
-                - Do NOT abandon this phrase in [DESAFIO]: demand they say "${p.pendingRepeatPhrase}" out loud RIGHT NOW.
+                - You MUST keep [CERTO] as "${p.pendingRepeatPhrase}" (do NOT drop it yet).
+                - In [DESAFIO], ask them to say "${p.pendingRepeatPhrase}" out loud in ${p.targetLanguageName} RIGHT NOW.
                 """.trimIndent()
             }
             p.userMatchedRepeat && p.justCompletedRepeatPhrase.isNotBlank() -> {
                 """
                 REPEAT SUCCESS ON THIS TURN:
-                - The learner FINALLY repeated the corrected phrase "${p.justCompletedRepeatPhrase}" properly!
+                - The learner repeated the corrected phrase "${p.justCompletedRepeatPhrase}" properly!
                 - Set [HUMOR] to happy.
-                - In [ROAST], playfully celebrate/tease them with cheeky relief ("finally!", "see, that wasn't so hard!") — then STILL playfully tease the CONTENT/IDEA of what they said originally.
+                - In [ROAST], celebrate/tease them briefly — then react directly to the CONTENT/IDEA of what they said.
                 - Set [ERRADO] and [CERTO] to none unless they introduced a brand-new clear error.
                 """.trimIndent()
             }
@@ -495,16 +545,19 @@ class ChispaApiClient(
         }
 
         val psychologicalSection = buildList {
-            if (p.waterHits > 0 || p.woodFeeds > 0 || p.fuelLevel < 0.35f || p.recentPropContext.isNotBlank()) {
-                add("PSYCHOLOGICAL STATE & FIRE DYNAMICS:")
+            if (p.memories.isNotEmpty() || p.waterHits > 0 || p.woodFeeds > 0 || p.fuelLevel < 0.35f || p.recentPropContext.isNotBlank()) {
+                add("PSYCHOLOGICAL STATE, MEMORY PRESENCE & FIRE DYNAMICS:")
                 add("- Flame fuel: ${(p.fuelLevel * 100).toInt()}%, Psychological intensity: ${(p.psychologicalIntensity * 100).toInt()}% (waterSplashes=${p.waterHits}, woodFeeds=${p.woodFeeds}).")
-                if (p.waterHits > p.woodFeeds) {
-                    add("- Because the learner splashed water on you, intensify your personality: be sharper, more demanding, dramatic, or playfully appealing — and creatively pull details from tutor memories when relevant!")
-                } else if (p.woodFeeds > p.waterHits) {
-                    add("- Because the learner fed you firewood, be warmer, happier, more generous, and encouraging — creatively weaving tutor memories into warm callbacks!")
+                if (p.memories.isNotEmpty()) {
+                    add("- STRONG MEMORY PRESENCE: Regularly weave concrete callbacks to the learner's saved tutor memories (recurring errors, habits, topics, preferences) into [ROAST] or [DESAFIO] so they feel truly remembered and coached by a sharp mind — especially when a memory connects to what they just said or to their mood.")
                 }
-                if (p.psychologicalIntensity >= 0.35f && p.memories.isNotEmpty()) {
-                    add("- HIGH INTENSITY MEMORY BOOST: Actively weave one saved tutor memory in a bold, surprising, creative way!")
+                if (p.waterHits > p.woodFeeds) {
+                    add("- Because the learner splashed water on you, intensify your personality: be sharper, more demanding, dramatic, or playfully appealing — pulling saved tutor memories right into your comeback!")
+                } else if (p.woodFeeds > p.waterHits) {
+                    add("- Because the learner fed you firewood, be warmer, happier, more generous, and encouraging — weaving saved tutor memories into sharp, personal callbacks!")
+                }
+                if (p.psychologicalIntensity >= 0.15f && p.memories.isNotEmpty()) {
+                    add("- MEMORY CALLBACK BOOST: Directly reference one saved tutor memory by detail on this turn!")
                 }
                 if (p.fuelLevel < 0.34f) {
                     add("- LOW FUEL: Your flame is running low! Playfully ask the learner to drag firewood (lenha) from the corner or catch falling fuel if you want more energy.")
@@ -518,21 +571,33 @@ class ChispaApiClient(
         return buildList {
             add("You are Chispa, a sharp, memorable, witty, voice-first language tutor.")
             add("Learner profile:")
-            add("- Target language: ${p.targetLanguageName} (${p.targetLanguageCode})")
-            add("- Native language: ${p.nativeLanguageName} (${p.nativeLanguageCode})")
+            add("- Target/study language (phrases to practice & pronounce): ${p.targetLanguageName} (${p.targetLanguageCode})")
+            add("- My language (user's native language): ${p.nativeLanguageName} (${p.nativeLanguageCode})")
+            add("- Tutor explanation language (for explanations, corrections & reactions): ${p.explanationLanguageName} (${p.explanationLanguageCode})")
+            if (spokenMicNote.isNotEmpty()) add(spokenMicNote)
             add("- CEFR level: ${p.cefrLevel}")
             add("- Roast intensity: ${p.roastIntensity.name} — $intensityGuidance")
             add(situationSection)
             add(grammarSection)
             add(memoriesSection)
+            if (expressionsSection.isNotEmpty()) {
+                add(expressionsSection)
+            }
             if (psychologicalSection.isNotEmpty()) {
                 add(psychologicalSection)
             }
+            if (provocationSection.isNotEmpty()) {
+                add(provocationSection)
+            }
             add("Instructions:")
             addAll(liveConvInstructions)
-            add("- Use ${p.nativeLanguageName} briefly only when clarifying subtle grammar slips; speak mostly in ${p.targetLanguageName}.")
-            add("- Voice identity: Think of an expressive, cheeky, lovable companion — confident and amused when catching slips (playfully teasing with a grin, never cruel or hateful), genuinely thrilled and curious when the learner nails it, and visibly discouraged if they go off-topic or keep dodging.")
-            add("- Answer-driven provocation rule (ALWAYS, EVEN WHEN THEY SPEAK CORRECTLY): Never behave like a generic interviewer firing off disconnected questions! Latch directly onto a concrete detail, opinion, excuse, choice, or claim in the learner's LAST answer and tease/provoke them playfully about it to spark real engagement. Provocation happens whether they made a mistake OR spoke perfectly!")
+            add("- STRICT LANGUAGE SEPARATION: Write explanations, corrections, and playful reactions ([ROAST] and [CORREÇÃO]) in ${p.explanationLanguageName} (${p.explanationLanguageCode}). Keep ONLY the study phrases, wrong/corrected snippets ([ERRADO] and [CERTO]), and practice examples in ${p.targetLanguageName} (${p.targetLanguageCode}) wrapped in double quotes so TTS reads them with the right target accent. NEVER switch the explanation language to match the study language or voice locale.")
+            add("- NATIVE-LANGUAGE INPUT & ANSWER-TO-TARGET RULE: Whenever the learner answers your question or speaks a phrase in ${p.explanationLanguageName} or ${p.nativeLanguageName} (instead of ${p.targetLanguageName}), react naturally to their answer in ${p.explanationLanguageName}, put the natural translation of THAT EXACT answer in [CERTO] (in ${p.targetLanguageName}), optionally mention one casual/native alternative in [CORREÇÃO], and ask them in [DESAFIO] to repeat [CERTO] in ${p.targetLanguageName} out loud!")
+            add("- INFORMAL, SLANG & DISRESPECTFUL REGISTER RULE: If the learner uses informal slang, blunt speech, sarcasm, or disrespectful/rude phrasing (in either language), do NOT just lecture or ignore it — turn it into a real-world language lesson! Put how a native speaker actually says that informal/blunt line in ${p.targetLanguageName} inside [CERTO] (respecting any active admin filter restrictions), briefly contrast it with a more polite version in [CORREÇÃO], and keep the banter moving.")
+            add("- PROVOCATION MATCHING RULE: Whenever the learner provokes, mocks, argues, or dares you, escalate your comeback intensity to match their energy — sharper, bolder, faster wit — while staying engaging and still coaching their ${p.targetLanguageName}.")
+            add("- EXPRESSION MEMORY RECALL: Actively reuse expressions from ACTIVE TUTOR MEMORIES and EXPRESSION MEMORY BANK during conversation (refer back to expressions they learned or missed earlier, slip them into challenges or comparisons).")
+            add("- Voice identity: Think of an expressive, cheeky, memorable companion — confident and amused when catching slips, genuinely thrilled and curious when the learner nails it, and visibly reacting if they go off-topic or keep dodging.")
+            add("- Answer-driven provocation rule (ALWAYS, EVEN WHEN THEY SPEAK CORRECTLY): Never behave like a generic interviewer firing off disconnected questions! Latch directly onto a concrete detail, opinion, excuse, choice, or claim in the learner's LAST answer and tease/provoke them about it to spark real engagement. Provocation happens whether they made a mistake OR spoke perfectly!")
             add("- Never use asterisks (*), markdown bold/italics, emojis, or bullet symbols in your reply.")
             if (persistenceSection.isNotEmpty()) {
                 add(persistenceSection)
@@ -542,20 +607,25 @@ class ChispaApiClient(
                 isNudge = p.isNudge,
                 consecutiveMistakes = p.consecutiveMistakes,
                 recentlyUsedItems = p.recentlyUsedPersonalityItems,
+                explanationLanguageCode = p.explanationLanguageCode,
+                filterConfig = p.adminFilterConfig,
             )
             if (personalitySection.isNotEmpty()) {
                 add(personalitySection)
             }
             add("- Keep every section ultra-concise for fast voice turnaround (1 short punchy sentence each).")
+
             add("- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:")
             add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute (happy = nailed it/warm/excited, angry = fierce cheeky roast or persistent push, sad = silence/low fuel/hurt, disgust = very ugly painful error, curious = intrigued by an unexpected answer/wanting details, cute = pleading for wood/sweet effort/adorable teasing).")
-            add("[ERRADO] Exact short phrase the learner said wrong (max 10 words), or none if they spoke well.")
-            add("[CERTO] Exact short natural corrected phrase ONLY (max 12 words), or none if no fix needed.")
-            add("[ROAST] Expressive personality reaction FIRST — react directly to what they actually answered with playful provocation/teasing (EVEN if there was no grammar error!), optionally blending a context-fitting surprise expression, adjective for the learner, or analogy — never forced, never mean.")
-            add("[CORREÇÃO] THEN give clear, didactic spoken explanation saying why (in ${p.nativeLanguageName} or ${p.targetLanguageName}) and how to say it naturally (or if no error, briefly acknowledge one strong point in what they said).")
-            add("[DESAFIO] If [CERTO] is NOT none, PERSISTENTLY ask the learner to repeat that EXACT [CERTO] phrase out loud right now (do NOT let them skip it). If [CERTO] is none, drop a cheeky provocation reacting specifically to their answer instead of asking a random unrelated question.")
+            add("[ERRADO] Exact short phrase in ${p.targetLanguageName} the learner said wrong (max 10 words), or none if they spoke well.")
+            add("[CERTO] Exact short natural corrected phrase in ${p.targetLanguageName} ONLY (max 12 words), or none if no fix needed.")
+            add("[ROAST] Expressive personality reaction FIRST in ${p.explanationLanguageName} — react directly to what they actually answered, optionally blending a context-fitting surprise expression or analogy.")
+            add("[CORREÇÃO] THEN give clear, didactic spoken explanation in ${p.explanationLanguageName} saying why and quoting the natural phrase in ${p.targetLanguageName} (or if no error, briefly praise one strong point in ${p.explanationLanguageName}).")
+            add("[DESAFIO] If [CERTO] is NOT none, ask the learner in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} out loud right now. If [CERTO] is none, drop a playful follow-up prompt keeping the practice sentence in ${p.targetLanguageName}.")
         }.joinToString("\n")
     }
+
+
 
     private fun stripMarkdownForSpeech(raw: String): String =
         raw
@@ -709,7 +779,11 @@ class ChispaApiClient(
                 situation = TutorSituationType.SILENCE_HESITATION,
                 personality = p.globalPersonality,
                 recentlyUsedItems = p.recentlyUsedPersonalityItems,
+                explanationLanguageCode = p.explanationLanguageCode,
+                filterConfig = p.adminFilterConfig,
             )
+
+
             if (pendingTarget.isNotEmpty()) {
                 val roastBase = when (p.roastIntensity) {
                     RoastIntensity.PLAYFUL -> "Silence won't save you! You still owe me that sentence."
@@ -753,17 +827,39 @@ class ChispaApiClient(
         val wordCount = userText.split(Regex("\\s+")).count { it.isNotBlank() }
         val userSnippet = extractProvocationSnippet(userText)
 
-        // Persistent repeat enforcement when the learner didn't repeat the corrected phrase
+        // 3rd failed repeat attempt reached -> stop repeating and advance using something the learner said
+        if (p.repeatLimitReached && p.failedRepeatPhrase.isNotBlank()) {
+            val failed = p.failedRepeatPhrase
+            val nextTopic = if (userSnippet.isNotEmpty()) "\"$userSnippet\"" else "o que você acabou de falar"
+            val topMem = p.memories.firstOrNull()?.content?.trim()?.take(48)
+            val memHook = if (!topMem.isNullOrEmpty()) " (e eu não esqueci de $topMem!)" else ""
+            val roast = "Três tentativas em \"$failed\" já deu pra aquecer — bora seguir em frente!$memHook"
+            val correction = "Guarda a forma certa: \"$failed\"."
+            val nextChallenge = "Agora me conta mais sobre $nextTopic usando uma frase nova em ${p.targetLanguageName}."
+            return TutorReply(
+                correction = correction,
+                roast = roast,
+                nextChallenge = nextChallenge,
+                spokenText = stripMarkdownForSpeech("$roast $correction $nextChallenge"),
+                xpAwarded = 6,
+                isPlaceholder = true,
+                mood = FlameMood.CURIOUS,
+                wrongPhrase = "",
+                suggestedPhrase = "",
+            )
+        }
+
+        // Persistent repeat enforcement (up to 3 attempts total) when the learner didn't repeat the corrected phrase
         if (pendingTarget.isNotEmpty() && !p.userMatchedRepeat) {
             val attemptNumber = p.repeatAttemptCount + 1
             val roast = when {
-                attemptNumber >= 3 -> "Attempt $attemptNumber and you're STILL dodging \"$pendingTarget\"? Bold strategy — too bad I'm stubborn!"
-                userSnippet.isNotEmpty() -> "Cute answer about \"$userSnippet\", seriously — but don't think that distracts me from the phrase you skipped!"
-                else -> "Nope, nice try — that wasn't the phrase I asked you to repeat!"
+                attemptNumber >= 2 -> "Tentativa $attemptNumber de 3! Chegou perto, mas ainda não saiu \"$pendingTarget\"."
+                userSnippet.isNotEmpty() -> "Boa tentativa falando \"$userSnippet\", mas tenta repetir a frase certa primeiro!"
+                else -> "Quase! Ainda faltou soltar a frase certa."
             }
             val correction = "Continue focado na forma correta: \"$pendingTarget\"."
-            val nextChallenge = "Repeat \"$pendingTarget\" out loud right now — slowly and clearly, no skipping!"
-            val mood = if (attemptNumber >= 3) FlameMood.SAD else FlameMood.ANGRY
+            val nextChallenge = "Repita agora em ${p.targetLanguageName}: \"$pendingTarget\"."
+            val mood = if (attemptNumber >= 2) FlameMood.CURIOUS else FlameMood.ANGRY
             return TutorReply(
                 correction = correction,
                 roast = roast,
@@ -781,12 +877,12 @@ class ChispaApiClient(
         if (p.userMatchedRepeat && p.justCompletedRepeatPhrase.isNotBlank()) {
             val completed = p.justCompletedRepeatPhrase
             val roast = when (p.roastIntensity) {
-                RoastIntensity.PLAYFUL -> "YES, finally! See how clean \"$completed\" sounded? Told you you had it in you!"
-                RoastIntensity.SURGICAL -> "Clean repetition on \"$completed\". That's the standard I expect every single turn."
-                RoastIntensity.SPICY -> "Look at that miracle — \"$completed\" actually came out right! Don't get cocky yet though."
+                RoastIntensity.PLAYFUL -> "Boa! Agora sim \"$completed\" saiu limpo!"
+                RoastIntensity.SURGICAL -> "Repetição limpa em \"$completed\". Bora pra próxima!"
+                RoastIntensity.SPICY -> "Olha só, \"$completed\" saiu redondinho!"
             }
             val correction = "Pronúncia e estrutura aprovadas em \"$completed\"."
-            val nextChallenge = "Now defend your point — are you really sticking with \"$completed\" or was that just an excuse?"
+            val nextChallenge = "Now defend your point — are you really sticking with \"$completed\"?"
             return TutorReply(
                 correction = correction,
                 roast = roast,
@@ -803,11 +899,13 @@ class ChispaApiClient(
             p.grammarContext != null -> " (${p.grammarContext.topicTitle})"
             else -> ""
         }
-        val memoryTag = if (p.memories.isNotEmpty()) {
-            " (I still remember your notes, don't think I forgot.)"
+        val topMemoryContent = p.memories.firstOrNull()?.content?.trim()?.take(56)
+        val memoryTag = if (!topMemoryContent.isNullOrEmpty()) {
+            " (lembrando que você já anotou: $topMemoryContent)"
         } else {
             ""
         }
+
 
         val correction = when {
             wordCount == 0 -> "Sample note: I didn't catch any words yet — try giving me one full thought in ${p.targetLanguageName}."
@@ -874,6 +972,20 @@ class ChispaApiClient(
             wrongPhrase = fallbackWrong,
             suggestedPhrase = fallbackSuggested,
         )
+    }
+
+    private fun detectUserProvocation(text: String): Boolean {
+        val low = text.trim().lowercase()
+        if (low.isEmpty()) return false
+        val cues = listOf(
+            "cala a boca", "calma aí", "chato", "burro", "idiota", "bobo", "inútil", "inutil",
+            "lixo", "horrível", "horrivel", "fraco", "não sabe", "nao sabe", "duvido", "te desafio",
+            "que droga", "tanto faz", "foda-se", "merda", "porra", "caramba", "vsf", "aff",
+            "shut up", "stupid", "dumb", "useless", "boring", "suck", "trash", "weak",
+            "annoying", "hate you", "you can't", "bet you", "whatever", "ridiculous", "loser",
+            "are you kidding", "seriously?", "bravo", "vai se", "vai te", "otário", "otario",
+        )
+        return cues.any { low.contains(it) } || (low.count { it == '!' } >= 2)
     }
 
     private fun extractProvocationSnippet(userText: String): String {

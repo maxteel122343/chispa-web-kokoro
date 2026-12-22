@@ -143,6 +143,7 @@ fun VoiceHomeScreen(
     onSwitchLanguage: (String) -> Unit,
     onCycleRoast: () -> Unit,
     onToggleConversationMode: (Boolean) -> Unit,
+    onToggleMicLanguage: () -> Unit,
     onStartListening: () -> Unit,
     onFinishListening: () -> Unit,
     onInterruptAndListen: () -> Unit,
@@ -200,14 +201,14 @@ fun VoiceHomeScreen(
         }
     }
 
-    // Spawn and animate falling sky fuel items whenever fuel runs low
+    // Spawn and animate falling sky fuel items whenever fuel runs low while idle
     LaunchedEffect(voiceState.fuelLevel <= 0.44f, voiceState.phase) {
-        if (voiceState.fuelLevel > 0.44f) {
+        if (voiceState.fuelLevel > 0.44f || voiceState.phase != VoicePhase.IDLE) {
             return@LaunchedEffect
         }
         var spawnTimerMs = 900L
-        val frameMs = 32L
-        while (voiceState.fuelLevel <= 0.44f) {
+        val frameMs = 48L
+        while (voiceState.fuelLevel <= 0.44f && voiceState.phase == VoicePhase.IDLE) {
             spawnTimerMs -= frameMs
             if (spawnTimerMs <= 0L && fallingItems.size < 2) {
                 val pick = Random.nextFloat()
@@ -282,6 +283,22 @@ fun VoiceHomeScreen(
         }
     }
 
+    val explanationLangCode = remember(preferences.nativeLanguage, preferences.explanationLanguage) {
+        preferences.effectiveExplanationLanguageCode()
+    }
+    val micLangTag = if (voiceState.micUsesNativeLanguage) {
+        when (explanationLangCode.lowercase()) {
+            "pt" -> "pt-BR"
+            "en" -> "en-US"
+            else -> explanationLangCode
+        }
+    } else {
+        targetLang.bcp47
+    }
+    val micShortLabel = remember(micLangTag) {
+        micLangTag.substringBefore('-').uppercase()
+    }
+
     val startVoiceWithFallback: () -> Unit = {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
             onStartListening()
@@ -291,9 +308,9 @@ fun VoiceHomeScreen(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
                 )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLang.bcp47)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, targetLang.bcp47)
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "Fale em ${targetLang.name}…")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, micLangTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, micLangTag)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Fale em $micShortLabel…")
             }
             if (intent.resolveActivity(context.packageManager) != null) {
                 runCatching { fallbackSpeechLauncher.launch(intent) }
@@ -663,35 +680,83 @@ fun VoiceHomeScreen(
                 },
         )
 
-        // Minimal expandable handle at bottom — hides Type, Speak, Modo Conversa, Ouvir, Salvar card, etc.
-        Surface(
-            onClick = { showControlsSheet = true },
-            shape = RoundedCornerShape(999.dp),
-            color = Color.White.copy(alpha = 0.08f),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        // Minimal expandable handle + explicit Mic Language toggle at bottom
+        Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 18.dp)
-                .heightIn(min = 48.dp)
-                .testTag("expand_controls_button"),
+                .padding(bottom = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            Surface(
+                onClick = onToggleMicLanguage,
+                shape = RoundedCornerShape(999.dp),
+                color = if (voiceState.micUsesNativeLanguage) {
+                    Color(0xFF14532D).copy(alpha = 0.55f)
+                } else {
+                    Color.White.copy(alpha = 0.08f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (voiceState.micUsesNativeLanguage) {
+                        Color(0xFF4ADE80).copy(alpha = 0.65f)
+                    } else {
+                        Color.White.copy(alpha = 0.14f)
+                    },
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("mic_language_toggle"),
             ) {
-                Icon(
-                    Icons.Default.ExpandLess,
-                    contentDescription = "Abrir controles",
-                    tint = Color.White.copy(alpha = 0.72f),
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Controles",
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        color = Color.White.copy(alpha = 0.72f),
-                    ),
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Mic,
+                        contentDescription = "Alternar idioma do microfone",
+                        tint = if (voiceState.micUsesNativeLanguage) Color(0xFF86EFAC) else Color.White.copy(alpha = 0.78f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = micShortLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            color = if (voiceState.micUsesNativeLanguage) Color(0xFF86EFAC) else Color.White.copy(alpha = 0.85f),
+                        ),
+                    )
+                }
+            }
+
+            Surface(
+                onClick = { showControlsSheet = true },
+                shape = RoundedCornerShape(999.dp),
+                color = Color.White.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("expand_controls_button"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        Icons.Default.ExpandLess,
+                        contentDescription = "Abrir controles",
+                        tint = Color.White.copy(alpha = 0.72f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Controles",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = Color.White.copy(alpha = 0.72f),
+                        ),
+                    )
+                }
             }
         }
     }

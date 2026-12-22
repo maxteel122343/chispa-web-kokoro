@@ -54,6 +54,9 @@ interface FlashcardDao {
     @Query("SELECT * FROM flashcards WHERE studyLanguageCode = :lang ORDER BY createdAt DESC")
     fun observeForLanguage(lang: String): Flow<List<FlashcardEntity>>
 
+    @Query("SELECT * FROM flashcards WHERE studyLanguageCode = :lang AND suspended = 0 ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getRecent(lang: String, limit: Int = 12): List<FlashcardEntity>
+
     @Query("SELECT COUNT(*) FROM flashcards WHERE studyLanguageCode = :lang")
     suspend fun countForLanguage(lang: String): Int
 
@@ -110,6 +113,9 @@ interface TutorMemoryDao {
 
     @Query("SELECT * FROM tutor_memories ORDER BY createdAt DESC LIMIT :limit")
     suspend fun getRecent(limit: Int = 10): List<TutorMemoryEntity>
+
+    @Query("SELECT COUNT(*) FROM tutor_memories WHERE LOWER(content) = LOWER(:content)")
+    suspend fun countByContent(content: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(memory: TutorMemoryEntity): Long
@@ -170,6 +176,9 @@ interface GrammarPracticeSessionDao {
 interface PhrasebookDao {
     @Query("SELECT * FROM phrasebook_entries WHERE studyLanguageCode = :lang ORDER BY createdAt DESC")
     fun observeForLanguage(lang: String): Flow<List<PhrasebookEntryEntity>>
+
+    @Query("SELECT * FROM phrasebook_entries WHERE studyLanguageCode = :lang ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getRecent(lang: String, limit: Int = 12): List<PhrasebookEntryEntity>
 
     @Query("SELECT COUNT(*) FROM phrasebook_entries WHERE studyLanguageCode = :lang")
     suspend fun countForLanguage(lang: String): Int

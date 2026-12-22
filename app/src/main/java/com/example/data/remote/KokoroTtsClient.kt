@@ -35,6 +35,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.URI
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -55,24 +56,41 @@ class KokoroTtsClient(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val requestToken = AtomicInteger(0)
 
-    private var activeCall: Call? = null
+    private val activeCalls: MutableSet<Call> = Collections.synchronizedSet(mutableSetOf())
+    @Volatile
     private var activeJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
     private var tempAudioFile: File? = null
 
     private var systemTts: TextToSpeech? = null
+    @Volatile
     private var systemTtsReady = false
+    @Volatile
     private var pendingSystemSpeech: (() -> Unit)? = null
 
     init {
-        systemTts = TextToSpeech(context.applicationContext, this)
+        cleanupOrphanedTempFiles()
+        runCatching {
+            systemTts = TextToSpeech(context.applicationContext, this)
+        }
+    }
+
+    private fun cleanupOrphanedTempFiles() {
+        runCatching {
+            context.cacheDir.listFiles { _, name ->
+                name.startsWith("kokoro_") && name.endsWith(".mp3")
+            }?.forEach { file ->
+                runCatching { file.delete() }
+            }
+        }
     }
 
     override fun onInit(status: Int) {
         systemTtsReady = status == TextToSpeech.SUCCESS
         if (systemTtsReady) {
-            pendingSystemSpeech?.invoke()
+            val pending = pendingSystemSpeech
             pendingSystemSpeech = null
+            mainHandler.post { pending?.invoke() }
         }
     }
 
@@ -158,21 +176,25 @@ class KokoroTtsClient(
             reqBuilder.addHeader("Authorization", "Bearer $apiKey")
         }
         val call = httpClient.newCall(reqBuilder.build())
-        activeCall = call
-        val bytes = call.execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val errMsg = runCatching {
-                    val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                    obj["error"]?.jsonPrimitive?.contentOrNull
-                }.getOrNull() ?: "Kokoro TTS returned HTTP ${resp.code}"
-                throw IllegalStateException(errMsg)
+        activeCalls.add(call)
+        try {
+            val bytes = call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errMsg = runCatching {
+                        val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                        obj["error"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull() ?: "Kokoro TTS returned HTTP ${resp.code}"
+                    throw IllegalStateException(errMsg)
+                }
+                resp.body?.bytes() ?: ByteArray(0)
             }
-            resp.body?.bytes() ?: ByteArray(0)
+            if (bytes.size < 100) {
+                throw IllegalStateException("Kokoro TTS returned an empty or invalid audio response")
+            }
+            return bytes
+        } finally {
+            activeCalls.remove(call)
         }
-        if (bytes.size < 100) {
-            throw IllegalStateException("Kokoro TTS returned an empty or invalid audio response")
-        }
-        return bytes
     }
 
     private suspend fun playMp3AndAwait(
@@ -181,58 +203,99 @@ class KokoroTtsClient(
         onSegmentReady: () -> Unit,
     ): Boolean {
         val temp = File(context.cacheDir, "kokoro_${UUID.randomUUID()}.mp3")
-        temp.writeBytes(bytes)
-        tempAudioFile?.delete()
-        tempAudioFile = temp
+        try {
+            withContext(Dispatchers.IO) {
+                temp.writeBytes(bytes)
+            }
+        } catch (e: Exception) {
+            runCatching { temp.delete() }
+            throw e
+        }
 
         val completed = CompletableDeferred<Boolean>()
-        withContext(Dispatchers.Main) {
-            if (myToken != requestToken.get()) {
-                temp.delete()
-                completed.complete(false)
-                return@withContext
-            }
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                setDataSource(temp.absolutePath)
-                setOnPreparedListener { mp ->
-                    if (myToken != requestToken.get()) {
-                        releasePlayer()
-                        completed.complete(false)
-                        return@setOnPreparedListener
-                    }
-                    onSegmentReady()
-                    mp.start()
+        var createdPlayer: MediaPlayer? = null
+        try {
+            withContext(Dispatchers.Main) {
+                if (myToken != requestToken.get()) {
+                    runCatching { temp.delete() }
+                    completed.complete(false)
+                    return@withContext
                 }
-                setOnCompletionListener {
-                    if (myToken == requestToken.get()) {
-                        releasePlayer()
-                        completed.complete(true)
-                    } else {
-                        completed.complete(false)
+                // Release any stale player before creating a new one on the main thread.
+                releasePlayerOnMain()
+
+                val player = MediaPlayer()
+                createdPlayer = player
+                mediaPlayer = player
+                tempAudioFile = temp
+
+                val started = runCatching {
+                    player.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    player.setDataSource(temp.absolutePath)
+                    player.setOnPreparedListener { mp ->
+                        if (myToken != requestToken.get() || mediaPlayer !== mp) {
+                            releaseSpecificPlayerOnMain(mp, temp)
+                            if (!completed.isCompleted) completed.complete(false)
+                            return@setOnPreparedListener
+                        }
+                        runCatching {
+                            onSegmentReady()
+                            mp.start()
+                        }.onFailure { err ->
+                            releaseSpecificPlayerOnMain(mp, temp)
+                            if (!completed.isCompleted) completed.completeExceptionally(err)
+                        }
                     }
+                    player.setOnCompletionListener { mp ->
+                        releaseSpecificPlayerOnMain(mp, temp)
+                        if (!completed.isCompleted) {
+                            completed.complete(myToken == requestToken.get())
+                        }
+                    }
+                    player.setOnErrorListener { mp, _, _ ->
+                        releaseSpecificPlayerOnMain(mp, temp)
+                        if (!completed.isCompleted) {
+                            if (myToken == requestToken.get()) {
+                                completed.completeExceptionally(
+                                    IllegalStateException("Falha ao reproduzir o áudio Kokoro-FastAPI."),
+                                )
+                            } else {
+                                completed.complete(false)
+                            }
+                        }
+                        true
+                    }
+                    player.prepareAsync()
                 }
-                setOnErrorListener { _, _, _ ->
-                    if (myToken == requestToken.get()) {
-                        releasePlayer()
+                if (started.isFailure) {
+                    releaseSpecificPlayerOnMain(player, temp)
+                    if (!completed.isCompleted) {
                         completed.completeExceptionally(
-                            IllegalStateException("Falha ao reproduzir o áudio Kokoro-FastAPI."),
+                            started.exceptionOrNull()
+                                ?: IllegalStateException("Falha ao preparar áudio Kokoro-FastAPI."),
                         )
-                    } else {
-                        completed.complete(false)
                     }
-                    true
                 }
-                prepareAsync()
             }
-            mediaPlayer = player
+            return completed.await()
+        } catch (e: CancellationException) {
+            val mp = createdPlayer
+            mainHandler.post {
+                if (mp != null) releaseSpecificPlayerOnMain(mp, temp) else runCatching { temp.delete() }
+            }
+            throw e
+        } catch (e: Exception) {
+            val mp = createdPlayer
+            mainHandler.post {
+                if (mp != null) releaseSpecificPlayerOnMain(mp, temp) else runCatching { temp.delete() }
+            }
+            throw e
         }
-        return completed.await()
     }
 
     fun speak(
@@ -264,15 +327,29 @@ class KokoroTtsClient(
         languageCode: String,
         voiceMode: TtsVoiceMode,
         kokoroVoiceId: String?,
+        segmentKokoroVoices: List<String?>? = null,
+        segmentLanguageCodes: List<String>? = null,
         onStarted: () -> Unit = {},
         onSegmentStarted: (Int) -> Unit = {},
         onFinished: () -> Unit = {},
         onError: (String) -> Unit = {},
     ) {
-        val cleanSegments = segments.map { sanitizeForSpeech(it) }.filter { it.isNotEmpty() }
+        val indexedClean = segments.mapIndexedNotNull { idx, raw ->
+            val cleaned = sanitizeForSpeech(raw)
+            if (cleaned.isNotEmpty()) idx to cleaned else null
+        }
+        val cleanSegments = indexedClean.map { it.second }
         if (cleanSegments.isEmpty()) {
             onFinished()
             return
+        }
+
+        val resolvedLangCodes = indexedClean.map { (origIdx, _) ->
+            segmentLanguageCodes?.getOrNull(origIdx)?.trim()?.takeIf { it.isNotEmpty() } ?: languageCode
+        }
+        val resolvedVoices = indexedClean.map { (origIdx, _) ->
+            segmentKokoroVoices?.getOrNull(origIdx)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: kokoroVoiceId?.trim().orEmpty()
         }
 
         stopAll()
@@ -281,7 +358,7 @@ class KokoroTtsClient(
         if (voiceMode == TtsVoiceMode.SYSTEM) {
             speakSegmentsWithSystemTts(
                 segments = cleanSegments,
-                languageCode = languageCode,
+                segmentLanguages = resolvedLangCodes,
                 myToken = myToken,
                 onStarted = onStarted,
                 onSegmentStarted = onSegmentStarted,
@@ -291,29 +368,39 @@ class KokoroTtsClient(
             return
         }
 
-        val voice = kokoroVoiceId?.trim().orEmpty()
-        if (voice.isEmpty()) {
+        if (resolvedVoices.any { it.isEmpty() }) {
             onError("Nenhuma voz Kokoro configurada para este idioma. Escolha uma voz em Settings ou selecione Voz do sistema.")
             return
         }
 
         activeJob = scope.launch(Dispatchers.IO) {
+            var nextDeferred: Deferred<Result<ByteArray>>? = null
             try {
-                // Start synthesizing segment 0 immediately, then prefetch the next segment
-                // while the current one is playing for faster time-to-first-audio and gapless flow.
-                var nextDeferred: Deferred<ByteArray>? = async {
-                    fetchKokoroAudioBytes(cleanSegments[0], voice)
+                nextDeferred = async {
+                    try {
+                        Result.success(fetchKokoroAudioBytes(cleanSegments[0], resolvedVoices[0]))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
                 }
                 var startedNotified = false
 
                 for (idx in cleanSegments.indices) {
-                    val currentBytes = nextDeferred?.await() ?: break
+                    val currentResult = nextDeferred?.await() ?: break
+                    val currentBytes = currentResult.getOrThrow()
                     if (myToken != requestToken.get()) return@launch
 
-                    // Immediately start downloading the next audio chunk in parallel while this one plays
                     nextDeferred = if (idx + 1 < cleanSegments.size) {
                         async {
-                            fetchKokoroAudioBytes(cleanSegments[idx + 1], voice)
+                            try {
+                                Result.success(fetchKokoroAudioBytes(cleanSegments[idx + 1], resolvedVoices[idx + 1]))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
                         }
                     } else {
                         null
@@ -333,19 +420,20 @@ class KokoroTtsClient(
                 }
 
                 if (myToken == requestToken.get()) {
-                    mainHandler.post { onFinished() }
-                }
-            } catch (_: CancellationException) {
-                // Interrupted intentionally
-            } catch (e: Exception) {
-                if (myToken == requestToken.get()) {
                     mainHandler.post {
-                        onError("${e.message ?: "Kokoro-FastAPI indisponível."} — selecione Voz do sistema em Settings se quiser usar a voz offline.")
+                        if (myToken == requestToken.get()) onFinished()
                     }
                 }
-            } finally {
+            } catch (_: CancellationException) {
+                nextDeferred?.cancel()
+            } catch (e: Exception) {
+                nextDeferred?.cancel()
                 if (myToken == requestToken.get()) {
-                    activeCall = null
+                    mainHandler.post {
+                        if (myToken == requestToken.get()) {
+                            onError("${e.message ?: "Kokoro-FastAPI indisponível."} — selecione Voz do sistema em Settings se quiser usar a voz offline.")
+                        }
+                    }
                 }
             }
         }
@@ -353,7 +441,7 @@ class KokoroTtsClient(
 
     private fun speakSegmentsWithSystemTts(
         segments: List<String>,
-        languageCode: String,
+        segmentLanguages: List<String>,
         myToken: Int,
         onStarted: () -> Unit,
         onSegmentStarted: (Int) -> Unit,
@@ -365,84 +453,127 @@ class KokoroTtsClient(
             if (engine == null || !systemTtsReady) {
                 mainHandler.post { onError("Voz do sistema não está disponível neste dispositivo.") }
             } else {
-                val locale = Locale.forLanguageTag(languageCode)
-                engine.language = locale
-                val utteranceIndex = java.util.concurrent.ConcurrentHashMap<String, Int>()
-                val ids = segments.mapIndexed { idx, _ ->
-                    val id = "${UUID.randomUUID()}_$idx"
-                    utteranceIndex[id] = idx
-                    id
-                }
-                val lastId = ids.last()
                 var startedNotified = false
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {
-                        if (id != null && myToken == requestToken.get()) {
-                            val idx = utteranceIndex[id] ?: return
-                            mainHandler.post {
-                                if (!startedNotified) {
-                                    startedNotified = true
-                                    onStarted()
+                fun speakAt(idx: Int) {
+                    if (myToken != requestToken.get()) return
+                    if (idx >= segments.size) {
+                        mainHandler.post { onFinished() }
+                        return
+                    }
+                    val langTag = segmentLanguages.getOrNull(idx) ?: segmentLanguages.firstOrNull().orEmpty()
+                    if (langTag.isNotBlank()) {
+                        runCatching { engine.language = Locale.forLanguageTag(langTag) }
+                    }
+                    val uttId = "${UUID.randomUUID()}_$idx"
+                    runCatching {
+                        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(id: String?) {
+                                if (id == uttId && myToken == requestToken.get()) {
+                                    mainHandler.post {
+                                        if (myToken != requestToken.get()) return@post
+                                        if (!startedNotified) {
+                                            startedNotified = true
+                                            onStarted()
+                                        }
+                                        onSegmentStarted(idx)
+                                    }
                                 }
-                                onSegmentStarted(idx)
+                            }
+
+                            override fun onDone(id: String?) {
+                                if (id == uttId && myToken == requestToken.get()) {
+                                    mainHandler.post {
+                                        if (myToken == requestToken.get()) speakAt(idx + 1)
+                                    }
+                                }
+                            }
+
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(id: String?) {
+                                if (id == uttId && myToken == requestToken.get()) {
+                                    mainHandler.post {
+                                        if (myToken == requestToken.get()) {
+                                            onError("Falha ao reproduzir com a voz do sistema.")
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        engine.speak(segments[idx], TextToSpeech.QUEUE_FLUSH, null, uttId)
+                    }.onFailure {
+                        mainHandler.post {
+                            if (myToken == requestToken.get()) {
+                                onError("Falha ao reproduzir com a voz do sistema.")
                             }
                         }
                     }
-
-                    override fun onDone(id: String?) {
-                        if (id == lastId && myToken == requestToken.get()) {
-                            mainHandler.post { onFinished() }
-                        }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) {
-                        if (id != null && utteranceIndex.containsKey(id) && myToken == requestToken.get()) {
-                            mainHandler.post { onError("Falha ao reproduzir com a voz do sistema.") }
-                        }
-                    }
-                })
-                segments.forEachIndexed { idx, seg ->
-                    val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                    engine.speak(seg, queueMode, null, ids[idx])
                 }
+                speakAt(0)
             }
         }
         if (systemTtsReady) {
-            runSpeech()
+            mainHandler.post { runSpeech() }
         } else {
             pendingSystemSpeech = runSpeech
         }
     }
 
-    private fun releasePlayer() {
+    private fun releaseSpecificPlayerOnMain(mp: MediaPlayer, file: File?) {
+        runCatching { mp.setOnPreparedListener(null) }
+        runCatching { mp.setOnCompletionListener(null) }
+        runCatching { mp.setOnErrorListener(null) }
         runCatching {
-            mediaPlayer?.stop()
+            if (mp.isPlaying) mp.stop()
         }
-        runCatching {
-            mediaPlayer?.release()
+        runCatching { mp.reset() }
+        runCatching { mp.release() }
+        if (mediaPlayer === mp) {
+            mediaPlayer = null
         }
+        if (file != null) {
+            runCatching { file.delete() }
+            if (tempAudioFile === file) {
+                tempAudioFile = null
+            }
+        }
+    }
+
+    private fun releasePlayerOnMain() {
+        val current = mediaPlayer
+        val file = tempAudioFile
         mediaPlayer = null
-        tempAudioFile?.delete()
         tempAudioFile = null
+        if (current != null) {
+            releaseSpecificPlayerOnMain(current, file)
+        } else if (file != null) {
+            runCatching { file.delete() }
+        }
     }
 
     fun stopAll() {
         requestToken.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
-        activeCall?.cancel()
-        activeCall = null
+        val snapshot = synchronized(activeCalls) {
+            val copy = activeCalls.toList()
+            activeCalls.clear()
+            copy
+        }
+        snapshot.forEach { call -> runCatching { call.cancel() } }
         pendingSystemSpeech = null
         mainHandler.post {
-            releasePlayer()
+            releasePlayerOnMain()
+            runCatching { systemTts?.setOnUtteranceProgressListener(null) }
             runCatching { systemTts?.stop() }
         }
     }
 
     fun shutdown() {
         stopAll()
-        runCatching { systemTts?.shutdown() }
-        systemTts = null
+        mainHandler.post {
+            runCatching { systemTts?.setOnUtteranceProgressListener(null) }
+            runCatching { systemTts?.shutdown() }
+            systemTts = null
+        }
     }
 }
