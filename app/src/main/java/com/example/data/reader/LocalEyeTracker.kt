@@ -1,21 +1,24 @@
 package com.example.data.reader
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.SystemClock
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.Face
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetector
-import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.example.data.model.ReaderEyeSensitivity
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class EyeTrackingUiStatus {
     OFF,
@@ -35,16 +38,10 @@ data class EyeTrackingSnapshot(
 )
 
 /**
- * Fully local, privacy-first CameraX + ML Kit Face Detection tracker.
+ * Processes CameraX frames locally with MediaPipe Face Landmarker.
  *
- * - Processes frames strictly in memory via ImageAnalysis (never records, saves, or uploads).
- * - Detects intentional single-eye winks ONLY (right/left eye open probabilities via ML Kit
- *   CLASSIFICATION_MODE_ALL), ignoring simultaneous double-eye blinks.
- * - Head movement/tilt (headEulerAngleY) is intentionally NOT used as a primary control.
- * - Pupil/iris gaze without head turn, asymmetric mouth corner smiles, and asymmetric eyebrow
- *   raises are NOT reliably exposed by ML Kit Face Detection 16.1.7 and require an approved
- *   MediaPipe Face Landmarker dependency + blendshapes model.
- * - Immediately unbinds the camera and closes the detector when stopped or disposed.
+ * Iris landmarks and gaze blendshapes are used for horizontal eye movement; head pose is not
+ * used as a gaze substitute. Frames and model results remain in memory and are never uploaded.
  */
 class LocalEyeTracker(
     private val context: Context,
@@ -53,38 +50,55 @@ class LocalEyeTracker(
 ) {
     companion object {
         const val CALIBRATION_SAMPLE_COUNT: Int = 12
+        private const val FACE_MODEL_ASSET = "face_landmarker.task"
     }
 
     private val stateMachine = EyeGestureStateMachine(
-        blinkClosedThreshold = 0.30f,
-        blinkOpenThreshold = 0.65f,
-        minHoldMs = 170L,
-        cooldownMs = 260L,
         winkEnabled = true,
         gazeEnabled = false,
     )
-
-    fun setWinkGesturesEnabled(enabled: Boolean) {
-        stateMachine.setGestureConfig(winkEnabled = enabled, gazeEnabled = false)
-    }
     private val calibrationSamples = mutableListOf<EyeTrackingSample>()
     private val isRunning = AtomicBoolean(false)
+    private val sessionGeneration = AtomicInteger(0)
     private val mainExecutor by lazy { ContextCompat.getMainExecutor(context.applicationContext) }
 
     @Volatile
     private var analysisExecutor: ExecutorService? = null
     @Volatile
-    private var detector: FaceDetector? = null
+    private var detector: FaceLandmarker? = null
     @Volatile
     private var cameraProvider: ProcessCameraProvider? = null
     @Volatile
     private var imageAnalysis: ImageAnalysis? = null
     @Volatile
     private var lastFaceDetectedState: Boolean? = null
+    @Volatile
+    private var lastInferenceTimestampMs = 0L
+
+    fun setGestureConfig(
+        winkEnabled: Boolean,
+        gazeEnabled: Boolean,
+        browEnabled: Boolean,
+        smileEnabled: Boolean,
+        cheekEnabled: Boolean,
+    ) {
+        stateMachine.setGestureConfig(
+            winkEnabled = winkEnabled,
+            gazeEnabled = gazeEnabled,
+            browEnabled = browEnabled,
+            smileEnabled = smileEnabled,
+            cheekEnabled = cheekEnabled,
+        )
+    }
+
+    fun setSensitivity(sensitivity: ReaderEyeSensitivity) {
+        stateMachine.setSensitivity(sensitivity)
+    }
 
     fun start(lifecycleOwner: LifecycleOwner) {
         if (!isRunning.compareAndSet(false, true)) return
 
+        val generation = sessionGeneration.incrementAndGet()
         resetCalibrationInternal()
         emitStatus(EyeTrackingSnapshot(status = EyeTrackingUiStatus.STARTING))
 
@@ -93,58 +107,77 @@ class LocalEyeTracker(
         }
         analysisExecutor = executor
 
-        val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .build()
-        val faceDetector = FaceDetection.getClient(options)
-        detector = faceDetector
-
-        val providerFuture = ProcessCameraProvider.getInstance(context.applicationContext)
-        providerFuture.addListener(
-            {
-                if (!isRunning.get()) return@addListener
-                runCatching {
-                    val provider = providerFuture.get()
-                    cameraProvider = provider
-
-                    val selector = when {
-                        provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
-                        else -> throw IllegalStateException("Câmera frontal não encontrada neste dispositivo.")
-                    }
-
-                    val analysis = ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                        .also { useCase ->
-                            useCase.setAnalyzer(executor) { imageProxy ->
-                                analyzeFrame(imageProxy, faceDetector)
-                            }
-                        }
-                    imageAnalysis = analysis
-
-                    provider.unbindAll()
-                    provider.bindToLifecycle(lifecycleOwner, selector, analysis)
-
-                    emitStatus(
-                        EyeTrackingSnapshot(
-                            status = EyeTrackingUiStatus.CALIBRATING,
-                            calibrationCollected = 0,
-                            calibrationTotal = CALIBRATION_SAMPLE_COUNT,
-                        ),
+        executor.execute {
+            try {
+                if (!isCurrentSession(generation)) return@execute
+                val options = FaceLandmarker.FaceLandmarkerOptions.builder()
+                    .setBaseOptions(
+                        BaseOptions.builder()
+                            .setModelAssetPath(FACE_MODEL_ASSET)
+                            .build(),
                     )
-                }.onFailure { err ->
-                    stop()
-                    emitStatus(
-                        EyeTrackingSnapshot(
-                            status = EyeTrackingUiStatus.ERROR,
-                            errorMessage = err.message ?: "Não foi possível iniciar a câmera frontal.",
-                        ),
-                    )
+                    .setRunningMode(RunningMode.VIDEO)
+                    .setNumFaces(1)
+                    .setMinFaceDetectionConfidence(0.4f)
+                    .setMinFacePresenceConfidence(0.4f)
+                    .setMinTrackingConfidence(0.4f)
+                    .setOutputFaceBlendshapes(true)
+                    .build()
+                val faceLandmarker = FaceLandmarker.createFromOptions(
+                    context.applicationContext,
+                    options,
+                )
+                if (!isCurrentSession(generation)) {
+                    faceLandmarker.close()
+                    return@execute
                 }
-            },
-            mainExecutor,
-        )
+                detector = faceLandmarker
+
+                val providerFuture = ProcessCameraProvider.getInstance(context.applicationContext)
+                providerFuture.addListener(
+                    {
+                        if (!isCurrentSession(generation)) return@addListener
+                        try {
+                            val provider = providerFuture.get()
+                            cameraProvider = provider
+                            val selector = when {
+                                provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) ->
+                                    CameraSelector.DEFAULT_FRONT_CAMERA
+                                else -> throw IllegalStateException(
+                                    "Câmera frontal não encontrada neste dispositivo.",
+                                )
+                            }
+
+                            val analysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                                .build()
+                                .also { useCase ->
+                                    useCase.setAnalyzer(executor) { imageProxy ->
+                                    analyzeFrame(imageProxy, faceLandmarker, generation)
+                                    }
+                                }
+                            imageAnalysis = analysis
+
+                            provider.unbindAll()
+                            provider.bindToLifecycle(lifecycleOwner, selector, analysis)
+                            emitStatus(
+                                EyeTrackingSnapshot(
+                                    status = EyeTrackingUiStatus.CALIBRATING,
+                                    calibrationCollected = 0,
+                                    calibrationTotal = CALIBRATION_SAMPLE_COUNT,
+                                ),
+                            )
+                        } catch (error: Exception) {
+                            fail(error, generation)
+                        }
+                    },
+                    mainExecutor,
+                )
+            } catch (error: Exception) {
+                fail(error, generation)
+            }
+        }
     }
 
     fun recalibrate() {
@@ -163,6 +196,7 @@ class LocalEyeTracker(
 
     fun stop() {
         if (!isRunning.compareAndSet(true, false)) return
+        sessionGeneration.incrementAndGet()
 
         val analysis = imageAnalysis
         imageAnalysis = null
@@ -173,17 +207,26 @@ class LocalEyeTracker(
         val executor = analysisExecutor
         analysisExecutor = null
 
-        runCatching { analysis?.clearAnalyzer() }
+        analysis?.clearAnalyzer()
         mainExecutor.execute {
-            runCatching {
-                if (analysis != null) {
-                    provider?.unbind(analysis)
-                }
+            if (analysis != null) {
+                provider?.unbind(analysis)
             }
         }
-        runCatching { activeDetector?.close() }
-        runCatching { executor?.shutdownNow() }
-        synchronized(calibrationSamples) { resetCalibrationInternal() }
+        if (executor != null) {
+            try {
+                executor.execute { activeDetector?.close() }
+                executor.shutdown()
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                activeDetector?.close()
+                executor.shutdown()
+            }
+        } else {
+            activeDetector?.close()
+        }
+        synchronized(calibrationSamples) {
+            resetCalibrationInternal()
+        }
         emitStatus(EyeTrackingSnapshot(status = EyeTrackingUiStatus.OFF))
     }
 
@@ -191,97 +234,138 @@ class LocalEyeTracker(
         calibrationSamples.clear()
         stateMachine.reset()
         lastFaceDetectedState = null
+        lastInferenceTimestampMs = 0L
     }
 
-    @androidx.annotation.OptIn(ExperimentalGetImage::class)
-    private fun analyzeFrame(imageProxy: ImageProxy, faceDetector: FaceDetector) {
-        if (!isRunning.get()) {
-            imageProxy.close()
-            return
-        }
-        val mediaImage = imageProxy.image
-        if (mediaImage == null) {
-            imageProxy.close()
-            return
-        }
+    private fun analyzeFrame(
+        imageProxy: ImageProxy,
+        faceLandmarker: FaceLandmarker,
+        generation: Int,
+    ) {
+        var rawBitmap: Bitmap? = null
+        var uprightBitmap: Bitmap? = null
+        try {
+            if (!isCurrentSession(generation)) return
 
-        val inputImage = try {
-            InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-        } catch (_: Exception) {
-            imageProxy.close()
-            return
-        }
+            val nowMs = SystemClock.uptimeMillis()
+            val timestampMs = maxOf(nowMs, lastInferenceTimestampMs + 1L)
+            lastInferenceTimestampMs = timestampMs
 
-        faceDetector.process(inputImage)
-            .addOnSuccessListener { faces ->
-                if (!isRunning.get()) return@addOnSuccessListener
-                val face = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-                if (face == null) {
-                    if (lastFaceDetectedState != false && stateMachine.isCalibrated()) {
-                        lastFaceDetectedState = false
-                        emitStatus(
-                            EyeTrackingSnapshot(
-                                status = EyeTrackingUiStatus.ACTIVE,
-                                calibrationCollected = CALIBRATION_SAMPLE_COUNT,
-                                calibrationTotal = CALIBRATION_SAMPLE_COUNT,
-                                faceDetected = false,
-                            ),
-                        )
-                    }
-                    return@addOnSuccessListener
+            val inputBitmap = imageProxy.toBitmap()
+            rawBitmap = inputBitmap
+            val rotation = imageProxy.imageInfo.rotationDegrees.toFloat()
+            val orientedBitmap = if (rotation == 0f) {
+                inputBitmap
+            } else {
+                val matrix = Matrix().apply { postRotate(rotation) }
+                Bitmap.createBitmap(
+                    inputBitmap,
+                    0,
+                    0,
+                    inputBitmap.width,
+                    inputBitmap.height,
+                    matrix,
+                    true,
+                )
+            }
+            uprightBitmap = orientedBitmap
+
+            val result = faceLandmarker.detectForVideo(
+                BitmapImageBuilder(orientedBitmap).build(),
+                timestampMs,
+            )
+            if (!isCurrentSession(generation)) return
+            val faceLandmarks = result.faceLandmarks().firstOrNull()
+            if (faceLandmarks == null) {
+                handleNoFace(generation)
+                return
+            }
+
+            val landmarks = faceLandmarks.map { EyeTrackingLandmark(it.x(), it.y()) }
+            val blendshapes = mutableMapOf<String, Float>()
+            val blendshapeGroups = result.faceBlendshapes()
+            if (blendshapeGroups.isPresent) {
+                blendshapeGroups.get().firstOrNull()?.forEach { category ->
+                    blendshapes[category.categoryName()] = category.score()
                 }
-                handleFace(face)
             }
-            .addOnCompleteListener {
-                imageProxy.close()
+            handleFace(generation, timestampMs, landmarks, blendshapes)
+        } catch (error: Exception) {
+            if (isCurrentSession(generation)) fail(error, generation)
+        } finally {
+            if (uprightBitmap != null && uprightBitmap !== rawBitmap) {
+                uprightBitmap.recycle()
             }
+            rawBitmap?.recycle()
+            imageProxy.close()
+        }
     }
 
-    private fun handleFace(face: Face) {
-        val leftProb = face.leftEyeOpenProbability ?: return
-        val rightProb = face.rightEyeOpenProbability ?: return
-        // Head movement/tilt is intentionally NOT used as a primary trigger.
+    private fun handleNoFace(generation: Int) {
+        if (!isCurrentSession(generation)) return
+        if (lastFaceDetectedState == false) return
+        lastFaceDetectedState = false
+        val calibrated = stateMachine.isCalibrated()
+        emitStatus(
+            EyeTrackingSnapshot(
+                status = if (calibrated) EyeTrackingUiStatus.ACTIVE else EyeTrackingUiStatus.CALIBRATING,
+                calibrationCollected = if (calibrated) {
+                    CALIBRATION_SAMPLE_COUNT
+                } else {
+                    synchronized(calibrationSamples) { calibrationSamples.size }
+                },
+                calibrationTotal = CALIBRATION_SAMPLE_COUNT,
+                faceDetected = false,
+            ),
+        )
+    }
+
+    private fun handleFace(
+        generation: Int,
+        timestampMs: Long,
+        landmarks: List<EyeTrackingLandmark>,
+        blendshapes: Map<String, Float>,
+    ) {
+        if (!isCurrentSession(generation)) return
         val sample = EyeTrackingSample(
-            timestampMs = System.currentTimeMillis(),
-            gazeX = 0f,
-            leftEyeOpenProb = leftProb,
-            rightEyeOpenProb = rightProb,
+            timestampMs = timestampMs,
+            gazeX = EyeGazeEstimator.estimate(landmarks, blendshapes),
+            leftEyeOpenProb = 1f - (blendshapes["eyeBlinkLeft"] ?: 0f),
+            rightEyeOpenProb = 1f - (blendshapes["eyeBlinkRight"] ?: 0f),
+            browRaiseLeft = blendshapes["browOuterUpLeft"] ?: 0f,
+            browRaiseRight = blendshapes["browOuterUpRight"] ?: 0f,
+            browFurrowLeft = blendshapes["browDownLeft"] ?: 0f,
+            browFurrowRight = blendshapes["browDownRight"] ?: 0f,
+            smileLeft = blendshapes["mouthSmileLeft"] ?: 0f,
+            smileRight = blendshapes["mouthSmileRight"] ?: 0f,
+            cheekLiftLeft = blendshapes["cheekSquintLeft"] ?: 0f,
+            cheekLiftRight = blendshapes["cheekSquintRight"] ?: 0f,
         )
 
         if (!stateMachine.isCalibrated()) {
-            val bothOpen = leftProb >= 0.65f && rightProb >= 0.65f
-            if (bothOpen) {
-                val collected: Int
-                val finished: Boolean
-                synchronized(calibrationSamples) {
-                    calibrationSamples.add(sample)
-                    collected = calibrationSamples.size
-                    finished = collected >= CALIBRATION_SAMPLE_COUNT
-                    if (finished) {
-                        stateMachine.calibrate(calibrationSamples)
-                    }
-                }
+            val bothEyesOpen = sample.leftEyeOpenProb >= 0.65f &&
+                sample.rightEyeOpenProb >= 0.65f
+            if (!bothEyesOpen) return
+
+            val collected: Int
+            val finished: Boolean
+            synchronized(calibrationSamples) {
+                calibrationSamples.add(sample)
+                collected = calibrationSamples.size
+                finished = collected >= CALIBRATION_SAMPLE_COUNT
                 if (finished) {
-                    lastFaceDetectedState = true
-                    emitStatus(
-                        EyeTrackingSnapshot(
-                            status = EyeTrackingUiStatus.ACTIVE,
-                            calibrationCollected = CALIBRATION_SAMPLE_COUNT,
-                            calibrationTotal = CALIBRATION_SAMPLE_COUNT,
-                            faceDetected = true,
-                        ),
-                    )
-                } else {
-                    emitStatus(
-                        EyeTrackingSnapshot(
-                            status = EyeTrackingUiStatus.CALIBRATING,
-                            calibrationCollected = collected,
-                            calibrationTotal = CALIBRATION_SAMPLE_COUNT,
-                            faceDetected = true,
-                        ),
-                    )
+                    stateMachine.calibrate(calibrationSamples)
                 }
             }
+            lastFaceDetectedState = true
+            emitStatus(
+                EyeTrackingSnapshot(
+                    status = if (finished) EyeTrackingUiStatus.ACTIVE else EyeTrackingUiStatus.CALIBRATING,
+                    calibrationCollected = collected.coerceAtMost(CALIBRATION_SAMPLE_COUNT),
+                    calibrationTotal = CALIBRATION_SAMPLE_COUNT,
+                    faceDetected = true,
+                ),
+            )
             return
         }
 
@@ -292,6 +376,14 @@ class LocalEyeTracker(
                 EyeGestureEvent.GAZE_LEFT_PREV -> "Olhar esquerda (-1)"
                 EyeGestureEvent.WINK_RIGHT_NEXT -> "Piscada direita (+1)"
                 EyeGestureEvent.WINK_LEFT_PREV -> "Piscada esquerda (-1)"
+                EyeGestureEvent.BROW_RAISE_RIGHT_NEXT -> "Sobrancelha direita (+1)"
+                EyeGestureEvent.BROW_RAISE_LEFT_PREV -> "Sobrancelha esquerda (-1)"
+                EyeGestureEvent.BROW_FURROW_RIGHT_NEXT -> "Franzir direita (+1)"
+                EyeGestureEvent.BROW_FURROW_LEFT_PREV -> "Franzir esquerda (-1)"
+                EyeGestureEvent.SMILE_RIGHT_NEXT -> "Sorriso direito (+1)"
+                EyeGestureEvent.SMILE_LEFT_PREV -> "Sorriso esquerdo (-1)"
+                EyeGestureEvent.CHEEK_LIFT_RIGHT_NEXT -> "Bochecha direita (+1)"
+                EyeGestureEvent.CHEEK_LIFT_LEFT_PREV -> "Bochecha esquerda (-1)"
             }
             lastFaceDetectedState = true
             emitStatus(
@@ -304,7 +396,7 @@ class LocalEyeTracker(
                 ),
             )
             mainExecutor.execute {
-                if (isRunning.get()) onGesture(event)
+                if (isCurrentSession(generation)) onGesture(event)
             }
         } else if (lastFaceDetectedState != true) {
             lastFaceDetectedState = true
@@ -318,6 +410,21 @@ class LocalEyeTracker(
             )
         }
     }
+
+    private fun fail(error: Exception, generation: Int) {
+        if (!isCurrentSession(generation)) return
+        val message = error.message ?: "Não foi possível iniciar o rastreamento ocular."
+        stop()
+        emitStatus(
+            EyeTrackingSnapshot(
+                status = EyeTrackingUiStatus.ERROR,
+                errorMessage = message,
+            ),
+        )
+    }
+
+    private fun isCurrentSession(generation: Int): Boolean =
+        isRunning.get() && sessionGeneration.get() == generation
 
     private fun emitStatus(snapshot: EyeTrackingSnapshot) {
         mainExecutor.execute {

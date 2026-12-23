@@ -97,6 +97,10 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    androidResources {
+        noCompress += "task"
+    }
 }
 
 secrets {
@@ -144,7 +148,7 @@ dependencies {
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
-    implementation(libs.mlkit.face.detection)
+    implementation(libs.mediapipe.tasks.vision)
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)

@@ -115,6 +115,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.local.UserLanguageEntity
 import com.example.data.model.ReaderBackgroundTheme
 import com.example.data.model.ReaderContentDisplay
+import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
 import com.example.data.model.ReaderPageAlignment
 import com.example.data.model.ReaderPreferences
@@ -161,6 +162,11 @@ fun ReaderScreen(
     onSetWordTimeLimitSec: (Float) -> Unit,
     onSetEyeTrackingEnabled: (Boolean) -> Unit,
     onSetEyeWinkGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeGazeGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeGazeSensitivity: (ReaderEyeSensitivity) -> Unit,
+    onSetEyeSmileGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeBrowGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeCheekLiftEnabled: (Boolean) -> Unit,
     onEyePermissionDenied: () -> Unit,
     onEyeTrackingSnapshot: (EyeTrackingSnapshot) -> Unit,
     onEyeGesture: (EyeGestureEvent) -> Unit,
@@ -235,9 +241,23 @@ fun ReaderScreen(
         }
     }
 
-    // Sync per-gesture wink preference live into the local tracker.
-    LaunchedEffect(eyeTracker, preferences.eyeWinkGesturesEnabled) {
-        eyeTracker.setWinkGesturesEnabled(preferences.eyeWinkGesturesEnabled)
+    LaunchedEffect(
+        eyeTracker,
+        preferences.eyeWinkGesturesEnabled,
+        preferences.eyeGazeGesturesEnabled,
+        preferences.eyeGestureSensitivity,
+        preferences.eyeSmileAsymmetryEnabled,
+        preferences.eyeBrowAsymmetryEnabled,
+        preferences.eyeCheekLiftEnabled,
+    ) {
+        eyeTracker.setGestureConfig(
+            winkEnabled = preferences.eyeWinkGesturesEnabled,
+            gazeEnabled = preferences.eyeGazeGesturesEnabled,
+            browEnabled = preferences.eyeBrowAsymmetryEnabled,
+            smileEnabled = preferences.eyeSmileAsymmetryEnabled,
+            cheekEnabled = preferences.eyeCheekLiftEnabled,
+        )
+        eyeTracker.setSensitivity(preferences.eyeGestureSensitivity)
     }
 
     // Bind / unbind camera strictly to active eye-tracking toggle, PDF presence, and foreground lifecycle.
@@ -1114,6 +1134,11 @@ fun ReaderScreen(
             eyeTrackingEnabled = state.eyeTrackingEnabled,
             onToggleEyeTracking = requestToggleEyeTracking,
             onSetEyeWinkGesturesEnabled = onSetEyeWinkGesturesEnabled,
+            onSetEyeGazeGesturesEnabled = onSetEyeGazeGesturesEnabled,
+            onSetEyeGazeSensitivity = onSetEyeGazeSensitivity,
+            onSetEyeSmileGesturesEnabled = onSetEyeSmileGesturesEnabled,
+            onSetEyeBrowGesturesEnabled = onSetEyeBrowGesturesEnabled,
+            onSetEyeCheekLiftEnabled = onSetEyeCheekLiftEnabled,
         )
     }
 }

@@ -14,6 +14,13 @@ enum class ReaderViewMode(val label: String) {
 }
 
 @Serializable
+enum class ReaderEyeSensitivity(val label: String) {
+    HIGH("Alta"),
+    BALANCED("Equilibrada"),
+    PRECISE("Precisa"),
+}
+
+@Serializable
 enum class ReaderPageAlignment(val label: String) {
     LEFT("Esquerda"),
     RIGHT("Direita"),
@@ -68,11 +75,13 @@ data class ReaderPreferences(
     val wordTimeLimitSec: Float = 2.5f,
     /** Optional eye/gesture preference; always defaults OFF for privacy. */
     val eyeTrackingEnabled: Boolean = false,
-    /** Per-gesture toggles. Only single-eye winks are reliably supported by ML Kit 16.1.7. */
+    /** Per-gesture toggles for the local MediaPipe Reader tracker. */
     val eyeWinkGesturesEnabled: Boolean = true,
     val eyeGazeGesturesEnabled: Boolean = false,
+    val eyeGestureSensitivity: ReaderEyeSensitivity = ReaderEyeSensitivity.BALANCED,
     val eyeSmileAsymmetryEnabled: Boolean = false,
     val eyeBrowAsymmetryEnabled: Boolean = false,
+    val eyeCheekLiftEnabled: Boolean = false,
 ) {
     fun clampedFontSizeSp(): Float = fontSizeSp.coerceIn(MIN_FONT_SP, MAX_FONT_SP)
     fun clampedWordTimeLimitSec(): Float = wordTimeLimitSec.coerceIn(MIN_WORD_TIME_SEC, MAX_WORD_TIME_SEC)

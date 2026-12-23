@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.ReaderBackgroundTheme
+import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
 import com.example.data.model.ReaderPageAlignment
 import com.example.data.model.ReaderPreferences
@@ -139,6 +140,11 @@ fun ReaderSettingsSheet(
     eyeTrackingEnabled: Boolean,
     onToggleEyeTracking: (Boolean) -> Unit,
     onSetEyeWinkGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeGazeGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeGazeSensitivity: (ReaderEyeSensitivity) -> Unit,
+    onSetEyeSmileGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeBrowGesturesEnabled: (Boolean) -> Unit,
+    onSetEyeCheekLiftEnabled: (Boolean) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -348,11 +354,11 @@ fun ReaderSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Controle por gestos faciais (opcional)",
+                                "Controle por olhar e expressões (opcional)",
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                "Inicia desativado por privacidade. Câmera frontal processada localmente (sem salvar/enviar vídeo) e desligada ao sair. Não usa movimento da cabeça como controle principal.",
+                                "Desativado por padrão. Olhar, piscadas e expressões assimétricas são processados localmente; a câmera para ao sair. Giro da cabeça não substitui o olhar.",
                                 style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
                             )
                         }
@@ -367,44 +373,79 @@ fun ReaderSettingsSheet(
                         )
                     }
 
-                    // Supported reliably by installed ML Kit Face Detection 16.1.7
                     GestureOptionRow(
                         title = "Piscada direita / esquerda",
-                        subtitle = "Disponível (ML Kit): olho direito +1 palavra, esquerdo -1 palavra. Piscada dupla é ignorada.",
+                        subtitle = "Olho direito +1 palavra; esquerdo -1 palavra. Piscadas duplas são ignoradas.",
                         checked = preferences.eyeWinkGesturesEnabled,
                         enabled = true,
                         onCheckedChange = onSetEyeWinkGesturesEnabled,
                         testTag = "reader_gesture_wink_toggle",
                     )
 
-                    // Honest unavailable rows (disabled until MediaPipe Face Landmarker is approved)
                     GestureOptionRow(
                         title = "Olhar lateral (pupila/íris)",
-                        subtitle = "Indisponível no ML Kit sem mover a cabeça. Requer MediaPipe Face Landmarker.",
-                        checked = false,
-                        enabled = false,
-                        onCheckedChange = {},
+                        subtitle = "Olhe para a direita para avançar; para a esquerda para voltar uma palavra.",
+                        checked = preferences.eyeGazeGesturesEnabled,
+                        enabled = true,
+                        onCheckedChange = onSetEyeGazeGesturesEnabled,
                         testTag = "reader_gesture_gaze_toggle",
                     )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Sensibilidade dos gestos", style = MaterialTheme.typography.titleSmall)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ReaderEyeSensitivity.entries.forEach { sensitivity ->
+                                FilterChip(
+                                    selected = preferences.eyeGestureSensitivity == sensitivity,
+                                    onClick = { onSetEyeGazeSensitivity(sensitivity) },
+                                    label = { Text(sensitivity.label) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp)
+                                        .testTag("reader_eye_sensitivity_${sensitivity.name.lowercase()}"),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = ChispaSparkSoft,
+                                        selectedLabelColor = ChispaSparkDark,
+                                    ),
+                                )
+                            }
+                        }
+                        Text(
+                            "Alta responde a sinais pequenos; equilibrada é recomendada; precisa exige gestos mais claros e reduz acionamentos acidentais.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                        )
+                    }
+
                     GestureOptionRow(
                         title = "Canto da boca assimétrico",
-                        subtitle = "Indisponível com confiabilidade no ML Kit. Requer MediaPipe Face Landmarker.",
-                        checked = false,
-                        enabled = false,
-                        onCheckedChange = {},
+                        subtitle = "Sorrir com um canto: direita avança; esquerda volta uma palavra.",
+                        checked = preferences.eyeSmileAsymmetryEnabled,
+                        enabled = true,
+                        onCheckedChange = onSetEyeSmileGesturesEnabled,
                         testTag = "reader_gesture_smile_toggle",
                     )
                     GestureOptionRow(
                         title = "Sobrancelha assimétrica (um lado)",
-                        subtitle = "Indisponível no ML Kit. Requer MediaPipe Face Landmarker (ambas juntas nunca viram direção).",
-                        checked = false,
-                        enabled = false,
-                        onCheckedChange = {},
+                        subtitle = "Levantar ou franzir um lado: direita avança; esquerda volta.",
+                        checked = preferences.eyeBrowAsymmetryEnabled,
+                        enabled = true,
+                        onCheckedChange = onSetEyeBrowGesturesEnabled,
                         testTag = "reader_gesture_brow_toggle",
+                    )
+                    GestureOptionRow(
+                        title = "Elevação unilateral da bochecha",
+                        subtitle = "Contrair a bochecha direita avança; a esquerda volta. Inflar uma bochecha não é suportado.",
+                        checked = preferences.eyeCheekLiftEnabled,
+                        enabled = true,
+                        onCheckedChange = onSetEyeCheekLiftEnabled,
+                        testTag = "reader_gesture_cheek_toggle",
                     )
 
                     Text(
-                        "Cada gesto move apenas 1 palavra e exige retorno à expressão neutra. Para ativar olhar lateral, sorriso e sobrancelha assimétrica, é necessário aprovar a dependência MediaPipe Face Landmarker + modelo face_landmarker.task (~3,7 MB).",
+                        "A detecção usa íris e sinais faciais calibrados, sem usar giro da cabeça. Expressões simétricas não indicam direção. Cada comando move uma palavra e aguarda o rosto voltar ao neutro. O processamento da câmera é local.",
                         style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted),
                     )
                 }

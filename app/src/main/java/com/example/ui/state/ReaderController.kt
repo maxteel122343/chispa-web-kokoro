@@ -6,6 +6,7 @@ import com.example.data.local.PreferencesStore
 import com.example.data.model.KokoroHelpers
 import com.example.data.model.ReaderBackgroundTheme
 import com.example.data.model.ReaderContentDisplay
+import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
 import com.example.data.model.ReaderPageAlignment
 import com.example.data.model.ReaderPreferences
@@ -166,6 +167,30 @@ class ReaderController(
         scope.launch { preferencesStore.updateReaderPreferences { it.copy(eyeWinkGesturesEnabled = enabled) } }
     }
 
+    fun setEyeGazeGesturesEnabled(enabled: Boolean) {
+        scope.launch { preferencesStore.updateReaderPreferences { it.copy(eyeGazeGesturesEnabled = enabled) } }
+    }
+
+    fun setEyeGazeSensitivity(sensitivity: ReaderEyeSensitivity) {
+        scope.launch { preferencesStore.updateReaderPreferences { it.copy(eyeGestureSensitivity = sensitivity) } }
+    }
+
+    fun setEyeSmileGesturesEnabled(enabled: Boolean) {
+        scope.launch {
+            preferencesStore.updateReaderPreferences { it.copy(eyeSmileAsymmetryEnabled = enabled) }
+        }
+    }
+
+    fun setEyeBrowGesturesEnabled(enabled: Boolean) {
+        scope.launch {
+            preferencesStore.updateReaderPreferences { it.copy(eyeBrowAsymmetryEnabled = enabled) }
+        }
+    }
+
+    fun setEyeCheekLiftEnabled(enabled: Boolean) {
+        scope.launch { preferencesStore.updateReaderPreferences { it.copy(eyeCheekLiftEnabled = enabled) } }
+    }
+
     fun onEyeGesture(event: EyeGestureEvent) {
         if (!_state.value.eyeTrackingEnabled) return
         val prefs = preferences.value
@@ -174,10 +199,24 @@ class ReaderController(
                 if (prefs.eyeWinkGesturesEnabled) advanceWord(intentional = true)
             EyeGestureEvent.WINK_LEFT_PREV ->
                 if (prefs.eyeWinkGesturesEnabled) previousWord()
-            // Pupil/iris gaze is disabled under ML Kit 16.1.7 (head movement is never used as primary control).
-            EyeGestureEvent.GAZE_RIGHT_NEXT,
-            EyeGestureEvent.GAZE_LEFT_PREV,
-            -> Unit
+            EyeGestureEvent.GAZE_RIGHT_NEXT ->
+                if (prefs.eyeGazeGesturesEnabled) advanceWord(intentional = true)
+            EyeGestureEvent.GAZE_LEFT_PREV ->
+                if (prefs.eyeGazeGesturesEnabled) previousWord()
+            EyeGestureEvent.BROW_RAISE_RIGHT_NEXT,
+            EyeGestureEvent.BROW_FURROW_RIGHT_NEXT,
+            -> if (prefs.eyeBrowAsymmetryEnabled) advanceWord(intentional = true)
+            EyeGestureEvent.BROW_RAISE_LEFT_PREV,
+            EyeGestureEvent.BROW_FURROW_LEFT_PREV,
+            -> if (prefs.eyeBrowAsymmetryEnabled) previousWord()
+            EyeGestureEvent.SMILE_RIGHT_NEXT ->
+                if (prefs.eyeSmileAsymmetryEnabled) advanceWord(intentional = true)
+            EyeGestureEvent.SMILE_LEFT_PREV ->
+                if (prefs.eyeSmileAsymmetryEnabled) previousWord()
+            EyeGestureEvent.CHEEK_LIFT_RIGHT_NEXT ->
+                if (prefs.eyeCheekLiftEnabled) advanceWord(intentional = true)
+            EyeGestureEvent.CHEEK_LIFT_LEFT_PREV ->
+                if (prefs.eyeCheekLiftEnabled) previousWord()
         }
     }
 
