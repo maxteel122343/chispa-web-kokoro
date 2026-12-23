@@ -17,6 +17,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -329,6 +330,7 @@ class KokoroTtsClient(
         kokoroVoiceId: String?,
         segmentKokoroVoices: List<String?>? = null,
         segmentLanguageCodes: List<String>? = null,
+        loopSingleSegment: Boolean = false,
         onStarted: () -> Unit = {},
         onSegmentStarted: (Int) -> Unit = {},
         onFinished: () -> Unit = {},
@@ -360,6 +362,7 @@ class KokoroTtsClient(
                 segments = cleanSegments,
                 segmentLanguages = resolvedLangCodes,
                 myToken = myToken,
+                loopSingleSegment = loopSingleSegment,
                 onStarted = onStarted,
                 onSegmentStarted = onSegmentStarted,
                 onFinished = onFinished,
@@ -386,6 +389,25 @@ class KokoroTtsClient(
                     }
                 }
                 var startedNotified = false
+
+                if (loopSingleSegment) {
+                    val loopBytes = nextDeferred?.await()?.getOrThrow() ?: return@launch
+                    nextDeferred = null
+                    while (myToken == requestToken.get()) {
+                        val finishedOk = playMp3AndAwait(loopBytes, myToken) {
+                            if (!startedNotified) {
+                                startedNotified = true
+                                onStarted()
+                            }
+                            onSegmentStarted(0)
+                        }
+                        if (!finishedOk || myToken != requestToken.get()) {
+                            return@launch
+                        }
+                        delay(280L)
+                    }
+                    return@launch
+                }
 
                 for (idx in cleanSegments.indices) {
                     val currentResult = nextDeferred?.await() ?: break
@@ -443,6 +465,7 @@ class KokoroTtsClient(
         segments: List<String>,
         segmentLanguages: List<String>,
         myToken: Int,
+        loopSingleSegment: Boolean,
         onStarted: () -> Unit,
         onSegmentStarted: (Int) -> Unit,
         onFinished: () -> Unit,
@@ -482,8 +505,14 @@ class KokoroTtsClient(
 
                             override fun onDone(id: String?) {
                                 if (id == uttId && myToken == requestToken.get()) {
-                                    mainHandler.post {
-                                        if (myToken == requestToken.get()) speakAt(idx + 1)
+                                    if (loopSingleSegment) {
+                                        mainHandler.postDelayed({
+                                            if (myToken == requestToken.get()) speakAt(0)
+                                        }, 280L)
+                                    } else {
+                                        mainHandler.post {
+                                            if (myToken == requestToken.get()) speakAt(idx + 1)
+                                        }
                                     }
                                 }
                             }

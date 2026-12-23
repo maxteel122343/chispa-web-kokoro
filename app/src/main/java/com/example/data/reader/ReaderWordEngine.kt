@@ -105,26 +105,47 @@ object EyeGazeEstimator {
 class EyeGestureStateMachine(
     private val blinkClosedThreshold: Float = 0.28f,
     private val blinkOpenThreshold: Float = 0.65f,
+    private val gazeEyeOpenThreshold: Float = 0.45f,
     private var winkEnabled: Boolean = true,
     private var gazeEnabled: Boolean = false,
 ) {
     private data class GestureTuning(
         val triggerThreshold: Float,
         val neutralBand: Float,
+        val driftRecoveryBand: Float,
+        val driftRecoveryMs: Long,
         val smoothingAlpha: Float,
         val minHoldMs: Long,
         val cooldownMs: Long,
         val directionMargin: Float,
+        val winkClosedThreshold: Float,
+        val winkOpenThreshold: Float,
+        val winkAsymmetryMin: Float,
+        val winkMinHoldMs: Long,
+        val winkCooldownMs: Long,
+        val cheekTriggerThreshold: Float,
+        val cheekNeutralBand: Float,
+        val cheekDirectionMargin: Float,
+        val cheekMinHoldMs: Long,
     )
 
     private var sensitivity = ReaderEyeSensitivity.BALANCED
     private var browEnabled = false
     private var smileEnabled = false
     private var cheekEnabled = false
+    private var initialNeutralGazeX: Float = 0f
     private var neutralGazeX: Float = 0f
+    private var neutralLeftEyeOpen: Float = 0.92f
+    private var neutralRightEyeOpen: Float = 0.92f
     private var neutralFaceSignals: Map<String, Float> = emptyMap()
     private var calibrated: Boolean = false
-    private var mustReturnToNeutral: Boolean = false
+    /** Per-family locks prevent drift on one signal from deadlocking another. */
+    private var gazeLockedDirection: Int = 0 // 0 = armed, +1 = right, -1 = left
+    private var winkLocked: Boolean = false
+    private var faceLocked: Boolean = false
+    private var faceLockedDirection: Int = 0 // 0 = armed, +1 = right, -1 = left
+    private var gazeRecoverySinceMs: Long = 0L
+    private var lastFilteredGazeX: Float = 0f
     private var pendingGesture: EyeGestureEvent? = null
     private var pendingSinceMs: Long = 0L
     private var lastTriggerMs: Long = Long.MIN_VALUE / 2
@@ -143,6 +164,15 @@ class EyeGestureStateMachine(
         this.browEnabled = browEnabled
         this.smileEnabled = smileEnabled
         this.cheekEnabled = cheekEnabled
+        if (!gazeEnabled) {
+            gazeLockedDirection = 0
+            gazeRecoverySinceMs = 0L
+        }
+        if (!winkEnabled) winkLocked = false
+        if (!browEnabled && !smileEnabled && !cheekEnabled) {
+            faceLocked = false
+            faceLockedDirection = 0
+        }
         pendingGesture = null
         pendingSinceMs = 0L
     }
@@ -150,6 +180,7 @@ class EyeGestureStateMachine(
     @Synchronized
     fun setSensitivity(sensitivity: ReaderEyeSensitivity) {
         this.sensitivity = sensitivity
+        gazeRecoverySinceMs = 0L
         pendingGesture = null
         pendingSinceMs = 0L
     }
@@ -157,41 +188,69 @@ class EyeGestureStateMachine(
     @Synchronized
     fun calibrate(neutralSamples: List<EyeTrackingSample>): Boolean {
         if (neutralSamples.isEmpty()) return false
-        neutralGazeX = neutralSamples.map { it.gazeX }.average().toFloat()
+        val medianGaze = medianFloat(neutralSamples.map { it.gazeX })
+        initialNeutralGazeX = medianGaze
+        neutralGazeX = medianGaze
+        lastFilteredGazeX = medianGaze
         val neutralSignals = neutralSamples.map(::faceSignals)
         neutralFaceSignals = neutralSignals.first().keys.associateWith { key ->
-            neutralSignals.map { it.getValue(key) }.average().toFloat()
+            medianFloat(neutralSignals.map { it.getValue(key) })
         }
+        val medianLeftOpen = medianFloat(neutralSamples.map { it.leftEyeOpenProb })
+        val medianRightOpen = medianFloat(neutralSamples.map { it.rightEyeOpenProb })
+        neutralLeftEyeOpen = medianLeftOpen
+        neutralRightEyeOpen = medianRightOpen
         smoothedSample = EyeTrackingSample(
             timestampMs = neutralSamples.last().timestampMs,
-            gazeX = neutralGazeX,
-            leftEyeOpenProb = neutralSamples.map { it.leftEyeOpenProb }.average().toFloat(),
-            rightEyeOpenProb = neutralSamples.map { it.rightEyeOpenProb }.average().toFloat(),
-            browRaiseLeft = neutralSamples.map { it.browRaiseLeft }.average().toFloat(),
-            browRaiseRight = neutralSamples.map { it.browRaiseRight }.average().toFloat(),
-            browFurrowLeft = neutralSamples.map { it.browFurrowLeft }.average().toFloat(),
-            browFurrowRight = neutralSamples.map { it.browFurrowRight }.average().toFloat(),
-            smileLeft = neutralSamples.map { it.smileLeft }.average().toFloat(),
-            smileRight = neutralSamples.map { it.smileRight }.average().toFloat(),
-            cheekLiftLeft = neutralSamples.map { it.cheekLiftLeft }.average().toFloat(),
-            cheekLiftRight = neutralSamples.map { it.cheekLiftRight }.average().toFloat(),
+            gazeX = medianGaze,
+            leftEyeOpenProb = medianLeftOpen,
+            rightEyeOpenProb = medianRightOpen,
+            browRaiseLeft = neutralFaceSignals.getValue(BROW_RAISE_LEFT),
+            browRaiseRight = neutralFaceSignals.getValue(BROW_RAISE_RIGHT),
+            browFurrowLeft = neutralFaceSignals.getValue(BROW_FURROW_LEFT),
+            browFurrowRight = neutralFaceSignals.getValue(BROW_FURROW_RIGHT),
+            smileLeft = neutralFaceSignals.getValue(SMILE_LEFT),
+            smileRight = neutralFaceSignals.getValue(SMILE_RIGHT),
+            cheekLiftLeft = neutralFaceSignals.getValue(CHEEK_LIFT_LEFT),
+            cheekLiftRight = neutralFaceSignals.getValue(CHEEK_LIFT_RIGHT),
         )
         calibrated = true
-        mustReturnToNeutral = false
+        gazeLockedDirection = 0
+        winkLocked = false
+        faceLocked = false
+        faceLockedDirection = 0
+        gazeRecoverySinceMs = 0L
         pendingGesture = null
+        pendingSinceMs = 0L
         return true
     }
 
     @Synchronized
     fun reset() {
+        initialNeutralGazeX = 0f
         neutralGazeX = 0f
+        neutralLeftEyeOpen = 0.92f
+        neutralRightEyeOpen = 0.92f
+        lastFilteredGazeX = 0f
         calibrated = false
-        mustReturnToNeutral = false
+        gazeLockedDirection = 0
+        winkLocked = false
+        faceLocked = false
+        faceLockedDirection = 0
+        gazeRecoverySinceMs = 0L
         pendingGesture = null
         pendingSinceMs = 0L
         lastTriggerMs = Long.MIN_VALUE / 2
         neutralFaceSignals = emptyMap()
         smoothedSample = null
+    }
+
+    /** Clears pending hold state on brief face loss without discarding calibration. */
+    @Synchronized
+    fun onFaceLost() {
+        pendingGesture = null
+        pendingSinceMs = 0L
+        gazeRecoverySinceMs = 0L
     }
 
     @Synchronized
@@ -206,41 +265,120 @@ class EyeGestureStateMachine(
         }
 
         val tuning = sensitivity.tuning()
+        val prevGazeX = smoothedSample?.gazeX ?: sample.gazeX
         val filtered = smooth(sample, tuning.smoothingAlpha)
+        val gazeVelocity = abs(filtered.gazeX - prevGazeX)
+        lastFilteredGazeX = filtered.gazeX
+
         val relativeGaze = filtered.gazeX - neutralGazeX
         val faceSignalDeltas = faceSignals(filtered).mapValues { (key, value) ->
             (value - (neutralFaceSignals[key] ?: 0f)).coerceAtLeast(0f)
         }
-        val isGazeNeutral = !gazeEnabled || abs(relativeGaze) <= tuning.neutralBand
-        val bothEyesOpen = filtered.leftEyeOpenProb >= blinkOpenThreshold &&
-            filtered.rightEyeOpenProb >= blinkOpenThreshold
-        val eyesNeutral = (!winkEnabled && !gazeEnabled) || bothEyesOpen
-        val faceSignalsNeutral = faceSignalsAreNeutral(faceSignalDeltas, tuning.neutralBand)
-        val isNeutral = isGazeNeutral && eyesNeutral && faceSignalsNeutral
 
-        if (mustReturnToNeutral) {
-            if (isNeutral) {
-                mustReturnToNeutral = false
-                pendingGesture = null
-            }
-            return null
+        val leftDrop = (neutralLeftEyeOpen - filtered.leftEyeOpenProb).coerceAtLeast(0f)
+        val rightDrop = (neutralRightEyeOpen - filtered.rightEyeOpenProb).coerceAtLeast(0f)
+        val winkAsymmetry = abs(rightDrop - leftDrop)
+        val bothEyesOpenForWink = filtered.leftEyeOpenProb >= tuning.winkOpenThreshold &&
+            filtered.rightEyeOpenProb >= tuning.winkOpenThreshold
+        val winkReleased = bothEyesOpenForWink || (
+            filtered.leftEyeOpenProb >= 0.45f &&
+                filtered.rightEyeOpenProb >= 0.45f &&
+                winkAsymmetry <= tuning.winkAsymmetryMin * 0.5f
+            )
+        // Slight eyelid droop during lateral gaze is common on front cameras.
+        val eyesOpenForGaze = filtered.leftEyeOpenProb >= gazeEyeOpenThreshold &&
+            filtered.rightEyeOpenProb >= gazeEyeOpenThreshold
+        val faceSignalsNeutral = faceSignalsAreNeutral(
+            deltas = faceSignalDeltas,
+            releaseThreshold = tuning.neutralBand,
+            cheekReleaseThreshold = tuning.cheekNeutralBand,
+        )
+
+        // 1) Update per-family neutral locks independently so one drifted signal never stalls the rest.
+        if (winkLocked && winkReleased) {
+            winkLocked = false
         }
+        if (faceLocked) {
+            val oppositeCheek = cheekEnabled && (
+                (faceLockedDirection > 0 &&
+                    (faceSignalDeltas.getValue(CHEEK_LIFT_LEFT) - faceSignalDeltas.getValue(CHEEK_LIFT_RIGHT)) >=
+                    tuning.cheekDirectionMargin &&
+                    faceSignalDeltas.getValue(CHEEK_LIFT_LEFT) >= tuning.cheekTriggerThreshold) ||
+                    (faceLockedDirection < 0 &&
+                        (faceSignalDeltas.getValue(CHEEK_LIFT_RIGHT) - faceSignalDeltas.getValue(CHEEK_LIFT_LEFT)) >=
+                        tuning.cheekDirectionMargin &&
+                        faceSignalDeltas.getValue(CHEEK_LIFT_RIGHT) >= tuning.cheekTriggerThreshold)
+                )
+            if (faceSignalsNeutral || oppositeCheek) {
+                faceLocked = false
+                faceLockedDirection = 0
+            }
+        }
+        if (gazeEnabled && gazeLockedDirection != 0) {
+            val insideNeutral = abs(relativeGaze) <= tuning.neutralBand
+            val crossedToOpposite =
+                (gazeLockedDirection > 0 && relativeGaze <= -tuning.triggerThreshold) ||
+                    (gazeLockedDirection < 0 && relativeGaze >= tuning.triggerThreshold)
+            val calmInsideRecoveryBand =
+                abs(relativeGaze) <= tuning.driftRecoveryBand &&
+                    gazeVelocity <= MAX_SETTLE_VELOCITY
+
+            when {
+                insideNeutral || crossedToOpposite -> {
+                    gazeLockedDirection = 0
+                    gazeRecoverySinceMs = 0L
+                }
+                calmInsideRecoveryBand -> {
+                    if (gazeRecoverySinceMs == 0L) {
+                        gazeRecoverySinceMs = sample.timestampMs
+                    } else if (sample.timestampMs - gazeRecoverySinceMs >= tuning.driftRecoveryMs) {
+                        // User returned to a slightly shifted resting gaze; re-center gently and unlock.
+                        adaptNeutralGaze(filtered.gazeX, weight = 0.35f)
+                        gazeLockedDirection = 0
+                        gazeRecoverySinceMs = 0L
+                    }
+                }
+                else -> {
+                    gazeRecoverySinceMs = 0L
+                }
+            }
+        } else {
+            gazeRecoverySinceMs = 0L
+        }
+
+        // 2) Evaluate only unlocked gesture families.
+        val rightWinkActive = (filtered.rightEyeOpenProb <= tuning.winkClosedThreshold || rightDrop >= 0.34f) &&
+            filtered.leftEyeOpenProb >= tuning.winkOpenThreshold &&
+            (rightDrop - leftDrop) >= tuning.winkAsymmetryMin
+        val leftWinkActive = (filtered.leftEyeOpenProb <= tuning.winkClosedThreshold || leftDrop >= 0.34f) &&
+            filtered.rightEyeOpenProb >= tuning.winkOpenThreshold &&
+            (leftDrop - rightDrop) >= tuning.winkAsymmetryMin
 
         val detected = when {
             // Intentional single-eye wink only (ignores simultaneous blink of both eyes).
-            winkEnabled && filtered.rightEyeOpenProb <= blinkClosedThreshold && filtered.leftEyeOpenProb >= blinkOpenThreshold ->
+            winkEnabled && !winkLocked && rightWinkActive ->
                 EyeGestureEvent.WINK_RIGHT_NEXT
-            winkEnabled && filtered.leftEyeOpenProb <= blinkClosedThreshold && filtered.rightEyeOpenProb >= blinkOpenThreshold ->
+            winkEnabled && !winkLocked && leftWinkActive ->
                 EyeGestureEvent.WINK_LEFT_PREV
-            gazeEnabled && relativeGaze >= tuning.triggerThreshold && bothEyesOpen ->
+            gazeEnabled && gazeLockedDirection == 0 && eyesOpenForGaze &&
+                relativeGaze >= tuning.triggerThreshold ->
                 EyeGestureEvent.GAZE_RIGHT_NEXT
-            gazeEnabled && relativeGaze <= -tuning.triggerThreshold && bothEyesOpen ->
+            gazeEnabled && gazeLockedDirection == 0 && eyesOpenForGaze &&
+                relativeGaze <= -tuning.triggerThreshold ->
                 EyeGestureEvent.GAZE_LEFT_PREV
-            else -> detectFacialGesture(faceSignalDeltas, tuning)
+            !faceLocked -> detectFacialGesture(faceSignalDeltas, tuning)
+            else -> null
         }
 
         if (detected == null) {
             pendingGesture = null
+            // Very gentle baseline adaptation ONLY when idle and resting close to neutral.
+            if (gazeEnabled && gazeLockedDirection == 0 && eyesOpenForGaze &&
+                abs(relativeGaze) <= tuning.neutralBand * 0.85f &&
+                gazeVelocity <= MAX_SETTLE_VELOCITY
+            ) {
+                adaptNeutralGaze(filtered.gazeX, weight = IDLE_DRIFT_ADAPT_WEIGHT)
+            }
             return null
         }
 
@@ -252,23 +390,71 @@ class EyeGestureStateMachine(
 
         val heldMs = sample.timestampMs - pendingSinceMs
         val sinceLastMs = sample.timestampMs - lastTriggerMs
-        val minHoldMs = if (detected.isDirectionalFaceOrGazeGesture()) {
-            tuning.minHoldMs
-        } else {
-            170L
+        val minHoldMs = when (detected) {
+            EyeGestureEvent.WINK_RIGHT_NEXT,
+            EyeGestureEvent.WINK_LEFT_PREV,
+            -> tuning.winkMinHoldMs
+            EyeGestureEvent.CHEEK_LIFT_RIGHT_NEXT,
+            EyeGestureEvent.CHEEK_LIFT_LEFT_PREV,
+            -> tuning.cheekMinHoldMs
+            else -> tuning.minHoldMs
         }
-        val cooldownMs = if (detected.isDirectionalFaceOrGazeGesture()) {
-            tuning.cooldownMs
-        } else {
-            260L
+        val cooldownMs = when (detected) {
+            EyeGestureEvent.WINK_RIGHT_NEXT,
+            EyeGestureEvent.WINK_LEFT_PREV,
+            -> tuning.winkCooldownMs
+            else -> tuning.cooldownMs
         }
         if (heldMs >= minHoldMs && sinceLastMs >= cooldownMs) {
-            mustReturnToNeutral = true
+            when (detected) {
+                EyeGestureEvent.GAZE_RIGHT_NEXT -> gazeLockedDirection = 1
+                EyeGestureEvent.GAZE_LEFT_PREV -> gazeLockedDirection = -1
+                EyeGestureEvent.WINK_RIGHT_NEXT,
+                EyeGestureEvent.WINK_LEFT_PREV,
+                -> winkLocked = true
+                EyeGestureEvent.CHEEK_LIFT_RIGHT_NEXT,
+                EyeGestureEvent.BROW_RAISE_RIGHT_NEXT,
+                EyeGestureEvent.BROW_FURROW_RIGHT_NEXT,
+                EyeGestureEvent.SMILE_RIGHT_NEXT,
+                -> {
+                    faceLocked = true
+                    faceLockedDirection = 1
+                }
+                EyeGestureEvent.CHEEK_LIFT_LEFT_PREV,
+                EyeGestureEvent.BROW_RAISE_LEFT_PREV,
+                EyeGestureEvent.BROW_FURROW_LEFT_PREV,
+                EyeGestureEvent.SMILE_LEFT_PREV,
+                -> {
+                    faceLocked = true
+                    faceLockedDirection = -1
+                }
+            }
+            gazeRecoverySinceMs = 0L
             pendingGesture = null
+            pendingSinceMs = 0L
             lastTriggerMs = sample.timestampMs
             return detected
         }
         return null
+    }
+
+    private fun adaptNeutralGaze(currentGazeX: Float, weight: Float) {
+        val next = neutralGazeX + weight * (currentGazeX - neutralGazeX)
+        neutralGazeX = next.coerceIn(
+            initialNeutralGazeX - MAX_BASELINE_DRIFT,
+            initialNeutralGazeX + MAX_BASELINE_DRIFT,
+        )
+    }
+
+    private fun medianFloat(values: List<Float>): Float {
+        if (values.isEmpty()) return 0f
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) * 0.5f
+        }
     }
 
     private fun smooth(sample: EyeTrackingSample, gazeAlpha: Float): EyeTrackingSample {
@@ -294,9 +480,9 @@ class EyeGestureStateMachine(
                 smileLeft = previous.smileLeft + gazeAlpha * (sample.smileLeft - previous.smileLeft),
                 smileRight = previous.smileRight + gazeAlpha * (sample.smileRight - previous.smileRight),
                 cheekLiftLeft = previous.cheekLiftLeft +
-                    gazeAlpha * (sample.cheekLiftLeft - previous.cheekLiftLeft),
+                    max(gazeAlpha, 0.55f) * (sample.cheekLiftLeft - previous.cheekLiftLeft),
                 cheekLiftRight = previous.cheekLiftRight +
-                    gazeAlpha * (sample.cheekLiftRight - previous.cheekLiftRight),
+                    max(gazeAlpha, 0.55f) * (sample.cheekLiftRight - previous.cheekLiftRight),
             )
         }
         smoothedSample = filtered
@@ -314,7 +500,11 @@ class EyeGestureStateMachine(
         CHEEK_LIFT_RIGHT to sample.cheekLiftRight,
     )
 
-    private fun faceSignalsAreNeutral(deltas: Map<String, Float>, releaseThreshold: Float): Boolean {
+    private fun faceSignalsAreNeutral(
+        deltas: Map<String, Float>,
+        releaseThreshold: Float,
+        cheekReleaseThreshold: Float,
+    ): Boolean {
         if (browEnabled && maxOf(
                 deltas.getValue(BROW_RAISE_LEFT),
                 deltas.getValue(BROW_RAISE_RIGHT),
@@ -328,7 +518,7 @@ class EyeGestureStateMachine(
             return false
         }
         return !cheekEnabled ||
-            maxOf(deltas.getValue(CHEEK_LIFT_LEFT), deltas.getValue(CHEEK_LIFT_RIGHT)) <= releaseThreshold
+            maxOf(deltas.getValue(CHEEK_LIFT_LEFT), deltas.getValue(CHEEK_LIFT_RIGHT)) <= cheekReleaseThreshold
     }
 
     private fun detectFacialGesture(
@@ -340,14 +530,16 @@ class EyeGestureStateMachine(
                 directionalCandidate(
                     deltas.getValue(BROW_RAISE_LEFT),
                     deltas.getValue(BROW_RAISE_RIGHT),
-                    tuning,
+                    tuning.triggerThreshold,
+                    tuning.directionMargin,
                     EyeGestureEvent.BROW_RAISE_LEFT_PREV,
                     EyeGestureEvent.BROW_RAISE_RIGHT_NEXT,
                 )?.let { add(it) }
                 directionalCandidate(
                     deltas.getValue(BROW_FURROW_LEFT),
                     deltas.getValue(BROW_FURROW_RIGHT),
-                    tuning,
+                    tuning.triggerThreshold,
+                    tuning.directionMargin,
                     EyeGestureEvent.BROW_FURROW_LEFT_PREV,
                     EyeGestureEvent.BROW_FURROW_RIGHT_NEXT,
                 )?.let { add(it) }
@@ -356,7 +548,8 @@ class EyeGestureStateMachine(
                 directionalCandidate(
                     deltas.getValue(SMILE_LEFT),
                     deltas.getValue(SMILE_RIGHT),
-                    tuning,
+                    tuning.triggerThreshold,
+                    tuning.directionMargin,
                     EyeGestureEvent.SMILE_LEFT_PREV,
                     EyeGestureEvent.SMILE_RIGHT_NEXT,
                 )?.let { add(it) }
@@ -365,7 +558,8 @@ class EyeGestureStateMachine(
                 directionalCandidate(
                     deltas.getValue(CHEEK_LIFT_LEFT),
                     deltas.getValue(CHEEK_LIFT_RIGHT),
-                    tuning,
+                    tuning.cheekTriggerThreshold,
+                    tuning.cheekDirectionMargin,
                     EyeGestureEvent.CHEEK_LIFT_LEFT_PREV,
                     EyeGestureEvent.CHEEK_LIFT_RIGHT_NEXT,
                 )?.let { add(it) }
@@ -377,14 +571,15 @@ class EyeGestureStateMachine(
     private fun directionalCandidate(
         leftValue: Float,
         rightValue: Float,
-        tuning: GestureTuning,
+        triggerThreshold: Float,
+        directionMargin: Float,
         leftEvent: EyeGestureEvent,
         rightEvent: EyeGestureEvent,
     ): GestureCandidate? {
         val difference = rightValue - leftValue
         val strength = abs(difference)
-        if (maxOf(leftValue, rightValue) < tuning.triggerThreshold ||
-            strength < tuning.directionMargin
+        if (maxOf(leftValue, rightValue) < triggerThreshold ||
+            strength < directionMargin
         ) {
             return null
         }
@@ -416,31 +611,67 @@ class EyeGestureStateMachine(
     private fun ReaderEyeSensitivity.tuning(): GestureTuning = when (this) {
         ReaderEyeSensitivity.HIGH -> GestureTuning(
             triggerThreshold = 0.15f,
-            neutralBand = 0.06f,
+            neutralBand = 0.08f,
+            driftRecoveryBand = 0.115f,
+            driftRecoveryMs = 550L,
             smoothingAlpha = 0.65f,
             minHoldMs = 80L,
-            cooldownMs = 320L,
+            cooldownMs = 300L,
             directionMargin = 0.07f,
+            winkClosedThreshold = 0.48f,
+            winkOpenThreshold = 0.50f,
+            winkAsymmetryMin = 0.22f,
+            winkMinHoldMs = 80L,
+            winkCooldownMs = 250L,
+            cheekTriggerThreshold = 0.11f,
+            cheekNeutralBand = 0.055f,
+            cheekDirectionMargin = 0.055f,
+            cheekMinHoldMs = 90L,
         )
         ReaderEyeSensitivity.BALANCED -> GestureTuning(
             triggerThreshold = 0.20f,
-            neutralBand = 0.09f,
+            neutralBand = 0.11f,
+            driftRecoveryBand = 0.15f,
+            driftRecoveryMs = 600L,
             smoothingAlpha = 0.50f,
             minHoldMs = 120L,
-            cooldownMs = 420L,
+            cooldownMs = 380L,
             directionMargin = 0.10f,
+            winkClosedThreshold = 0.42f,
+            winkOpenThreshold = 0.55f,
+            winkAsymmetryMin = 0.28f,
+            winkMinHoldMs = 110L,
+            winkCooldownMs = 300L,
+            cheekTriggerThreshold = 0.15f,
+            cheekNeutralBand = 0.075f,
+            cheekDirectionMargin = 0.075f,
+            cheekMinHoldMs = 115L,
         )
         ReaderEyeSensitivity.PRECISE -> GestureTuning(
             triggerThreshold = 0.28f,
-            neutralBand = 0.12f,
+            neutralBand = 0.15f,
+            driftRecoveryBand = 0.21f,
+            driftRecoveryMs = 650L,
             smoothingAlpha = 0.38f,
             minHoldMs = 160L,
-            cooldownMs = 600L,
+            cooldownMs = 520L,
             directionMargin = 0.14f,
+            winkClosedThreshold = 0.34f,
+            winkOpenThreshold = 0.62f,
+            winkAsymmetryMin = 0.34f,
+            winkMinHoldMs = 150L,
+            winkCooldownMs = 380L,
+            cheekTriggerThreshold = 0.22f,
+            cheekNeutralBand = 0.105f,
+            cheekDirectionMargin = 0.105f,
+            cheekMinHoldMs = 150L,
         )
     }
 
     private companion object {
+        const val MAX_BASELINE_DRIFT = 0.25f
+        const val MAX_SETTLE_VELOCITY = 0.05f
+        const val IDLE_DRIFT_ADAPT_WEIGHT = 0.015f
         const val BROW_RAISE_LEFT = "browRaiseLeft"
         const val BROW_RAISE_RIGHT = "browRaiseRight"
         const val BROW_FURROW_LEFT = "browFurrowLeft"
@@ -460,6 +691,23 @@ object ReaderWordEngine {
         text.trim()
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
+
+    /** Clamped inter-word horizontal gap in dp for FlowRow word rendering. */
+    fun computeWordGapDp(wordSpacingDp: Float): Float =
+        wordSpacingDp.coerceIn(
+            com.example.data.model.ReaderPreferences.MIN_WORD_SPACING_DP,
+            com.example.data.model.ReaderPreferences.MAX_WORD_SPACING_DP,
+        )
+
+    /**
+     * Extra letter spacing in sp applied ONLY to space characters in prose blocks.
+     * Returns 0f at or below default so normal reading keeps native font spacing untouched.
+     */
+    fun computeExtraSpaceSp(wordSpacingDp: Float): Float {
+        val clamped = computeWordGapDp(wordSpacingDp)
+        val delta = clamped - com.example.data.model.ReaderPreferences.DEFAULT_WORD_SPACING_DP
+        return if (delta <= 0f) 0f else delta * 0.65f
+    }
 
     fun buildBlockKey(fileName: String, globalIndex: Int, text: String): String {
         val snippet = text.trim().take(80)
@@ -526,4 +774,63 @@ object ReaderWordEngine {
 
     fun recordRepeatStart(existing: ReaderBlockStats): ReaderBlockStats =
         existing.copy(repetitions = existing.repetitions + 1)
+
+    /** Records approximate reading time when leaving a block early without altering best completion record. */
+    fun recordPartialBlockExit(
+        existing: ReaderBlockStats,
+        elapsedMs: Long,
+    ): ReaderBlockStats {
+        val safeElapsed = elapsedMs.coerceAtLeast(0L)
+        if (safeElapsed < 1000L) return existing
+        return existing.copy(lastAttemptMs = safeElapsed)
+    }
+
+    /** Compact rounded-seconds label shown discreetly at the bottom of a read paragraph (e.g. "60 s"). */
+    fun formatParagraphDuration(ms: Long): String {
+        val totalSeconds = (ms.coerceAtLeast(0L) / 1000.0).roundToLong()
+        return "$totalSeconds s"
+    }
+
+    /**
+     * Computes vertical scroll adjustment in pixels for a visible active paragraph in continuous mode.
+     * - Smooth-follow mode keeps the viewport calm inside a comfortable reading band and glides gently
+     *   rather than pulling every newly active block straight to the top edge.
+     * - Normal mode still glides smoothly with slight top breathing room instead of an abrupt snap.
+     */
+    fun computeContinuousScrollDeltaPx(
+        itemTopPx: Int,
+        itemHeightPx: Int,
+        viewportStartPx: Int,
+        viewportEndPx: Int,
+        smoothFollowEnabled: Boolean,
+    ): Float {
+        val viewportHeight = (viewportEndPx - viewportStartPx).coerceAtLeast(1)
+        val itemBottom = itemTopPx + itemHeightPx.coerceAtLeast(0)
+        return if (smoothFollowEnabled) {
+            val topComfort = viewportStartPx + (viewportHeight * 0.10f).toInt()
+            val bottomComfort = viewportStartPx + (viewportHeight * 0.70f).toInt()
+            val bottomGuard = viewportEndPx - (viewportHeight * 0.08f).toInt()
+            val desiredDownTop = viewportStartPx + (viewportHeight * 0.30f).toInt()
+            when {
+                itemBottom > bottomGuard -> {
+                    val isTall = itemHeightPx > (viewportHeight * 0.70f).toInt()
+                    val targetTop = if (isTall) {
+                        viewportStartPx + (viewportHeight * 0.10f).toInt()
+                    } else {
+                        desiredDownTop
+                    }
+                    (itemTopPx - targetTop).toFloat().coerceAtLeast(0f)
+                }
+                itemTopPx > bottomComfort ->
+                    (itemTopPx - (viewportStartPx + (viewportHeight * 0.40f).toInt())).toFloat()
+                itemTopPx < topComfort ->
+                    (itemTopPx - topComfort).toFloat()
+                else -> 0f
+            }
+        } else {
+            val normalTop = viewportStartPx + (viewportHeight * 0.08f).toInt()
+            val delta = itemTopPx - normalTop
+            if (kotlin.math.abs(delta) > 8) delta.toFloat() else 0f
+        }
+    }
 }

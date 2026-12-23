@@ -67,9 +67,15 @@ data class ReaderPreferences(
     val pageAlignment: ReaderPageAlignment = ReaderPageAlignment.LEFT,
     val fontChoice: ReaderFontChoice = ReaderFontChoice.SANS,
     val fontSizeSp: Float = 17f,
+    /** Gap between words in dp (default 4dp mirrors natural single-space prose). */
+    val wordSpacingDp: Float = DEFAULT_WORD_SPACING_DP,
     val backgroundTheme: ReaderBackgroundTheme = ReaderBackgroundTheme.PAPER,
     /** Audio TTS follow (scroll/page-turn). Completely separate from auto-advance word pacing. */
     val autoFollowPlayback: Boolean = true,
+    /** When ON, vertical mode glides gently to follow the reader's gaze instead of snapping blocks to the top. */
+    val smoothFollowReadingEnabled: Boolean = false,
+    /** When ON, read-aloud repeats only the active block until the reader moves to another block. */
+    val loopBlockAudioEnabled: Boolean = false,
     /** Separate word pacing & scoring mode (never tied to audio TTS follow). */
     val autoAdvanceEnabled: Boolean = false,
     val wordTimeLimitSec: Float = 2.5f,
@@ -84,11 +90,15 @@ data class ReaderPreferences(
     val eyeCheekLiftEnabled: Boolean = false,
 ) {
     fun clampedFontSizeSp(): Float = fontSizeSp.coerceIn(MIN_FONT_SP, MAX_FONT_SP)
+    fun clampedWordSpacingDp(): Float = wordSpacingDp.coerceIn(MIN_WORD_SPACING_DP, MAX_WORD_SPACING_DP)
     fun clampedWordTimeLimitSec(): Float = wordTimeLimitSec.coerceIn(MIN_WORD_TIME_SEC, MAX_WORD_TIME_SEC)
 
     companion object {
         const val MIN_FONT_SP = 13f
         const val MAX_FONT_SP = 26f
+        const val MIN_WORD_SPACING_DP = 2f
+        const val DEFAULT_WORD_SPACING_DP = 4f
+        const val MAX_WORD_SPACING_DP = 16f
         const val MIN_WORD_TIME_SEC = 0.5f
         const val MAX_WORD_TIME_SEC = 10.0f
     }
@@ -137,11 +147,13 @@ data class ReaderUiState(
     val contentDisplay: ReaderContentDisplay = ReaderContentDisplay.BOTH,
     val activeLineIndex: Int = 0,
     val currentPageIndex: Int = 0,
-    // Fullscreen reading mode (tap-to-toggle ONLY active when isFullscreen == true)
+    // Fullscreen & collapsible chrome (preserves page, scroll position, and zoom)
     val isFullscreen: Boolean = false,
     val fullscreenControlsVisible: Boolean = false,
+    val controlsCollapsed: Boolean = false,
     // Optional eye-tracking session state (always starts OFF for privacy on every launch)
     val eyeTrackingEnabled: Boolean = false,
+    val eyeCameraPreviewVisible: Boolean = false,
     val eyeTrackingStatus: com.example.data.reader.EyeTrackingUiStatus = com.example.data.reader.EyeTrackingUiStatus.OFF,
     val eyeTrackingCalibrationCollected: Int = 0,
     val eyeTrackingCalibrationTotal: Int = 12,

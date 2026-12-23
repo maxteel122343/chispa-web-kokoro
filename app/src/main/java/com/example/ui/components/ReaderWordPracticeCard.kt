@@ -7,10 +7,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,15 +22,14 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -47,18 +47,101 @@ import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSegment
 import com.example.data.model.ReaderUiState
 import com.example.data.reader.ReaderWordEngine
-import com.example.ui.theme.ChispaSpark
 import com.example.ui.theme.MonoFontFamily
 
+/**
+ * Interactive word flow with per-word timing labels above the active and already-read words.
+ * Embedded directly inside the active text block so text is never duplicated in two panels.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ReaderWordPracticeCard(
-    segment: ReaderSegment,
+fun ReaderInteractiveWordFlow(
+    words: List<String>,
+    safeWordIdx: Int,
     state: ReaderUiState,
     preferences: ReaderPreferences,
     palette: ReaderPalette,
     fontFamily: FontFamily,
     onSelectWord: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (words.isEmpty()) return
+    val wordGapDp = remember(preferences.wordSpacingDp) {
+        ReaderWordEngine.computeWordGapDp(preferences.wordSpacingDp)
+    }
+    val fontSizeSp = preferences.clampedFontSizeSp()
+
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(wordGapDp.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        words.forEachIndexed { idx, word ->
+            val isCurrent = idx == safeWordIdx && !state.blockCompleted
+            val recordedMs = state.wordDurationsMs[idx]
+            val timerLabel = when {
+                isCurrent -> ReaderWordEngine.formatWordSeconds(state.wordElapsedMs).replace(" s", "s")
+                recordedMs != null -> ReaderWordEngine.formatWordSeconds(recordedMs).replace(" s", "s")
+                else -> null
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onSelectWord(idx) }
+                    .testTag("reader_word_$idx"),
+            ) {
+                if (timerLabel != null) {
+                    Text(
+                        text = timerLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = MonoFontFamily,
+                            fontSize = 8.sp,
+                            lineHeight = 10.sp,
+                            color = if (isCurrent) palette.activeBorder else palette.muted,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+                Surface(
+                    color = if (isCurrent) palette.activeBg else Color.Transparent,
+                    shape = RoundedCornerShape(5.dp),
+                    border = if (isCurrent) BorderStroke(1.5.dp, palette.activeBorder) else null,
+                ) {
+                    Text(
+                        text = word,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontFamily = fontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * 1.24f).sp,
+                            color = if (isCurrent) palette.ink else palette.ink.copy(alpha = 0.90f),
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                        ),
+                        modifier = Modifier.padding(
+                            horizontal = if (isCurrent) 3.dp else 0.dp,
+                            vertical = 1.dp,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Slim single-row playback/word-stepping bar (prev, pause/resume, next, repeat, timer & score).
+ * Replaces the oversized standalone word card so reading text gets maximum vertical space.
+ */
+@Composable
+fun ReaderWordControlsBar(
+    segment: ReaderSegment,
+    state: ReaderUiState,
+    preferences: ReaderPreferences,
+    palette: ReaderPalette,
     onPreviousWord: () -> Unit,
     onAdvanceWord: () -> Unit,
     onTogglePause: () -> Unit,
@@ -82,43 +165,106 @@ fun ReaderWordPracticeCard(
 
     Surface(
         color = palette.pageBg,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, palette.border),
         modifier = modifier
             .fillMaxWidth()
             .testTag("reader_word_practice_card"),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // Header row: block timer, auto-advance score (separate from audio TTS follow), repeat
+        Column(modifier = Modifier.fillMaxWidth()) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 2.dp, end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Icon(
-                    Icons.Default.Timer,
-                    contentDescription = null,
-                    tint = ChispaSpark,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = if (state.blockCompleted) {
-                        "Bloco concluído · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
+                IconButton(
+                    onClick = onPreviousWord,
+                    enabled = safeWordIdx > 0,
+                    modifier = Modifier.testTag("reader_word_prev_button"),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = "Palavra anterior",
+                        tint = if (safeWordIdx > 0) palette.ink else palette.muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                IconButton(
+                    onClick = onTogglePause,
+                    modifier = Modifier.testTag("reader_word_pause_button"),
+                ) {
+                    Icon(
+                        if (state.isWordStudyPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (state.isWordStudyPaused) "Retomar" else "Pausar",
+                        tint = palette.ink,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onAdvanceWord,
+                    enabled = !state.blockCompleted,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(30.dp)
+                        .testTag("reader_word_next_button"),
+                ) {
+                    Text(
+                        if (safeWordIdx >= words.lastIndex) "Fim" else "Próx.",
+                        color = if (state.blockCompleted) palette.muted else palette.ink,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Avançar palavra",
+                        tint = if (state.blockCompleted) palette.muted else palette.ink,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    val primary = if (state.blockCompleted) {
+                        "Fim · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
                     } else {
-                        "Palavra ${safeWordIdx + 1}/${words.size} · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
-                    },
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontFamily = MonoFontFamily,
-                        color = palette.ink,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                        "${safeWordIdx + 1}/${words.size} · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
+                    }
+                    Text(
+                        text = primary,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            color = palette.ink,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (stats.bestRecordMs != null || stats.repetitions > 0) {
+                        Text(
+                            text = ReaderWordEngine.formatBlockStatsSummary(stats),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontSize = 8.sp,
+                                color = palette.muted,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("reader_block_stats_summary"),
+                        )
+                    }
+                }
 
                 if (preferences.autoAdvanceEnabled) {
                     val scoreColor = when {
@@ -126,228 +272,97 @@ fun ReaderWordPracticeCard(
                         state.sessionScore < 0 -> redAccent
                         else -> palette.muted
                     }
+                    val sign = if (state.sessionScore > 0) "+" else ""
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = scoreColor.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, scoreColor.copy(alpha = 0.45f)),
                         modifier = Modifier.testTag("reader_session_score_badge"),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            val sign = if (state.sessionScore > 0) "+" else ""
-                            Text(
-                                text = "Pts: $sign${state.sessionScore}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = MonoFontFamily,
-                                    color = scoreColor,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                            )
-                            val delta = state.lastScoreDelta
-                            if (delta != null && delta != 0) {
-                                Text(
-                                    text = if (delta > 0) "+1" else "-1",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = MonoFontFamily,
-                                        color = if (delta > 0) greenAccent else redAccent,
-                                        fontWeight = FontWeight.ExtraBold,
-                                    ),
-                                )
-                            }
-                        }
+                        Text(
+                            text = "$sign${state.sessionScore}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontSize = 10.sp,
+                                color = scoreColor,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
                     }
+                }
+
+                IconButton(
+                    onClick = onRepeatBlock,
+                    modifier = Modifier.testTag("reader_block_repeat_button"),
+                ) {
+                    Icon(
+                        Icons.Default.Replay,
+                        contentDescription = "Repetir bloco",
+                        tint = palette.muted,
+                        modifier = Modifier.size(17.dp),
+                    )
                 }
             }
 
-            // Progress bar for auto-advance word pacing (clearly distinct from audio TTS)
             AnimatedVisibility(visible = preferences.autoAdvanceEnabled && !state.blockCompleted) {
                 val frac = (state.wordElapsedMs.toFloat() / limitMs.toFloat()).coerceIn(0f, 1f)
                 LinearProgressIndicator(
                     progress = { frac },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 4.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .height(3.dp)
                         .testTag("reader_word_pacing_progress"),
                     color = if (state.isWordStudyPaused) palette.muted else greenAccent,
                     trackColor = palette.border,
                 )
             }
-
-            // Interactive word flow with discrete timer above the active word and recorded time above read words
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                words.forEachIndexed { idx, word ->
-                    val isCurrent = idx == safeWordIdx && !state.blockCompleted
-                    val recordedMs = state.wordDurationsMs[idx]
-                    val timerLabel = when {
-                        isCurrent -> ReaderWordEngine.formatWordSeconds(state.wordElapsedMs)
-                        recordedMs != null -> ReaderWordEngine.formatWordSeconds(recordedMs)
-                        else -> ""
-                    }
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onSelectWord(idx) }
-                            .padding(horizontal = 2.dp, vertical = 2.dp)
-                            .testTag("reader_word_$idx"),
-                    ) {
-                        Text(
-                            text = timerLabel.ifEmpty { " " },
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = MonoFontFamily,
-                                fontSize = 9.sp,
-                                color = if (isCurrent) palette.activeBorder else palette.muted,
-                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                            ),
-                            maxLines = 1,
-                        )
-                        Surface(
-                            color = if (isCurrent) palette.activeBg else Color.Transparent,
-                            shape = RoundedCornerShape(6.dp),
-                            border = if (isCurrent) BorderStroke(1.5.dp, palette.activeBorder) else null,
-                        ) {
-                            Text(
-                                text = word,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontFamily = fontFamily,
-                                    fontSize = (preferences.clampedFontSizeSp() * 0.92f).sp,
-                                    color = if (isCurrent) palette.ink else palette.ink.copy(alpha = 0.85f),
-                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                ),
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Stats summary (shown when completed or whenever prior record/repetitions exist)
-            val showSummary = state.blockCompleted || stats.lastAttemptMs != null || stats.repetitions > 0
-            if (showSummary) {
-                HorizontalDivider(color = palette.border)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = ReaderWordEngine.formatBlockStatsSummary(stats),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = MonoFontFamily,
-                            color = palette.muted,
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("reader_block_stats_summary"),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    TextButton(
-                        onClick = onRepeatBlock,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("reader_block_repeat_button"),
-                    ) {
-                        Icon(
-                            Icons.Default.Replay,
-                            contentDescription = "Repetir bloco",
-                            tint = ChispaSpark,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Repetir", color = ChispaSpark, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-            // Compact word controls (48dp touch targets)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onPreviousWord,
-                    enabled = safeWordIdx > 0,
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("reader_word_prev_button"),
-                    border = BorderStroke(1.dp, palette.border),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                        contentDescription = "Palavra anterior",
-                        tint = palette.ink,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                OutlinedButton(
-                    onClick = onTogglePause,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("reader_word_pause_button"),
-                    border = BorderStroke(1.dp, palette.border),
-                ) {
-                    Icon(
-                        if (state.isWordStudyPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = null,
-                        tint = palette.ink,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        if (state.isWordStudyPaused) "Retomar" else "Pausar",
-                        color = palette.ink,
-                        maxLines = 1,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onAdvanceWord,
-                    enabled = !state.blockCompleted,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("reader_word_next_button"),
-                    border = BorderStroke(1.dp, palette.border),
-                ) {
-                    Text(
-                        if (safeWordIdx >= words.lastIndex) "Concluir" else "Próxima",
-                        color = palette.ink,
-                        maxLines = 1,
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Icon(
-                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = "Avançar palavra",
-                        tint = palette.ink,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                if (!showSummary) {
-                    TextButton(
-                        onClick = onRepeatBlock,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("reader_block_repeat_button"),
-                    ) {
-                        Icon(
-                            Icons.Default.Replay,
-                            contentDescription = "Repetir bloco",
-                            tint = palette.muted,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
         }
+    }
+}
+
+@Composable
+fun ReaderWordPracticeCard(
+    segment: ReaderSegment,
+    state: ReaderUiState,
+    preferences: ReaderPreferences,
+    palette: ReaderPalette,
+    fontFamily: FontFamily,
+    onSelectWord: (Int) -> Unit,
+    onPreviousWord: () -> Unit,
+    onAdvanceWord: () -> Unit,
+    onTogglePause: () -> Unit,
+    onRepeatBlock: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val words = remember(segment.globalIndex, segment.text) {
+        ReaderWordEngine.splitIntoWords(segment.text)
+    }
+    if (words.isEmpty()) return
+    val safeWordIdx = state.activeWordIndex.coerceIn(0, words.lastIndex)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ReaderWordControlsBar(
+            segment = segment,
+            state = state,
+            preferences = preferences,
+            palette = palette,
+            onPreviousWord = onPreviousWord,
+            onAdvanceWord = onAdvanceWord,
+            onTogglePause = onTogglePause,
+            onRepeatBlock = onRepeatBlock,
+        )
+        ReaderInteractiveWordFlow(
+            words = words,
+            safeWordIdx = safeWordIdx,
+            state = state,
+            preferences = preferences,
+            palette = palette,
+            fontFamily = fontFamily,
+            onSelectWord = onSelectWord,
+        )
     }
 }

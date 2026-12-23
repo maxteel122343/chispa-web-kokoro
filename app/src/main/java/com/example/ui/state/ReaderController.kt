@@ -89,6 +89,22 @@ class ReaderController(
         scope.launch { preferencesStore.updateReaderPreferences { it.copy(fontSizeSp = clamped) } }
     }
 
+    fun setWordSpacingDp(spacingDp: Float) {
+        val clamped = spacingDp.coerceIn(
+            ReaderPreferences.MIN_WORD_SPACING_DP,
+            ReaderPreferences.MAX_WORD_SPACING_DP,
+        )
+        scope.launch { preferencesStore.updateReaderPreferences { it.copy(wordSpacingDp = clamped) } }
+    }
+
+    fun resetWordSpacing() {
+        scope.launch {
+            preferencesStore.updateReaderPreferences {
+                it.copy(wordSpacingDp = ReaderPreferences.DEFAULT_WORD_SPACING_DP)
+            }
+        }
+    }
+
     fun setBackgroundTheme(theme: ReaderBackgroundTheme) {
         scope.launch { preferencesStore.updateReaderPreferences { it.copy(backgroundTheme = theme) } }
     }
@@ -105,6 +121,22 @@ class ReaderController(
                     prev
                 }
             }
+        }
+    }
+
+    fun setSmoothFollowReadingEnabled(enabled: Boolean) {
+        scope.launch {
+            preferencesStore.updateReaderPreferences { it.copy(smoothFollowReadingEnabled = enabled) }
+        }
+    }
+
+    fun setLoopBlockAudioEnabled(enabled: Boolean) {
+        val snap = _state.value
+        scope.launch {
+            preferencesStore.updateReaderPreferences { it.copy(loopBlockAudioEnabled = enabled) }
+        }
+        if (snap.ttsPlaying && snap.sourceKind == ReaderSourceKind.PDF) {
+            startPdfTtsInternal(target = snap.ttsTarget, loopCurrentBlock = enabled)
         }
     }
 
@@ -129,6 +161,7 @@ class ReaderController(
         _state.update {
             it.copy(
                 eyeTrackingEnabled = enabled,
+                eyeCameraPreviewVisible = if (enabled) it.eyeCameraPreviewVisible else false,
                 eyeTrackingStatus = if (enabled) EyeTrackingUiStatus.STARTING else EyeTrackingUiStatus.OFF,
                 eyeTrackingCalibrationCollected = 0,
                 eyeTrackingFaceDetected = false,
@@ -138,10 +171,23 @@ class ReaderController(
         }
     }
 
+    fun setEyeCameraPreviewVisible(visible: Boolean) {
+        _state.update { prev ->
+            if (!prev.eyeTrackingEnabled && visible) prev else prev.copy(eyeCameraPreviewVisible = visible)
+        }
+    }
+
+    fun toggleEyeCameraPreview() {
+        _state.update { prev ->
+            if (!prev.eyeTrackingEnabled) prev else prev.copy(eyeCameraPreviewVisible = !prev.eyeCameraPreviewVisible)
+        }
+    }
+
     fun onEyePermissionDenied() {
         _state.update {
             it.copy(
                 eyeTrackingEnabled = false,
+                eyeCameraPreviewVisible = false,
                 eyeTrackingStatus = EyeTrackingUiStatus.ERROR,
                 eyeTrackingError = "Permissão de câmera negada. A leitura com os olhos permanece desativada.",
             )
@@ -151,6 +197,7 @@ class ReaderController(
 
     fun updateEyeTrackingSnapshot(snapshot: EyeTrackingSnapshot) {
         _state.update { prev ->
+            val failed = snapshot.status == EyeTrackingUiStatus.ERROR
             prev.copy(
                 eyeTrackingStatus = snapshot.status,
                 eyeTrackingCalibrationCollected = snapshot.calibrationCollected,
@@ -158,7 +205,8 @@ class ReaderController(
                 eyeTrackingFaceDetected = snapshot.faceDetected,
                 eyeTrackingLastGesture = snapshot.lastGestureLabel ?: prev.eyeTrackingLastGesture,
                 eyeTrackingError = snapshot.errorMessage,
-                eyeTrackingEnabled = if (snapshot.status == EyeTrackingUiStatus.ERROR) false else prev.eyeTrackingEnabled,
+                eyeTrackingEnabled = if (failed) false else prev.eyeTrackingEnabled,
+                eyeCameraPreviewVisible = if (failed) false else prev.eyeCameraPreviewVisible,
             )
         }
     }
@@ -194,29 +242,49 @@ class ReaderController(
     fun onEyeGesture(event: EyeGestureEvent) {
         if (!_state.value.eyeTrackingEnabled) return
         val prefs = preferences.value
+        val stepNext: () -> Unit = {
+            val snap = _state.value
+            if (snap.blockCompleted) {
+                if (snap.activeLineIndex < loadedSegments.lastIndex) {
+                    moveActiveLine(1)
+                }
+            } else {
+                advanceWord(intentional = true)
+            }
+        }
+        val stepPrev: () -> Unit = {
+            val snap = _state.value
+            if (snap.activeWordIndex <= 0) {
+                if (snap.activeLineIndex > 0) {
+                    moveActiveLine(-1)
+                }
+            } else {
+                previousWord()
+            }
+        }
         when (event) {
             EyeGestureEvent.WINK_RIGHT_NEXT ->
-                if (prefs.eyeWinkGesturesEnabled) advanceWord(intentional = true)
+                if (prefs.eyeWinkGesturesEnabled) stepNext()
             EyeGestureEvent.WINK_LEFT_PREV ->
-                if (prefs.eyeWinkGesturesEnabled) previousWord()
+                if (prefs.eyeWinkGesturesEnabled) stepPrev()
             EyeGestureEvent.GAZE_RIGHT_NEXT ->
-                if (prefs.eyeGazeGesturesEnabled) advanceWord(intentional = true)
+                if (prefs.eyeGazeGesturesEnabled) stepNext()
             EyeGestureEvent.GAZE_LEFT_PREV ->
-                if (prefs.eyeGazeGesturesEnabled) previousWord()
+                if (prefs.eyeGazeGesturesEnabled) stepPrev()
             EyeGestureEvent.BROW_RAISE_RIGHT_NEXT,
             EyeGestureEvent.BROW_FURROW_RIGHT_NEXT,
-            -> if (prefs.eyeBrowAsymmetryEnabled) advanceWord(intentional = true)
+            -> if (prefs.eyeBrowAsymmetryEnabled) stepNext()
             EyeGestureEvent.BROW_RAISE_LEFT_PREV,
             EyeGestureEvent.BROW_FURROW_LEFT_PREV,
-            -> if (prefs.eyeBrowAsymmetryEnabled) previousWord()
+            -> if (prefs.eyeBrowAsymmetryEnabled) stepPrev()
             EyeGestureEvent.SMILE_RIGHT_NEXT ->
-                if (prefs.eyeSmileAsymmetryEnabled) advanceWord(intentional = true)
+                if (prefs.eyeSmileAsymmetryEnabled) stepNext()
             EyeGestureEvent.SMILE_LEFT_PREV ->
-                if (prefs.eyeSmileAsymmetryEnabled) previousWord()
+                if (prefs.eyeSmileAsymmetryEnabled) stepPrev()
             EyeGestureEvent.CHEEK_LIFT_RIGHT_NEXT ->
-                if (prefs.eyeCheekLiftEnabled) advanceWord(intentional = true)
+                if (prefs.eyeCheekLiftEnabled) stepNext()
             EyeGestureEvent.CHEEK_LIFT_LEFT_PREV ->
-                if (prefs.eyeCheekLiftEnabled) previousWord()
+                if (prefs.eyeCheekLiftEnabled) stepPrev()
         }
     }
 
@@ -226,17 +294,54 @@ class ReaderController(
             prev.copy(
                 isFullscreen = entering,
                 fullscreenControlsVisible = false,
+                controlsCollapsed = false,
             )
         }
     }
 
     fun exitFullscreen() {
-        _state.update { it.copy(isFullscreen = false, fullscreenControlsVisible = false) }
+        _state.update {
+            it.copy(
+                isFullscreen = false,
+                fullscreenControlsVisible = false,
+                controlsCollapsed = false,
+            )
+        }
     }
 
     fun toggleFullscreenControls() {
         _state.update { prev ->
             if (!prev.isFullscreen) prev else prev.copy(fullscreenControlsVisible = !prev.fullscreenControlsVisible)
+        }
+    }
+
+    fun setControlsCollapsed(collapsed: Boolean) {
+        _state.update { prev ->
+            if (prev.isFullscreen) {
+                prev.copy(fullscreenControlsVisible = !collapsed, controlsCollapsed = false)
+            } else {
+                prev.copy(controlsCollapsed = collapsed)
+            }
+        }
+    }
+
+    fun toggleControlsCollapsed() {
+        _state.update { prev ->
+            if (prev.isFullscreen) {
+                prev.copy(fullscreenControlsVisible = !prev.fullscreenControlsVisible)
+            } else {
+                prev.copy(controlsCollapsed = !prev.controlsCollapsed)
+            }
+        }
+    }
+
+    /** Brings reader controls back without resetting page, scroll position, or zoom. */
+    fun revealControls() {
+        _state.update { prev ->
+            prev.copy(
+                controlsCollapsed = false,
+                fullscreenControlsVisible = if (prev.isFullscreen) true else prev.fullscreenControlsVisible,
+            )
         }
     }
 
@@ -274,7 +379,19 @@ class ReaderController(
     fun setActiveLineIndex(index: Int) {
         val maxIdx = (loadedSegments.size - 1).coerceAtLeast(0)
         val clamped = index.coerceIn(0, maxIdx)
-        val changed = clamped != _state.value.activeLineIndex
+        val prevSnap = _state.value
+        val changed = clamped != prevSnap.activeLineIndex
+        if (changed && !prevSnap.blockCompleted && prevSnap.blockElapsedMs >= 1000L) {
+            val prevKey = currentBlockKey(prevSnap)
+            val elapsed = prevSnap.blockElapsedMs
+            if (prevKey.isNotBlank()) {
+                scope.launch {
+                    preferencesStore.updateReaderBlockStats(prevKey) { existing ->
+                        ReaderWordEngine.recordPartialBlockExit(existing, elapsed)
+                    }
+                }
+            }
+        }
         _state.update { prev ->
             if (changed) {
                 prev.copy(
@@ -292,6 +409,14 @@ class ReaderController(
         if (changed) {
             lastTickAtMs = System.currentTimeMillis()
             if (!_state.value.isWordStudyPaused) ensureWordTimerRunning()
+            // In single-block loop mode, moving to a new block switches looping audio to the new block.
+            val currentSnap = _state.value
+            if (currentSnap.ttsPlaying &&
+                currentSnap.sourceKind == ReaderSourceKind.PDF &&
+                preferences.value.loopBlockAudioEnabled
+            ) {
+                startPdfTtsInternal(target = currentSnap.ttsTarget, loopCurrentBlock = true)
+            }
         }
     }
 
@@ -877,12 +1002,25 @@ class ReaderController(
             stopPdfTts()
             return
         }
+        startPdfTtsInternal(
+            target = target,
+            loopCurrentBlock = preferences.value.loopBlockAudioEnabled,
+        )
+    }
+
+    private fun startPdfTtsInternal(
+        target: ReaderTtsTarget,
+        loopCurrentBlock: Boolean,
+    ) {
+        val snap = _state.value
+        if (snap.sourceKind != ReaderSourceKind.PDF || loadedSegments.isEmpty()) return
         pauseAudioPlayback()
 
         val startFrom = snap.activeLineIndex.coerceIn(0, loadedSegments.lastIndex)
+        val endAt = if (loopCurrentBlock) startFrom else loadedSegments.lastIndex
         val playableEntries = mutableListOf<Triple<Int, String, String>>() // (globalIndex, text, langCode)
 
-        for (i in startFrom..loadedSegments.lastIndex) {
+        for (i in startFrom..endAt) {
             val seg = loadedSegments[i]
             val text = when (target) {
                 ReaderTtsTarget.ORIGINAL -> seg.text
@@ -907,6 +1045,9 @@ class ReaderController(
         }
 
         if (playableEntries.isEmpty()) {
+            if (loopCurrentBlock && snap.ttsPlaying) {
+                stopPdfTts()
+            }
             onBanner(
                 if (target == ReaderTtsTarget.TRANSLATED) {
                     "Traduza a parte atual antes de ouvir a tradução."
@@ -953,7 +1094,12 @@ class ReaderController(
                 " · voz do sistema (${getTargetLanguage(defaultLangCode).name})"
             }
         } else {
-            " (Kokoro em sequência)"
+            if (loopCurrentBlock) " · repetindo bloco" else " (Kokoro em sequência)"
+        }
+        val initialNotice = if (loopCurrentBlock) {
+            "Loop · Bloco ${startFrom + 1}$voiceNoticeSuffix"
+        } else {
+            "Bloco 1 de ${playableEntries.size}$voiceNoticeSuffix"
         }
 
         _state.update {
@@ -961,7 +1107,7 @@ class ReaderController(
                 ttsPlaying = true,
                 ttsTarget = target,
                 ttsActiveSegmentIndex = playableEntries.first().first,
-                ttsStatusNotice = "Bloco 1 de ${playableEntries.size}$voiceNoticeSuffix",
+                ttsStatusNotice = initialNotice,
                 errorMessage = null,
             )
         }
@@ -974,6 +1120,7 @@ class ReaderController(
             kokoroVoiceId = firstVoice,
             segmentKokoroVoices = segmentVoices,
             segmentLanguageCodes = segmentLanguageCodes,
+            loopSingleSegment = loopCurrentBlock,
             onStarted = {
                 _state.update { it.copy(ttsPlaying = true) }
             },
@@ -988,14 +1135,19 @@ class ReaderController(
                         " · voz do sistema (${getTargetLanguage(entry.third).name})"
                     }
                 } else {
-                    " (Kokoro em sequência)"
+                    if (loopCurrentBlock) " · repetindo bloco" else " (Kokoro em sequência)"
                 }
-                val autoFollow = preferences.value.autoFollowPlayback
+                val notice = if (loopCurrentBlock) {
+                    "Loop · Bloco ${startFrom + 1}$segNoticeSuffix"
+                } else {
+                    "Bloco ${localIdx + 1} de ${playableEntries.size}$segNoticeSuffix"
+                }
+                val autoFollow = preferences.value.autoFollowPlayback && !loopCurrentBlock
                 _state.update { prev ->
                     prev.copy(
                         // Always keep the spoken paragraph highlighted so the user never loses their place.
                         ttsActiveSegmentIndex = globalIdx,
-                        ttsStatusNotice = "Bloco ${localIdx + 1} de ${playableEntries.size}$segNoticeSuffix",
+                        ttsStatusNotice = notice,
                         // Only move activeLineIndex (which drives auto-scroll & auto-page-turn) when enabled.
                         activeLineIndex = if (autoFollow) globalIdx else prev.activeLineIndex,
                     )

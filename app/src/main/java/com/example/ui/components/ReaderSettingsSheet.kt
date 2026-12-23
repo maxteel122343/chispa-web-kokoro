@@ -32,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -41,6 +42,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.example.data.model.ReaderBackgroundTheme
 import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
@@ -133,12 +136,18 @@ fun ReaderSettingsSheet(
     onSetPageAlignment: (ReaderPageAlignment) -> Unit,
     onSetFontChoice: (ReaderFontChoice) -> Unit,
     onSetFontSizeSp: (Float) -> Unit,
+    onSetWordSpacingDp: (Float) -> Unit,
+    onResetWordSpacing: () -> Unit,
     onSetBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
     onSetAutoFollowPlayback: (Boolean) -> Unit,
+    onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
+    onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
     onSetAutoAdvanceEnabled: (Boolean) -> Unit,
     onSetWordTimeLimitSec: (Float) -> Unit,
     eyeTrackingEnabled: Boolean,
+    eyeCameraPreviewVisible: Boolean,
     onToggleEyeTracking: (Boolean) -> Unit,
+    onToggleEyeCameraPreview: (Boolean) -> Unit,
     onSetEyeWinkGesturesEnabled: (Boolean) -> Unit,
     onSetEyeGazeGesturesEnabled: (Boolean) -> Unit,
     onSetEyeGazeSensitivity: (ReaderEyeSensitivity) -> Unit,
@@ -265,6 +274,24 @@ fun ReaderSettingsSheet(
                 }
             }
 
+            GestureOptionRow(
+                title = "Acompanhamento suave da tela",
+                subtitle = "No modo vertical, mantém o texto numa faixa confortável e ajusta a rolagem suavemente em vez de puxar cada novo bloco para o topo.",
+                checked = preferences.smoothFollowReadingEnabled,
+                enabled = true,
+                onCheckedChange = onSetSmoothFollowReadingEnabled,
+                testTag = "reader_smooth_follow_toggle",
+            )
+
+            GestureOptionRow(
+                title = "Áudio do bloco repetido (loop)",
+                subtitle = "Lê em voz alta apenas o bloco atual e repete até você avançar para outro bloco.",
+                checked = preferences.loopBlockAudioEnabled,
+                enabled = true,
+                onCheckedChange = onSetLoopBlockAudioEnabled,
+                testTag = "reader_loop_block_audio_toggle",
+            )
+
             // 2) SEPARATE auto-advance word pacing & scoring mode
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -372,6 +399,19 @@ fun ReaderSettingsSheet(
                             ),
                         )
                     }
+
+                    GestureOptionRow(
+                        title = "Prévia da câmera (popup discreto)",
+                        subtitle = if (eyeTrackingEnabled) {
+                            "Arraste para reposicionar. Ocultar a prévia não desliga o rastreamento."
+                        } else {
+                            "Ative o controle por olhar para exibir a prévia local."
+                        },
+                        checked = eyeTrackingEnabled && eyeCameraPreviewVisible,
+                        enabled = eyeTrackingEnabled,
+                        onCheckedChange = onToggleEyeCameraPreview,
+                        testTag = "reader_eye_preview_settings_toggle",
+                    )
 
                     GestureOptionRow(
                         title = "Piscada direita / esquerda",
@@ -512,6 +552,66 @@ fun ReaderSettingsSheet(
                         activeTrackColor = ChispaSpark,
                     ),
                 )
+            }
+
+            // Word spacing (default = natural reading spacing)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val currentSpacing = preferences.clampedWordSpacingDp()
+                val isDefaultSpacing = abs(currentSpacing - ReaderPreferences.DEFAULT_WORD_SPACING_DP) < 0.05f
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Espaçamento entre palavras", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (isDefaultSpacing) {
+                            "${currentSpacing.roundToInt()} dp (padrão)"
+                        } else {
+                            "${currentSpacing.roundToInt()} dp"
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = MonoFontFamily,
+                            color = ChispaSparkDark,
+                        ),
+                        modifier = Modifier.testTag("reader_word_spacing_value"),
+                    )
+                }
+                Slider(
+                    value = currentSpacing,
+                    onValueChange = { raw -> onSetWordSpacingDp(raw.roundToInt().toFloat()) },
+                    valueRange = ReaderPreferences.MIN_WORD_SPACING_DP..ReaderPreferences.MAX_WORD_SPACING_DP,
+                    steps = (ReaderPreferences.MAX_WORD_SPACING_DP - ReaderPreferences.MIN_WORD_SPACING_DP).roundToInt() - 1,
+                    modifier = Modifier.testTag("reader_word_spacing_slider"),
+                    colors = SliderDefaults.colors(
+                        thumbColor = ChispaSpark,
+                        activeTrackColor = ChispaSpark,
+                    ),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Padrão normal com quebra de linha preservada.",
+                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onResetWordSpacing,
+                        enabled = !isDefaultSpacing,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_word_spacing_reset"),
+                    ) {
+                        Text(
+                            "Restaurar padrão",
+                            color = if (isDefaultSpacing) ChispaInkMuted else ChispaSparkDark,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
 
             // Background theme

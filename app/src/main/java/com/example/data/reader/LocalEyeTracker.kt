@@ -47,10 +47,13 @@ class LocalEyeTracker(
     private val context: Context,
     private val onStatus: (EyeTrackingSnapshot) -> Unit,
     private val onGesture: (EyeGestureEvent) -> Unit,
+    private val onPreviewFrame: ((Bitmap?) -> Unit)? = null,
 ) {
     companion object {
         const val CALIBRATION_SAMPLE_COUNT: Int = 12
         private const val FACE_MODEL_ASSET = "face_landmarker.task"
+        private const val PREVIEW_INTERVAL_MS = 100L
+        private const val PREVIEW_MAX_WIDTH_PX = 180
     }
 
     private val stateMachine = EyeGestureStateMachine(
@@ -74,6 +77,18 @@ class LocalEyeTracker(
     private var lastFaceDetectedState: Boolean? = null
     @Volatile
     private var lastInferenceTimestampMs = 0L
+    @Volatile
+    private var previewEnabled = false
+    @Volatile
+    private var lastPreviewTimestampMs = 0L
+
+    fun setPreviewEnabled(enabled: Boolean) {
+        previewEnabled = enabled
+        if (!enabled) {
+            lastPreviewTimestampMs = 0L
+            mainExecutor.execute { onPreviewFrame?.invoke(null) }
+        }
+    }
 
     fun setGestureConfig(
         winkEnabled: Boolean,
@@ -99,7 +114,7 @@ class LocalEyeTracker(
         if (!isRunning.compareAndSet(false, true)) return
 
         val generation = sessionGeneration.incrementAndGet()
-        resetCalibrationInternal()
+        resetCalibrationInternal(resetTimestamp = true)
         emitStatus(EyeTrackingSnapshot(status = EyeTrackingUiStatus.STARTING))
 
         val executor = Executors.newSingleThreadExecutor { runnable ->
@@ -183,7 +198,8 @@ class LocalEyeTracker(
     fun recalibrate() {
         if (!isRunning.get()) return
         synchronized(calibrationSamples) {
-            resetCalibrationInternal()
+            // Keep MediaPipe video timestamps monotonic across recalibration.
+            resetCalibrationInternal(resetTimestamp = false)
         }
         emitStatus(
             EyeTrackingSnapshot(
@@ -225,16 +241,20 @@ class LocalEyeTracker(
             activeDetector?.close()
         }
         synchronized(calibrationSamples) {
-            resetCalibrationInternal()
+            resetCalibrationInternal(resetTimestamp = true)
         }
+        mainExecutor.execute { onPreviewFrame?.invoke(null) }
         emitStatus(EyeTrackingSnapshot(status = EyeTrackingUiStatus.OFF))
     }
 
-    private fun resetCalibrationInternal() {
+    private fun resetCalibrationInternal(resetTimestamp: Boolean) {
         calibrationSamples.clear()
         stateMachine.reset()
         lastFaceDetectedState = null
-        lastInferenceTimestampMs = 0L
+        lastPreviewTimestampMs = 0L
+        if (resetTimestamp) {
+            lastInferenceTimestampMs = 0L
+        }
     }
 
     private fun analyzeFrame(
@@ -270,6 +290,20 @@ class LocalEyeTracker(
             }
             uprightBitmap = orientedBitmap
 
+            if (previewEnabled && onPreviewFrame != null &&
+                timestampMs - lastPreviewTimestampMs >= PREVIEW_INTERVAL_MS
+            ) {
+                lastPreviewTimestampMs = timestampMs
+                val previewCopy = createMirroredPreviewBitmap(orientedBitmap)
+                if (previewCopy != null) {
+                    mainExecutor.execute {
+                        if (previewEnabled && isCurrentSession(generation)) {
+                            onPreviewFrame.invoke(previewCopy)
+                        }
+                    }
+                }
+            }
+
             val result = faceLandmarker.detectForVideo(
                 BitmapImageBuilder(orientedBitmap).build(),
                 timestampMs,
@@ -301,8 +335,27 @@ class LocalEyeTracker(
         }
     }
 
+    private fun createMirroredPreviewBitmap(source: Bitmap): Bitmap? {
+        if (source.width <= 0 || source.height <= 0) return null
+        val scale = (PREVIEW_MAX_WIDTH_PX.toFloat() / source.width.toFloat()).coerceAtMost(1f)
+        val matrix = Matrix().apply {
+            // Mirror horizontally for natural selfie preview orientation.
+            postScale(-scale, scale)
+            postTranslate(source.width * scale, 0f)
+        }
+        val targetW = (source.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (source.height * scale).toInt().coerceAtLeast(1)
+        return runCatching {
+            val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            canvas.drawBitmap(source, matrix, null)
+            out
+        }.getOrNull()
+    }
+
     private fun handleNoFace(generation: Int) {
         if (!isCurrentSession(generation)) return
+        stateMachine.onFaceLost()
         if (lastFaceDetectedState == false) return
         lastFaceDetectedState = false
         val calibrated = stateMachine.isCalibrated()

@@ -5,11 +5,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,7 +22,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,7 +38,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +48,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -53,15 +60,20 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,6 +90,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -85,21 +98,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -129,9 +148,12 @@ import com.example.data.reader.EyeGestureEvent
 import com.example.data.reader.EyeTrackingSnapshot
 import com.example.data.reader.EyeTrackingUiStatus
 import com.example.data.reader.LocalEyeTracker
+import com.example.data.reader.ReaderWordEngine
+import com.example.ui.components.ReaderEyePreviewPopup
+import com.example.ui.components.ReaderInteractiveWordFlow
 import com.example.ui.components.ReaderPalette
 import com.example.ui.components.ReaderSettingsSheet
-import com.example.ui.components.ReaderWordPracticeCard
+import com.example.ui.components.ReaderWordControlsBar
 import com.example.ui.components.readerFontFamilyFor
 import com.example.ui.components.readerPaletteFor
 import com.example.ui.theme.ChispaSpark
@@ -156,11 +178,16 @@ fun ReaderScreen(
     onSetPageAlignment: (ReaderPageAlignment) -> Unit,
     onSetFontChoice: (ReaderFontChoice) -> Unit,
     onSetFontSizeSp: (Float) -> Unit,
+    onSetWordSpacingDp: (Float) -> Unit,
+    onResetWordSpacing: () -> Unit,
     onSetBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
     onSetAutoFollowPlayback: (Boolean) -> Unit,
+    onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
+    onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
     onSetAutoAdvanceEnabled: (Boolean) -> Unit,
     onSetWordTimeLimitSec: (Float) -> Unit,
     onSetEyeTrackingEnabled: (Boolean) -> Unit,
+    onToggleEyeCameraPreview: () -> Unit,
     onSetEyeWinkGesturesEnabled: (Boolean) -> Unit,
     onSetEyeGazeGesturesEnabled: (Boolean) -> Unit,
     onSetEyeGazeSensitivity: (ReaderEyeSensitivity) -> Unit,
@@ -173,6 +200,8 @@ fun ReaderScreen(
     onToggleFullscreen: () -> Unit,
     onExitFullscreen: () -> Unit,
     onToggleFullscreenControls: () -> Unit,
+    onSetControlsCollapsed: (Boolean) -> Unit,
+    onRevealControls: () -> Unit,
     onToggleWordStudyExpanded: () -> Unit,
     onScreenActiveChanged: (Boolean) -> Unit,
     onSelectWord: (Int) -> Unit,
@@ -203,11 +232,21 @@ fun ReaderScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var noticeDismissed by remember(state.fileName) { mutableStateOf(false) }
+    var eyeStatusExpanded by remember { mutableStateOf(false) }
+    var translationPanelExpanded by remember(state.fileName) { mutableStateOf(false) }
+    val hasEyeError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
+    LaunchedEffect(hasEyeError) {
+        if (hasEyeError) eyeStatusExpanded = true
+    }
+
     val eyeTracker = remember(context) {
         LocalEyeTracker(
             context = context,
             onStatus = onEyeTrackingSnapshot,
             onGesture = onEyeGesture,
+            onPreviewFrame = { frame -> previewBitmap = frame },
         )
     }
 
@@ -265,7 +304,17 @@ fun ReaderScreen(
         if (state.eyeTrackingEnabled && hasCameraPermission && state.sourceKind == ReaderSourceKind.PDF) {
             eyeTracker.start(lifecycleOwner)
         } else {
+            previewBitmap = null
             eyeTracker.stop()
+        }
+    }
+
+    // Toggling the preview NEVER interrupts eye tracking.
+    LaunchedEffect(eyeTracker, state.eyeTrackingEnabled, state.eyeCameraPreviewVisible) {
+        val showPreview = state.eyeTrackingEnabled && state.eyeCameraPreviewVisible
+        eyeTracker.setPreviewEnabled(showPreview)
+        if (!showPreview) {
+            previewBitmap = null
         }
     }
 
@@ -292,7 +341,7 @@ fun ReaderScreen(
         setSystemBarsVisible(context, view, visible = showBars)
     }
 
-    val controlsVisible = !state.isFullscreen || state.fullscreenControlsVisible
+    val controlsVisible = (!state.isFullscreen || state.fullscreenControlsVisible) && !state.controlsCollapsed
 
     val palette = remember(preferences.backgroundTheme) { readerPaletteFor(preferences.backgroundTheme) }
     val readerFont = remember(preferences.fontChoice) { readerFontFamilyFor(preferences.fontChoice) }
@@ -355,30 +404,51 @@ fun ReaderScreen(
     }
 
     val continuousListState = rememberLazyListState()
-    LaunchedEffect(state.activeLineIndex, preferences.viewMode) {
+    LaunchedEffect(state.activeLineIndex, preferences.viewMode, preferences.smoothFollowReadingEnabled) {
         if (preferences.viewMode == ReaderViewMode.CONTINUOUS && allSegments.isNotEmpty()) {
             val targetIdx = allSegments.indexOfFirst { it.globalIndex == state.activeLineIndex }
             if (targetIdx >= 0) {
-                continuousListState.animateScrollToItem(targetIdx)
+                val layoutInfo = continuousListState.layoutInfo
+                val visibleItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }
+                if (visibleItem == null) {
+                    continuousListState.animateScrollToItem(targetIdx)
+                } else {
+                    val deltaPx = ReaderWordEngine.computeContinuousScrollDeltaPx(
+                        itemTopPx = visibleItem.offset,
+                        itemHeightPx = visibleItem.size,
+                        viewportStartPx = layoutInfo.viewportStartOffset,
+                        viewportEndPx = layoutInfo.viewportEndOffset,
+                        smoothFollowEnabled = preferences.smoothFollowReadingEnabled,
+                    )
+                    if (deltaPx != 0f) {
+                        val durationMs = if (preferences.smoothFollowReadingEnabled) 380 else 240
+                        continuousListState.animateScrollBy(
+                            value = deltaPx,
+                            animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
+                        )
+                    }
+                }
             }
         }
     }
 
-    // Tap-to-toggle controls ONLY in fullscreen mode.
-    val stageFullscreenTapModifier = if (state.isFullscreen) {
-        Modifier.clickable(
-            interactionSource = remember { MutableInteractionSource() },
-            indication = null,
-            onClick = onToggleFullscreenControls,
-        )
-    } else {
-        Modifier
-    }
+    // Double-tap reveals controls when collapsed or expanded/fullscreen WITHOUT consuming drags,
+    // single paragraph taps, or pinch-to-zoom gestures.
+    val doubleTapToRevealEnabled = state.hasDocument && (!controlsVisible || state.isFullscreen)
+    val latestOnRevealControls by rememberUpdatedState(onRevealControls)
+    val stageDoubleTapModifier = Modifier.nonConsumingDoubleTap(
+        enabled = doubleTapToRevealEnabled,
+        onDoubleTap = { latestOnRevealControls() },
+    )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.stageBg)
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val screenWidth = maxWidth
+        val screenHeight = maxHeight
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.stageBg)
             .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
@@ -462,6 +532,16 @@ fun ReaderScreen(
                             )
                         }
                         if (state.hasDocument) {
+                            IconButton(
+                                onClick = { onSetControlsCollapsed(true) },
+                                modifier = Modifier.testTag("reader_collapse_controls_button"),
+                            ) {
+                                Icon(
+                                    Icons.Default.KeyboardArrowUp,
+                                    contentDescription = "Recolher controles",
+                                    tint = palette.ink,
+                                )
+                            }
                             IconButton(
                                 onClick = onToggleFullscreen,
                                 modifier = Modifier.testTag("reader_fullscreen_toggle"),
@@ -637,25 +717,47 @@ fun ReaderScreen(
                 exit = fadeOut() + shrinkVertically(),
             ) {
                 Column {
-                    if (!state.limitationNotice.isNullOrBlank()) {
+                    if (!state.limitationNotice.isNullOrBlank() && !noticeDismissed) {
                         Surface(
                             color = palette.pageBg,
                             border = BorderStroke(1.dp, palette.border),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                                .padding(horizontal = 12.dp, vertical = 2.dp),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(Icons.Default.Info, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
+                                Icon(
+                                    Icons.Default.Info,
+                                    contentDescription = null,
+                                    tint = palette.muted,
+                                    modifier = Modifier.size(14.dp),
+                                )
                                 Text(
                                     state.limitationNotice,
-                                    style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = palette.muted,
+                                        fontSize = 10.sp,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                IconButton(
+                                    onClick = { noticeDismissed = true },
+                                    modifier = Modifier.testTag("reader_dismiss_notice_button"),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Ocultar aviso",
+                                        tint = palette.muted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -665,16 +767,24 @@ fun ReaderScreen(
                         preferences = preferences,
                         palette = palette,
                         usedTargetLabel = "${usedTarget.flagEmoji} ${usedTarget.name}",
+                        eyeStatusExpanded = eyeStatusExpanded,
+                        onToggleEyeStatus = { eyeStatusExpanded = !eyeStatusExpanded },
+                        translationPanelExpanded = translationPanelExpanded,
+                        onToggleTranslationPanel = { translationPanelExpanded = !translationPanelExpanded },
                         onSetViewMode = onSetViewMode,
                         onSetContentDisplay = onSetContentDisplay,
                         onSelectSplitCount = onSelectSplitCount,
                         onTranslateNextPart = onTranslateNextPart,
                         onToggleWordStudyExpanded = onToggleWordStudyExpanded,
+                        onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
+                        onSetLoopBlockAudioEnabled = onSetLoopBlockAudioEnabled,
                     )
 
-                    // Live local eye-tracking status & calibration controls (only shown when active or error)
-                    AnimatedVisibility(visible = state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()) {
-                        val isError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
+                    // Compact live local eye-tracking status bar (collapsed behind eye icon unless expanded or error).
+                    val showEyeBar = (state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()) &&
+                        (eyeStatusExpanded || hasEyeError)
+                    AnimatedVisibility(visible = showEyeBar) {
+                        val isError = hasEyeError
                         Surface(
                             color = if (isError) {
                                 if (palette.isDark) Color(0xFF3B1518) else Color(0xFFFEE2E2)
@@ -682,43 +792,62 @@ fun ReaderScreen(
                                 palette.activeBg
                             },
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, if (isError) Color(0xFFDC2626).copy(alpha = 0.4f) else palette.activeBorder.copy(alpha = 0.5f)),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isError) Color(0xFFDC2626).copy(alpha = 0.4f) else palette.activeBorder.copy(alpha = 0.5f),
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .padding(horizontal = 12.dp, vertical = 2.dp)
                                 .testTag("reader_eye_tracking_status_bar"),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 0.dp, bottom = 0.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Icon(
                                     Icons.Default.Visibility,
                                     contentDescription = null,
                                     tint = if (isError) Color(0xFFDC2626) else ChispaSpark,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                                 Text(
                                     text = when {
                                         isError -> state.eyeTrackingError.orEmpty()
-                                        state.eyeTrackingStatus == EyeTrackingUiStatus.STARTING -> "Iniciando câmera frontal (local)…"
+                                        state.eyeTrackingStatus == EyeTrackingUiStatus.STARTING -> "Iniciando câmera local…"
                                         state.eyeTrackingStatus == EyeTrackingUiStatus.CALIBRATING ->
-                                            "Calibrando… olhe reto (${state.eyeTrackingCalibrationCollected}/${state.eyeTrackingCalibrationTotal})"
-                                        !state.eyeTrackingFaceDetected -> "Câmera local ativa · rosto não detectado"
+                                            "Calibrando (${state.eyeTrackingCalibrationCollected}/${state.eyeTrackingCalibrationTotal})"
+                                        !state.eyeTrackingFaceDetected -> "Sem rosto detectado"
                                         !state.eyeTrackingLastGesture.isNullOrBlank() ->
-                                            "Calibrado · ${state.eyeTrackingLastGesture}"
-                                        preferences.eyeWinkGesturesEnabled -> "Calibrado · piscada dir/esq (sem usar cabeça)"
-                                        else -> "Calibrado · nenhum gesto ativo"
+                                            "Ativo · ${state.eyeTrackingLastGesture}"
+                                        preferences.eyeGazeGesturesEnabled -> "Ativo · olhar / piscada"
+                                        preferences.eyeWinkGesturesEnabled -> "Ativo · piscada dir/esq"
+                                        else -> "Ativo · sem gesto ligado"
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = if (isError && !palette.isDark) Color(0xFF991B1B) else palette.ink,
                                     ),
                                     modifier = Modifier.weight(1f),
-                                    maxLines = 2,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 if (state.eyeTrackingEnabled) {
+                                    IconButton(
+                                        onClick = onToggleEyeCameraPreview,
+                                        modifier = Modifier.testTag("reader_eye_preview_toggle"),
+                                    ) {
+                                        Icon(
+                                            if (state.eyeCameraPreviewVisible) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                            contentDescription = if (state.eyeCameraPreviewVisible) {
+                                                "Ocultar prévia da câmera"
+                                            } else {
+                                                "Mostrar prévia da câmera"
+                                            },
+                                            tint = if (state.eyeCameraPreviewVisible) ChispaSpark else palette.ink,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                     IconButton(
                                         onClick = { eyeTracker.recalibrate() },
                                         modifier = Modifier.testTag("reader_eye_recalibrate_button"),
@@ -730,13 +859,16 @@ fun ReaderScreen(
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
-                                    TextButton(
+                                    IconButton(
                                         onClick = { requestToggleEyeTracking(false) },
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("reader_eye_stop_button"),
+                                        modifier = Modifier.testTag("reader_eye_stop_button"),
                                     ) {
-                                        Text("Desligar", color = ChispaSpark, fontWeight = FontWeight.SemiBold)
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Desligar leitura com os olhos",
+                                            tint = ChispaSpark,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
                                 }
                             }
@@ -745,32 +877,31 @@ fun ReaderScreen(
 
                     val activeSeg = state.activeSegment
                     if (state.wordStudyExpanded && activeSeg != null) {
-                        ReaderWordPracticeCard(
+                        ReaderWordControlsBar(
                             segment = activeSeg,
                             state = state,
                             preferences = preferences,
                             palette = palette,
-                            fontFamily = readerFont,
-                            onSelectWord = onSelectWord,
                             onPreviousWord = onPreviousWord,
                             onAdvanceWord = onAdvanceWord,
                             onTogglePause = onToggleWordStudyPause,
                             onRepeatBlock = onRepeatBlock,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
                         )
                     }
                 }
             }
 
-            // Reader Stage: STRICT horizontal paging (HorizontalPager) vs STRICT vertical scroll (LazyColumn)
+            // Reader Stage: STRICT horizontal paging (HorizontalPager) vs STRICT vertical scroll (LazyColumn).
+            // Eye-tracking uses the EXACT same paging/scrolling structure as normal reading mode.
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .then(stageFullscreenTapModifier)
+                    .then(stageDoubleTapModifier)
                     .padding(
-                        horizontal = if (state.isFullscreen && !controlsVisible) 8.dp else 12.dp,
-                        vertical = if (state.isFullscreen && !controlsVisible) 10.dp else 6.dp,
+                        horizontal = if (!controlsVisible) 8.dp else 12.dp,
+                        vertical = if (!controlsVisible) 8.dp else 4.dp,
                     ),
             ) {
                 val pageMaxWidth = if (maxWidth > 620.dp) 580.dp else maxWidth * 0.96f
@@ -787,11 +918,7 @@ fun ReaderScreen(
                             .testTag("reader_horizontal_pager"),
                     ) { pageIdx ->
                         val pageSegments = virtualPages.getOrNull(pageIdx).orEmpty()
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .then(stageFullscreenTapModifier),
-                        ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
                             Surface(
                                 color = palette.pageBg,
                                 shape = RoundedCornerShape(14.dp),
@@ -826,9 +953,14 @@ fun ReaderScreen(
                                             display = state.contentDisplay,
                                             isActive = seg.globalIndex == state.activeLineIndex,
                                             isTtsActive = seg.globalIndex == state.ttsActiveSegmentIndex,
+                                            wordStudyEnabled = state.wordStudyExpanded,
+                                            readerState = state,
+                                            preferences = preferences,
                                             fontFamily = readerFont,
                                             fontSizeSp = preferences.clampedFontSizeSp(),
+                                            wordSpacingDp = preferences.clampedWordSpacingDp(),
                                             palette = palette,
+                                            onSelectWord = onSelectWord,
                                             onClick = { onSelectLine(seg.globalIndex) },
                                         )
                                     }
@@ -876,15 +1008,57 @@ fun ReaderScreen(
                                     display = state.contentDisplay,
                                     isActive = seg.globalIndex == state.activeLineIndex,
                                     isTtsActive = seg.globalIndex == state.ttsActiveSegmentIndex,
+                                    wordStudyEnabled = state.wordStudyExpanded,
+                                    readerState = state,
+                                    preferences = preferences,
                                     fontFamily = readerFont,
                                     fontSizeSp = preferences.clampedFontSizeSp(),
+                                    wordSpacingDp = preferences.clampedWordSpacingDp(),
                                     palette = palette,
+                                    onSelectWord = onSelectWord,
                                     onClick = { onSelectLine(seg.globalIndex) },
                                 )
                             }
                         }
                     }
                 }
+
+                // Clear, discreet pill to restore controls when collapsed or in fullscreen.
+                if (!controlsVisible) {
+                    Surface(
+                        onClick = onRevealControls,
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.pageBg.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, palette.border),
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 6.dp)
+                            .minimumInteractiveComponentSize()
+                            .testTag("reader_show_controls_chip"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = ChispaSpark,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                "Controles",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                    }
+                }
+
             }
 
             // Bottom bar: paged nav + Kokoro sequential TTS (smoothly hidden in pure fullscreen)
@@ -896,70 +1070,16 @@ fun ReaderScreen(
                 Surface(
                     color = palette.pageBg,
                     tonalElevation = 2.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding(),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column {
                         HorizontalDivider(color = palette.border)
-                        if (preferences.viewMode == ReaderViewMode.PAGED) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val prev = (pagerState.currentPage - 1).coerceAtLeast(0)
-                                        coroutineScope.launch { pagerState.animateScrollToPage(prev) }
-                                        onSetPageIndex(prev)
-                                        virtualPages.getOrNull(prev)?.firstOrNull()?.let { onSelectLine(it.globalIndex) }
-                                    },
-                                    enabled = pagerState.currentPage > 0,
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("reader_prev_page"),
-                                    border = BorderStroke(1.dp, palette.border),
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Anterior", color = palette.ink)
-                                }
-                                Text(
-                                    "Página ${pagerState.currentPage + 1} de $totalPages",
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontFamily = MonoFontFamily,
-                                        color = palette.ink,
-                                    ),
-                                )
-                                OutlinedButton(
-                                    onClick = {
-                                        val next = (pagerState.currentPage + 1).coerceAtMost(totalPages - 1)
-                                        coroutineScope.launch { pagerState.animateScrollToPage(next) }
-                                        onSetPageIndex(next)
-                                        virtualPages.getOrNull(next)?.firstOrNull()?.let { onSelectLine(it.globalIndex) }
-                                    },
-                                    enabled = pagerState.currentPage < totalPages - 1,
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("reader_next_page"),
-                                    border = BorderStroke(1.dp, palette.border),
-                                ) {
-                                    Text("Próxima", color = palette.ink)
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-
                         AnimatedVisibility(visible = state.ttsPlaying && !state.ttsStatusNotice.isNullOrBlank()) {
-                            val autoFollowSuffix = if (!preferences.autoFollowPlayback) " · Rolagem/página automática pausada" else ""
+                            val autoFollowSuffix = if (!preferences.autoFollowPlayback) " · Rolagem pausada" else ""
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                                    .padding(horizontal = 12.dp, vertical = 2.dp)
                                     .testTag("reader_tts_status_row"),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -968,13 +1088,14 @@ fun ReaderScreen(
                                     Icons.AutoMirrored.Filled.VolumeUp,
                                     contentDescription = null,
                                     tint = ChispaSpark,
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(13.dp),
                                 )
                                 Text(
                                     text = "${state.ttsStatusNotice.orEmpty()}$autoFollowSuffix",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = MonoFontFamily,
                                         color = palette.muted,
+                                        fontSize = 10.sp,
                                     ),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -982,33 +1103,86 @@ fun ReaderScreen(
                             }
                         }
 
+                        // Compact single bottom row saving ~50dp of vertical reading space.
+                        val origPlaying = state.ttsPlaying && state.ttsTarget == ReaderTtsTarget.ORIGINAL
+                        val transPlaying = state.ttsPlaying && state.ttsTarget == ReaderTtsTarget.TRANSLATED
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val origPlaying = state.ttsPlaying && state.ttsTarget == ReaderTtsTarget.ORIGINAL
-                            val transPlaying = state.ttsPlaying && state.ttsTarget == ReaderTtsTarget.TRANSLATED
+                            if (preferences.viewMode == ReaderViewMode.PAGED) {
+                                IconButton(
+                                    onClick = {
+                                        val prev = (pagerState.currentPage - 1).coerceAtLeast(0)
+                                        coroutineScope.launch { pagerState.animateScrollToPage(prev) }
+                                        onSetPageIndex(prev)
+                                        virtualPages.getOrNull(prev)?.firstOrNull()?.let { onSelectLine(it.globalIndex) }
+                                    },
+                                    enabled = pagerState.currentPage > 0,
+                                    modifier = Modifier.testTag("reader_prev_page"),
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Página anterior",
+                                        tint = if (pagerState.currentPage > 0) palette.ink else palette.muted,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Text(
+                                    "${pagerState.currentPage + 1}/$totalPages",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = MonoFontFamily,
+                                        color = palette.ink,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    maxLines = 1,
+                                )
+                                IconButton(
+                                    onClick = {
+                                        val next = (pagerState.currentPage + 1).coerceAtMost(totalPages - 1)
+                                        coroutineScope.launch { pagerState.animateScrollToPage(next) }
+                                        onSetPageIndex(next)
+                                        virtualPages.getOrNull(next)?.firstOrNull()?.let { onSelectLine(it.globalIndex) }
+                                    },
+                                    enabled = pagerState.currentPage < totalPages - 1,
+                                    modifier = Modifier.testTag("reader_next_page"),
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.ArrowForward,
+                                        contentDescription = "Próxima página",
+                                        tint = if (pagerState.currentPage < totalPages - 1) palette.ink else palette.muted,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
                             OutlinedButton(
                                 onClick = { onPlayPdfTts(ReaderTtsTarget.ORIGINAL) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 48.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .height(36.dp)
                                     .testTag("reader_tts_original_button"),
                                 border = BorderStroke(1.dp, if (origPlaying) ChispaSpark else palette.border),
                             ) {
                                 Icon(
-                                    if (origPlaying) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                                    when {
+                                        origPlaying -> Icons.Default.Stop
+                                        preferences.loopBlockAudioEnabled -> Icons.Default.Repeat
+                                        else -> Icons.AutoMirrored.Filled.VolumeUp
+                                    },
                                     contentDescription = null,
                                     tint = if (origPlaying) ChispaSpark else palette.ink,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    if (origPlaying) "Parar" else "Ouvir original",
+                                    if (origPlaying) "Parar" else "Original",
                                     color = palette.ink,
+                                    style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1016,9 +1190,11 @@ fun ReaderScreen(
                             Button(
                                 onClick = { onPlayPdfTts(ReaderTtsTarget.TRANSLATED) },
                                 enabled = state.translatedPartCount > 0 || transPlaying,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 48.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .height(36.dp)
                                     .testTag("reader_tts_translated_button"),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = ChispaSpark,
@@ -1026,13 +1202,18 @@ fun ReaderScreen(
                                 ),
                             ) {
                                 Icon(
-                                    if (transPlaying) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                                    when {
+                                        transPlaying -> Icons.Default.Stop
+                                        preferences.loopBlockAudioEnabled -> Icons.Default.Repeat
+                                        else -> Icons.AutoMirrored.Filled.VolumeUp
+                                    },
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    if (transPlaying) "Parar" else "Ouvir tradução",
+                                    if (transPlaying) "Parar" else "Tradução",
+                                    style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1042,7 +1223,12 @@ fun ReaderScreen(
                                     onClick = onStopPdfTts,
                                     modifier = Modifier.testTag("reader_tts_stop_button"),
                                 ) {
-                                    Icon(Icons.Default.Stop, contentDescription = "Parar leitura em áudio", tint = palette.ink)
+                                    Icon(
+                                        Icons.Default.Stop,
+                                        contentDescription = "Parar leitura em áudio",
+                                        tint = palette.ink,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
                             }
                         }
@@ -1117,6 +1303,24 @@ fun ReaderScreen(
                 }
             }
         }
+        }
+
+        // Full-screen repositionable local-only front-camera preview popup (can be dragged anywhere).
+        if (state.hasDocument &&
+            state.sourceKind == ReaderSourceKind.PDF &&
+            state.eyeTrackingEnabled &&
+            state.eyeCameraPreviewVisible
+        ) {
+            ReaderEyePreviewPopup(
+                bitmap = previewBitmap,
+                status = state.eyeTrackingStatus,
+                faceDetected = state.eyeTrackingFaceDetected,
+                containerWidth = screenWidth,
+                containerHeight = screenHeight,
+                palette = palette,
+                onHidePreview = onToggleEyeCameraPreview,
+            )
+        }
     }
 
     if (showSettingsSheet) {
@@ -1127,12 +1331,18 @@ fun ReaderScreen(
             onSetPageAlignment = onSetPageAlignment,
             onSetFontChoice = onSetFontChoice,
             onSetFontSizeSp = onSetFontSizeSp,
+            onSetWordSpacingDp = onSetWordSpacingDp,
+            onResetWordSpacing = onResetWordSpacing,
             onSetBackgroundTheme = onSetBackgroundTheme,
             onSetAutoFollowPlayback = onSetAutoFollowPlayback,
+            onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
+            onSetLoopBlockAudioEnabled = onSetLoopBlockAudioEnabled,
             onSetAutoAdvanceEnabled = onSetAutoAdvanceEnabled,
             onSetWordTimeLimitSec = onSetWordTimeLimitSec,
             eyeTrackingEnabled = state.eyeTrackingEnabled,
+            eyeCameraPreviewVisible = state.eyeCameraPreviewVisible,
             onToggleEyeTracking = requestToggleEyeTracking,
+            onToggleEyeCameraPreview = { onToggleEyeCameraPreview() },
             onSetEyeWinkGesturesEnabled = onSetEyeWinkGesturesEnabled,
             onSetEyeGazeGesturesEnabled = onSetEyeGazeGesturesEnabled,
             onSetEyeGazeSensitivity = onSetEyeGazeSensitivity,
@@ -1231,100 +1441,196 @@ private fun PdfControlsHeader(
     preferences: ReaderPreferences,
     palette: ReaderPalette,
     usedTargetLabel: String,
+    eyeStatusExpanded: Boolean,
+    onToggleEyeStatus: () -> Unit,
+    translationPanelExpanded: Boolean,
+    onToggleTranslationPanel: () -> Unit,
     onSetViewMode: (ReaderViewMode) -> Unit,
     onSetContentDisplay: (ReaderContentDisplay) -> Unit,
     onSelectSplitCount: (Int) -> Unit,
     onTranslateNextPart: () -> Unit,
     onToggleWordStudyExpanded: () -> Unit,
+    onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
+    onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
 ) {
+    val showTranslationControl = state.isLongContent || !state.allPartsTranslated
+    val showEyeStatusIcon = state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()
+    val isEyeError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
+    val eyeDotColor = when {
+        isEyeError -> Color(0xFFEF4444)
+        state.eyeTrackingStatus == EyeTrackingUiStatus.ACTIVE && state.eyeTrackingFaceDetected -> Color(0xFF22C55E)
+        state.eyeTrackingStatus == EyeTrackingUiStatus.CALIBRATING -> Color(0xFFF59E0B)
+        else -> Color(0xFF94A3B8)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 12.dp, vertical = 1.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Explicit reading mode + word practice toggle row
+        // Single compact row: scrollable reading chips on the left + pinned eye status icon on the right.
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val isPaged = preferences.viewMode == ReaderViewMode.PAGED
-            FilterChip(
-                selected = isPaged,
-                onClick = { onSetViewMode(ReaderViewMode.PAGED) },
-                leadingIcon = { Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                label = { Text("Paginado", maxLines = 1) },
+            Row(
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("reader_quick_mode_paged"),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = palette.activeBg,
-                    selectedLabelColor = palette.ink,
-                ),
-            )
-            FilterChip(
-                selected = !isPaged,
-                onClick = { onSetViewMode(ReaderViewMode.CONTINUOUS) },
-                leadingIcon = { Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                label = { Text("Vertical", maxLines = 1) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("reader_quick_mode_continuous"),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = palette.activeBg,
-                    selectedLabelColor = palette.ink,
-                ),
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            FilterChip(
-                selected = state.wordStudyExpanded,
-                onClick = onToggleWordStudyExpanded,
-                label = { Text("Palavras", maxLines = 1) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("reader_toggle_word_study"),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = palette.activeBg,
-                    selectedLabelColor = palette.ink,
-                ),
-            )
-        }
-
-        // Original / Translated / Both chips
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            ReaderContentDisplay.entries.forEach { mode ->
-                val selected = state.contentDisplay == mode
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val isPaged = preferences.viewMode == ReaderViewMode.PAGED
                 FilterChip(
-                    selected = selected,
-                    onClick = { onSetContentDisplay(mode) },
-                    label = { Text(mode.label, maxLines = 1) },
+                    selected = isPaged,
+                    onClick = { onSetViewMode(ReaderViewMode.PAGED) },
+                    leadingIcon = { Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                    label = { Text("Paginado", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("reader_display_${mode.name.lowercase()}"),
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_mode_paged"),
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = palette.activeBg,
                         selectedLabelColor = palette.ink,
                     ),
                 )
+                FilterChip(
+                    selected = !isPaged,
+                    onClick = { onSetViewMode(ReaderViewMode.CONTINUOUS) },
+                    leadingIcon = { Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                    label = { Text("Vertical", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_mode_continuous"),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.activeBg,
+                        selectedLabelColor = palette.ink,
+                    ),
+                )
+                FilterChip(
+                    selected = state.wordStudyExpanded,
+                    onClick = onToggleWordStudyExpanded,
+                    label = { Text("Palavras", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_toggle_word_study"),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.activeBg,
+                        selectedLabelColor = palette.ink,
+                    ),
+                )
+                FilterChip(
+                    selected = preferences.smoothFollowReadingEnabled,
+                    onClick = { onSetSmoothFollowReadingEnabled(!preferences.smoothFollowReadingEnabled) },
+                    label = { Text("Suave", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_smooth_follow"),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.activeBg,
+                        selectedLabelColor = palette.ink,
+                    ),
+                )
+                FilterChip(
+                    selected = preferences.loopBlockAudioEnabled,
+                    onClick = { onSetLoopBlockAudioEnabled(!preferences.loopBlockAudioEnabled) },
+                    leadingIcon = { Icon(Icons.Default.Repeat, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                    label = { Text("Loop áudio", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_loop_audio"),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.activeBg,
+                        selectedLabelColor = palette.ink,
+                    ),
+                )
+                if (showTranslationControl) {
+                    val totalParts = state.parts.size
+                    val doneParts = state.translatedPartCount
+                    val chipText = if (totalParts > 1) "Trad. $doneParts/$totalParts" else "Traduzir"
+                    FilterChip(
+                        selected = translationPanelExpanded,
+                        onClick = onToggleTranslationPanel,
+                        label = { Text(chipText, maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                        trailingIcon = {
+                            Icon(
+                                if (translationPanelExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(32.dp)
+                            .testTag("reader_translation_collapse_toggle"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.activeBg,
+                            selectedLabelColor = palette.ink,
+                        ),
+                    )
+                }
+                ReaderContentDisplay.entries.forEach { mode ->
+                    val selected = state.contentDisplay == mode
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSetContentDisplay(mode) },
+                        label = { Text(mode.label, maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(32.dp)
+                            .testTag("reader_display_${mode.name.lowercase()}"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.activeBg,
+                            selectedLabelColor = palette.ink,
+                        ),
+                    )
+                }
+            }
+
+            if (showEyeStatusIcon) {
+                IconButton(
+                    onClick = onToggleEyeStatus,
+                    modifier = Modifier.testTag("reader_eye_status_toggle"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Visibility,
+                            contentDescription = if (eyeStatusExpanded) {
+                                "Ocultar status de leitura com os olhos"
+                            } else {
+                                "Mostrar status de leitura com os olhos"
+                            },
+                            tint = if (eyeStatusExpanded || isEyeError) eyeDotColor else palette.ink,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(7.dp)
+                                .background(eyeDotColor, CircleShape),
+                        )
+                    }
+                }
             }
         }
 
-        // Long content splitting & incremental translation control
-        if (state.isLongContent || !state.allPartsTranslated) {
+        // Collapsible long content splitting & incremental translation control (minimized by default).
+        AnimatedVisibility(visible = showTranslationControl && translationPanelExpanded) {
             Surface(
                 color = palette.pageBg,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, palette.border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val totalParts = state.parts.size
                     val doneParts = state.translatedPartCount
@@ -1335,22 +1641,29 @@ private fun PdfControlsHeader(
                             totalParts > 1 -> "Progresso: Parte $doneParts de $totalParts traduzida"
                             else -> "Pronto para traduzir para $usedTargetLabel"
                         },
-                        style = MaterialTheme.typography.labelMedium.copy(
+                        style = MaterialTheme.typography.labelSmall.copy(
                             color = palette.ink,
                             fontWeight = FontWeight.SemiBold,
                         ),
                     )
 
                     if (state.isLongContent && state.translatedPartCount == 0 && !state.isBusy) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(3, 5).forEach { count ->
                                 val selected = state.selectedSplitCount == count
                                 FilterChip(
                                     selected = selected,
                                     onClick = { onSelectSplitCount(count) },
-                                    label = { Text("Dividir em $count partes") },
+                                    label = {
+                                        Text(
+                                            "Dividir em $count partes",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                        )
+                                    },
                                     modifier = Modifier
-                                        .heightIn(min = 48.dp)
+                                        .minimumInteractiveComponentSize()
+                                        .height(34.dp)
                                         .testTag("reader_split_$count"),
                                 )
                             }
@@ -1366,13 +1679,15 @@ private fun PdfControlsHeader(
                         }
                         Button(
                             onClick = onTranslateNextPart,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp)
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 38.dp)
                                 .testTag("reader_continue_translation_button"),
                             colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
                         ) {
-                            Text(btnLabel)
+                            Text(btnLabel, style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -1388,9 +1703,14 @@ private fun ReaderLineBlock(
     display: ReaderContentDisplay,
     isActive: Boolean,
     isTtsActive: Boolean,
+    wordStudyEnabled: Boolean,
+    readerState: ReaderUiState,
+    preferences: ReaderPreferences,
     fontFamily: FontFamily,
     fontSizeSp: Float,
+    wordSpacingDp: Float,
     palette: ReaderPalette,
+    onSelectWord: (Int) -> Unit,
     onClick: () -> Unit,
 ) {
     val highlight = isActive || isTtsActive
@@ -1405,6 +1725,9 @@ private fun ReaderLineBlock(
         BorderStroke(1.dp, palette.activeBorder.copy(alpha = 0.55f))
     } else {
         null
+    }
+    val extraSpaceSp = remember(wordSpacingDp) {
+        ReaderWordEngine.computeExtraSpaceSp(wordSpacingDp)
     }
 
     Surface(
@@ -1442,19 +1765,46 @@ private fun ReaderLineBlock(
                 }
             }
             if (display == ReaderContentDisplay.BOTH || display == ReaderContentDisplay.ORIGINAL) {
-                Text(
-                    text = segment.text,
-                    style = MaterialTheme.typography.bodyLarge.copy(
+                val words = if (isActive && wordStudyEnabled) {
+                    remember(segment.globalIndex, segment.text) {
+                        ReaderWordEngine.splitIntoWords(segment.text)
+                    }
+                } else {
+                    emptyList()
+                }
+                if (isActive && wordStudyEnabled && words.isNotEmpty()) {
+                    val safeWordIdx = readerState.activeWordIndex.coerceIn(0, words.lastIndex)
+                    ReaderInteractiveWordFlow(
+                        words = words,
+                        safeWordIdx = safeWordIdx,
+                        state = readerState,
+                        preferences = preferences,
+                        palette = palette,
                         fontFamily = fontFamily,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp * 1.48f).sp,
-                        color = palette.ink,
-                    ),
-                )
+                        onSelectWord = onSelectWord,
+                    )
+                } else {
+                    val originalAnnotated = remember(segment.text, extraSpaceSp) {
+                        buildWordSpacedText(segment.text, extraSpaceSp)
+                    }
+                    Text(
+                        text = originalAnnotated,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontFamily = fontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * 1.48f).sp,
+                            color = palette.ink,
+                        ),
+                    )
+                }
             }
             if (display == ReaderContentDisplay.BOTH || display == ReaderContentDisplay.TRANSLATED) {
+                val translatedRaw = translation ?: "Aguardando tradução desta parte…"
+                val translatedAnnotated = remember(translatedRaw, extraSpaceSp) {
+                    buildWordSpacedText(translatedRaw, extraSpaceSp)
+                }
                 Text(
-                    text = translation ?: "Aguardando tradução desta parte…",
+                    text = translatedAnnotated,
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontFamily = fontFamily,
                         fontSize = (fontSizeSp * 0.96f).sp,
@@ -1467,6 +1817,97 @@ private fun ReaderLineBlock(
                         },
                     ),
                 )
+            }
+            val blockKey = remember(readerState.fileName, segment.globalIndex, segment.text) {
+                ReaderWordEngine.buildBlockKey(readerState.fileName, segment.globalIndex, segment.text)
+            }
+            val blockStats = readerState.blockStatsMap[blockKey]
+            val readDurationMs = blockStats?.lastAttemptMs ?: blockStats?.bestRecordMs
+            if (readDurationMs != null && readDurationMs >= 500L) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 1.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Text(
+                        text = ReaderWordEngine.formatParagraphDuration(readDurationMs),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = MonoFontFamily,
+                            fontSize = 10.sp,
+                            color = palette.muted.copy(alpha = 0.78f),
+                        ),
+                        maxLines = 1,
+                        modifier = Modifier.testTag("reader_line_duration_${segment.globalIndex}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun buildWordSpacedText(text: String, extraSpaceSp: Float) = buildAnnotatedString {
+    append(text)
+    if (extraSpaceSp > 0f) {
+        val style = SpanStyle(letterSpacing = extraSpaceSp.sp)
+        text.forEachIndexed { index, ch ->
+            if (ch == ' ') {
+                addStyle(style, index, index + 1)
+            }
+        }
+    }
+}
+
+/**
+ * Observes double-taps in the final pointer pass without consuming events, so scrolling,
+ * horizontal paging, paragraph clicks, and pinch/zoom gestures continue unaffected.
+ */
+private fun Modifier.nonConsumingDoubleTap(
+    enabled: Boolean,
+    onDoubleTap: () -> Unit,
+): Modifier = if (!enabled) {
+    this
+} else {
+    pointerInput(Unit) {
+        val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
+        val touchSlop = viewConfiguration.touchSlop
+        val doubleTapSlop = touchSlop * 3f
+        var lastTapUpTimeMs = 0L
+        var lastTapPos = Offset.Zero
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+            val downTime = SystemClock.uptimeMillis()
+            val downPos = down.position
+            var movedOrMulti = false
+            var upPos = downPos
+            while (true) {
+                val event = awaitPointerEvent(pass = PointerEventPass.Final)
+                if (event.changes.size > 1) {
+                    movedOrMulti = true
+                }
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (change == null || !change.pressed) {
+                    if (change != null) upPos = change.position
+                    break
+                }
+                if ((change.position - downPos).getDistance() > touchSlop) {
+                    movedOrMulti = true
+                }
+            }
+            val upTime = SystemClock.uptimeMillis()
+            if (!movedOrMulti && (upTime - downTime) <= doubleTapTimeout) {
+                val isSecondTap = lastTapUpTimeMs > 0L &&
+                    (upTime - lastTapUpTimeMs) <= doubleTapTimeout &&
+                    (upPos - lastTapPos).getDistance() <= doubleTapSlop
+                if (isSecondTap) {
+                    lastTapUpTimeMs = 0L
+                    onDoubleTap()
+                } else {
+                    lastTapUpTimeMs = upTime
+                    lastTapPos = upPos
+                }
+            } else {
+                lastTapUpTimeMs = 0L
             }
         }
     }
