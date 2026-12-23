@@ -10,6 +10,8 @@ import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
 import com.example.data.model.TutorReply
 import com.example.data.model.TutorSituationType
+import com.example.data.reader.ReaderTranslationValidator
+import com.example.data.reader.TranslationCompletion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -393,6 +395,61 @@ class ChispaApiClient(
                     ?.contentOrNull
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Variant returning both content and finish_reason so document translation can detect
+     * truncated responses (finish_reason == "length"). Existing callQwen callers stay unchanged.
+     */
+    private fun callQwenDetailed(
+        messages: List<ChatHistoryTurn>,
+        temperature: Double,
+        maxTokens: Int,
+    ): TranslationCompletion? {
+        val apiKey = BuildConfig.QWEN_API_KEY.trim()
+        if (!isConfiguredKey(apiKey)) return null
+        val bodyJson = buildJsonObject {
+            put("model", qwenModel)
+            put(
+                "messages",
+                buildJsonArray {
+                    for (m in messages) {
+                        add(
+                            buildJsonObject {
+                                put("role", m.role)
+                                put("content", m.content)
+                            },
+                        )
+                    }
+                },
+            )
+            put("temperature", temperature)
+            put("max_tokens", maxTokens)
+        }
+        val request = Request.Builder()
+            .url(qwenBaseUrl)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        return runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val rawBody = response.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(rawBody).jsonObject
+                val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return@use null
+                val content = choice["message"]
+                    ?.jsonObject
+                    ?.get("content")
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                    ?.trim()
+                    ?: return@use null
+                val finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.trim()
+                TranslationCompletion(content = content, finishReason = finishReason)
             }
         }.getOrNull()
     }
@@ -1017,5 +1074,49 @@ class ChispaApiClient(
             GeneratedCardDraft("$safeTopic — emphasis", "Sample emphasis marker suited to $cefrLevel learners.", "What really stands out", "What really stands out about $safeTopic is how quickly rhythm improves."),
         )
         return templates.take(count.coerceIn(1, 8))
+    }
+
+    /**
+     * Isolated document-chunk translation reusing the existing Qwen endpoint & key.
+     * Strictly translates into [targetLanguageCode] / [targetLanguageName] (the active study language).
+     * Validates finish_reason and exact marker ordering, splits & retries truncated batches, and
+     * never returns fake or partial translations as complete.
+     */
+    suspend fun translateSegments(
+        segments: List<String>,
+        targetLanguageCode: String,
+        targetLanguageName: String,
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        if (segments.isEmpty()) return@withContext Result.success(emptyList())
+        if (!isLiveAiEnabled()) {
+            return@withContext Result.failure(
+                IllegalStateException("Serviço de tradução (QWEN_API_KEY) não está configurado."),
+            )
+        }
+
+        val systemPrompt = listOf(
+            "You are a precise literary and document translator.",
+            "Translate each numbered segment accurately into $targetLanguageName ($targetLanguageCode).",
+            "Rules:",
+            "- Preserve meaning, tone, punctuation, and paragraph boundaries.",
+            "- Output ONLY the translated segments keeping the exact same markers: <<<0>>>, <<<1>>>, etc.",
+            "- Never skip, merge, reorder, or truncate any marker.",
+            "- If a segment is already in $targetLanguageName, keep it natural in $targetLanguageName.",
+            "- Do NOT add explanations, notes, commentary, markdown fences, or extra headings.",
+        ).joinToString("\n")
+
+        ReaderTranslationValidator.translateAllWithRetry(segments) { batchTexts, maxTokens ->
+            val userContent = batchTexts.mapIndexed { localIdx, text ->
+                "<<<$localIdx>>>\n$text"
+            }.joinToString("\n\n")
+            callQwenDetailed(
+                messages = listOf(
+                    ChatHistoryTurn("system", systemPrompt),
+                    ChatHistoryTurn("user", userContent),
+                ),
+                temperature = 0.2,
+                maxTokens = maxTokens,
+            )
+        }
     }
 }

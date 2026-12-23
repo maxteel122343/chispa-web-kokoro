@@ -99,6 +99,9 @@ fun ChispaApp(
     val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
     val authError by viewModel.authError.collectAsStateWithLifecycle()
     val authInfo by viewModel.authInfo.collectAsStateWithLifecycle()
+    val readerState by viewModel.readerController.state.collectAsStateWithLifecycle()
+    val readerPreferences by viewModel.readerController.preferences.collectAsStateWithLifecycle()
+    val appContext = androidx.compose.ui.platform.LocalContext.current
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, viewModel) {
@@ -278,6 +281,50 @@ fun ChispaApp(
                         onCompletePlacement = viewModel::completePlacementTest,
                         onLaunchSituation = viewModel::launchSituation,
                         onOpenGrammar = { viewModel.navigateTo(AppRoute.GRAMMAR) },
+                        onOpenReader = { viewModel.navigateTo(AppRoute.READER) },
+                    )
+                    AppRoute.READER -> ReaderScreen(
+                        activeLanguage = activeLanguage,
+                        state = readerState,
+                        preferences = readerPreferences,
+                        onBack = viewModel::navigateBack,
+                        onImportUri = { uri -> viewModel.readerController.importDocument(appContext, uri) },
+                        onSelectSplitCount = viewModel.readerController::selectSplitCount,
+                        onTranslateNextPart = viewModel.readerController::translateNextPart,
+                        onRetryTranslation = viewModel.readerController::retryPendingTranslation,
+                        onCancelTask = viewModel.readerController::cancelActiveTask,
+                        onClearDocument = { viewModel.readerController.clearDocument(appContext) },
+                        onSetViewMode = viewModel.readerController::setViewMode,
+                        onSetPageAlignment = viewModel.readerController::setPageAlignment,
+                        onSetFontChoice = viewModel.readerController::setFontChoice,
+                        onSetFontSizeSp = viewModel.readerController::setFontSizeSp,
+                        onSetBackgroundTheme = viewModel.readerController::setBackgroundTheme,
+                        onSetAutoFollowPlayback = viewModel.readerController::setAutoFollowPlayback,
+                        onSetAutoAdvanceEnabled = viewModel.readerController::setAutoAdvanceEnabled,
+                        onSetWordTimeLimitSec = viewModel.readerController::setWordTimeLimitSec,
+                        onSetEyeTrackingEnabled = viewModel.readerController::setEyeTrackingEnabled,
+                        onSetEyeWinkGesturesEnabled = viewModel.readerController::setEyeWinkGesturesEnabled,
+                        onEyePermissionDenied = viewModel.readerController::onEyePermissionDenied,
+                        onEyeTrackingSnapshot = viewModel.readerController::updateEyeTrackingSnapshot,
+                        onEyeGesture = viewModel.readerController::onEyeGesture,
+                        onToggleFullscreen = viewModel.readerController::toggleFullscreen,
+                        onExitFullscreen = viewModel.readerController::exitFullscreen,
+                        onToggleFullscreenControls = viewModel.readerController::toggleFullscreenControls,
+                        onToggleWordStudyExpanded = viewModel.readerController::toggleWordStudyExpanded,
+                        onScreenActiveChanged = viewModel.readerController::setReaderScreenActive,
+                        onSelectWord = viewModel.readerController::selectWord,
+                        onPreviousWord = viewModel.readerController::previousWord,
+                        onAdvanceWord = { viewModel.readerController.advanceWord(intentional = true) },
+                        onToggleWordStudyPause = viewModel.readerController::toggleWordStudyPause,
+                        onRepeatBlock = viewModel.readerController::repeatCurrentBlock,
+                        onSetContentDisplay = viewModel.readerController::setContentDisplay,
+                        onSelectLine = viewModel.readerController::setActiveLineIndex,
+                        onMoveLine = viewModel.readerController::moveActiveLine,
+                        onSetPageIndex = viewModel.readerController::setCurrentPageIndex,
+                        onToggleAudioPlayback = viewModel.readerController::toggleAudioPlayback,
+                        onSeekAudio = viewModel.readerController::seekAudioTo,
+                        onPlayPdfTts = viewModel.readerController::playPdfTts,
+                        onStopPdfTts = viewModel.readerController::stopPdfTts,
                     )
                     AppRoute.CARDS -> FlashcardsScreen(
                         activeLanguage = activeLanguage,

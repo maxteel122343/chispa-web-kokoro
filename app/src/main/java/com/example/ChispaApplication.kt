@@ -34,6 +34,7 @@ class ChispaApplication : Application() {
         ttsClient = KokoroTtsClient(this)
         supabaseClient = SupabaseRestClient()
         speechEngine = VoiceSpeechEngine(this)
+        com.example.data.reader.ReaderDocumentProcessor.cleanupOrphanedTempFiles(this)
     }
 
     override fun onTerminate() {

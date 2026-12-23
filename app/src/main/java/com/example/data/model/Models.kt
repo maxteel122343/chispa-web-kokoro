@@ -534,6 +534,7 @@ enum class AppRoute {
     SETTINGS,
     AUTH,
     ADMIN,
+    READER,
 }
 
 

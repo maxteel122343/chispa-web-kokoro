@@ -10,6 +10,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AdminFilterConfig
 import com.example.data.model.DEFAULT_MY_LANGUAGE_CODE
 import com.example.data.model.GlobalTutorPersonality
+import com.example.data.model.ReaderBlockStats
+import com.example.data.model.ReaderPreferences
 import com.example.data.model.RoastIntensity
 import com.example.data.model.TtsVoiceMode
 import com.example.data.model.UserPreferences
@@ -37,6 +39,8 @@ class PreferencesStore(private val context: Context) {
         val TUTOR_KOKORO_VOICE_ID = stringPreferencesKey("tutor_kokoro_voice_id")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val ADMIN_FILTER_CONFIG = stringPreferencesKey("admin_filter_config_json")
+        val READER_PREFERENCES = stringPreferencesKey("reader_preferences_json")
+        val READER_BLOCK_STATS = stringPreferencesKey("reader_block_stats_json")
         val SUPABASE_ACCESS_TOKEN = stringPreferencesKey("supabase_access_token")
         val SUPABASE_USER_ID = stringPreferencesKey("supabase_user_id")
         val SUPABASE_USER_EMAIL = stringPreferencesKey("supabase_user_email")
@@ -44,6 +48,26 @@ class PreferencesStore(private val context: Context) {
         fun globalPersonalityKey(userId: String?): Preferences.Key<String> {
             val scope = userId?.trim()?.takeIf { it.isNotEmpty() } ?: "local"
             return stringPreferencesKey("global_tutor_personality_$scope")
+        }
+    }
+
+    val readerPreferencesFlow: Flow<ReaderPreferences> = context.chispaDataStore.data.map { prefs ->
+        val raw = prefs[Keys.READER_PREFERENCES]
+        if (!raw.isNullOrBlank()) {
+            runCatching { json.decodeFromString<ReaderPreferences>(raw) }
+                .getOrDefault(ReaderPreferences())
+        } else {
+            ReaderPreferences()
+        }
+    }
+
+    val readerBlockStatsFlow: Flow<Map<String, ReaderBlockStats>> = context.chispaDataStore.data.map { prefs ->
+        val raw = prefs[Keys.READER_BLOCK_STATS]
+        if (!raw.isNullOrBlank()) {
+            runCatching { json.decodeFromString<Map<String, ReaderBlockStats>>(raw) }
+                .getOrDefault(emptyMap())
+        } else {
+            emptyMap()
         }
     }
 
@@ -176,6 +200,35 @@ class PreferencesStore(private val context: Context) {
                     .getOrDefault(AdminFilterConfig())
             } ?: AdminFilterConfig()
             prefs[Keys.ADMIN_FILTER_CONFIG] = json.encodeToString(transform(current))
+        }
+    }
+
+    suspend fun updateReaderPreferences(
+        transform: (ReaderPreferences) -> ReaderPreferences,
+    ) {
+        context.chispaDataStore.edit { prefs ->
+            val current = prefs[Keys.READER_PREFERENCES]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { json.decodeFromString<ReaderPreferences>(it) }
+                    .getOrDefault(ReaderPreferences())
+            } ?: ReaderPreferences()
+            prefs[Keys.READER_PREFERENCES] = json.encodeToString(transform(current))
+        }
+    }
+
+    suspend fun updateReaderBlockStats(
+        blockKey: String,
+        transform: (ReaderBlockStats) -> ReaderBlockStats,
+    ) {
+        if (blockKey.isBlank()) return
+        context.chispaDataStore.edit { prefs ->
+            val currentMap = prefs[Keys.READER_BLOCK_STATS]?.takeIf { it.isNotBlank() }?.let {
+                runCatching { json.decodeFromString<Map<String, ReaderBlockStats>>(it) }
+                    .getOrDefault(emptyMap())
+            } ?: emptyMap()
+            val updated = currentMap.toMutableMap()
+            val existing = updated[blockKey] ?: ReaderBlockStats(blockKey = blockKey)
+            updated[blockKey] = transform(existing)
+            prefs[Keys.READER_BLOCK_STATS] = json.encodeToString(updated)
         }
     }
 

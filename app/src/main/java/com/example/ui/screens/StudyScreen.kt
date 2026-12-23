@@ -89,6 +89,7 @@ fun StudyScreen(
     onCompletePlacement: (Map<String, String>) -> Unit,
     onLaunchSituation: (StudySituation) -> Unit,
     onOpenGrammar: () -> Unit,
+    onOpenReader: () -> Unit,
 ) {
     var selectedCategory by remember { mutableStateOf("all") }
     var showPlacement by remember { mutableStateOf(false) }
@@ -200,6 +201,20 @@ fun StudyScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Grammar")
                     }
+                }
+
+                OutlinedButton(
+                    onClick = onOpenReader,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .testTag("open_reader_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, ChispaBorder),
+                ) {
+                    Icon(Icons.Default.MenuBook, contentDescription = null, tint = ChispaSparkDark, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Reader · PDF & Audio", color = ChispaInk)
                 }
             }
         }

@@ -222,6 +222,24 @@ class ChispaViewModel(
     private var supabaseAccessToken: String? = null
     private var bannerJob: Job? = null
 
+    val readerController = ReaderController(
+        scope = viewModelScope,
+        preferencesStore = repository.preferencesStore,
+        apiClient = apiClient,
+        ttsClient = ttsClient,
+        activeTargetLanguageCode = { activeLanguage.value.code },
+        ttsVoiceMode = { preferences.value.ttsVoiceMode },
+        resolveTargetVoice = { code ->
+            KokoroHelpers.resolveStrictLanguageVoice(
+                languageCode = code,
+                savedVoiceId = preferences.value.kokoroVoiceIds[code],
+                availableVoices = _kokoroVoices.value,
+            )
+        },
+        resolveOriginalVoice = { resolvedTutorExplanationVoice() },
+        onBanner = { msg -> showBanner(msg) },
+    )
+
     init {
         viewModelScope.launch {
             repository.ensureInitialized()
@@ -482,6 +500,7 @@ class ChispaViewModel(
             propReactionJob?.cancel()
             propCaptionClearJob?.cancel()
             endConversationLoop()
+            readerController.pausePlayback()
         }
     }
 
@@ -491,6 +510,9 @@ class ChispaViewModel(
             propReactionJob?.cancel()
             propCaptionClearJob?.cancel()
             endConversationLoop()
+        }
+        if (_currentRoute.value == AppRoute.READER && route != AppRoute.READER) {
+            readerController.pausePlayback()
         }
         if (_currentRoute.value != AppRoute.SETTINGS &&
             _currentRoute.value != AppRoute.AUTH &&
@@ -503,11 +525,14 @@ class ChispaViewModel(
 
     fun navigateBack() {
         val target = when (_currentRoute.value) {
-            AppRoute.GRAMMAR -> AppRoute.STUDY
+            AppRoute.GRAMMAR, AppRoute.READER -> AppRoute.STUDY
             AppRoute.ADMIN -> AppRoute.SETTINGS
             AppRoute.AUTH -> if (preferences.value.onboardingCompleted) AppRoute.SETTINGS else AppRoute.SPEAK
             AppRoute.SETTINGS, AppRoute.PROGRESS -> _previousRoute.value.takeIf { it != _currentRoute.value } ?: AppRoute.SPEAK
             else -> AppRoute.SPEAK
+        }
+        if (_currentRoute.value == AppRoute.READER) {
+            readerController.pausePlayback()
         }
         _currentRoute.value = target
     }
@@ -2160,6 +2185,7 @@ class ChispaViewModel(
 
     override fun onCleared() {
         endConversationLoop()
+        readerController.release()
         super.onCleared()
     }
 
