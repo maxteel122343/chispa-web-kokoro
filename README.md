@@ -9,7 +9,7 @@ Chispa is a voice-first AI language tutor rebuilt as a native Android applicatio
 - **Chat**: Persistent per-language threads with structured tutor replies, read-aloud playback, and one-tap save to flashcards.
 - **Games**: *Error Detective*, *Sentence Order*, and *Vocabulary Pairs* across `Livre`, `Revisar`, and `Preparar` modes with a 45 XP/day UTC cap and session history.
 - **Study Plan**: CEFR unit lessons (+25 XP each), 12-question CEFR placement test that updates your level and rebuilds the plan, and 50 everyday roleplay situations across 5 categories.
-- **Reader**: Import audio and text-based PDFs, read in paged or continuous mode, translate in parts, and optionally navigate by eye gaze, winks, asymmetric brows/smiles, or unilateral cheek lift with adjustable sensitivity.
+- **Reader**: Import audio and text-based PDFs, read in paged or continuous mode, translate in parts with optional four-mode Chromocode word-order coloring, and optionally navigate by eye gaze, winks, asymmetric brows/smiles, or unilateral cheek lift with adjustable sensitivity.
 - **Flashcards (SM-2)**: Spaced-repetition review queue with interval previews (`Again`/`Hard`/`Good`/`Easy`), pronunciation playback, pause/resume/delete deck controls, manual add, and batch card generation.
 - **Grammar & Phrasebook**: 5 interactive grammar topics (multiple choice + fill-in-the-blank) with voice continuation into Chispa, plus a searchable per-language phrasebook.
 - **Progress**: Streak, total XP, daily games XP (UTC), situations practiced, skills breakdown, global recurring errors, and recent activity feed.

@@ -21,6 +21,14 @@ enum class ReaderEyeSensitivity(val label: String) {
 }
 
 @Serializable
+enum class ReaderChromocodeMode(val label: String) {
+    CODE_1("Cromocode 1"),
+    CODE_2("Cromocode 2"),
+    CODE_3("Cromocode 3"),
+    CODE_4("Cromocode 4"),
+}
+
+@Serializable
 enum class ReaderPageAlignment(val label: String) {
     LEFT("Esquerda"),
     RIGHT("Direita"),
@@ -88,6 +96,8 @@ data class ReaderPreferences(
     val eyeSmileAsymmetryEnabled: Boolean = false,
     val eyeBrowAsymmetryEnabled: Boolean = false,
     val eyeCheekLiftEnabled: Boolean = false,
+    val chromocodeEnabled: Boolean = false,
+    val chromocodeMode: ReaderChromocodeMode = ReaderChromocodeMode.CODE_3,
 ) {
     fun clampedFontSizeSp(): Float = fontSizeSp.coerceIn(MIN_FONT_SP, MAX_FONT_SP)
     fun clampedWordSpacingDp(): Float = wordSpacingDp.coerceIn(MIN_WORD_SPACING_DP, MAX_WORD_SPACING_DP)
@@ -112,11 +122,27 @@ data class ReaderSegment(
     val endMs: Long? = null,
 )
 
+data class ReaderWordInsertion(
+    val targetWordIndex: Int,
+    val afterSourceWordIndex: Int,
+)
+
+data class ReaderWordAlignment(
+    val sourceWordToTargetWordIndices: List<List<Int>>,
+    val insertions: List<ReaderWordInsertion>,
+)
+
+data class ReaderSegmentTranslation(
+    val text: String,
+    val wordAlignment: ReaderWordAlignment?,
+)
+
 data class ReaderChunkPart(
     val partIndex: Int, // 0-based
     val totalParts: Int,
     val segments: List<ReaderSegment>,
     val translatedSegments: List<String>? = null,
+    val translatedWordAlignments: List<ReaderWordAlignment?>? = null,
     val targetLanguageCode: String = "",
     val startMs: Long? = null,
     val endMs: Long? = null,
@@ -207,6 +233,17 @@ data class ReaderUiState(
             val localIdx = part.segments.indexOfFirst { it.globalIndex == globalIndex }
             if (localIdx >= 0) {
                 return part.translatedSegments?.getOrNull(localIdx)
+            }
+        }
+        return null
+    }
+
+    fun wordAlignmentForSegment(globalIndex: Int): ReaderWordAlignment? {
+        for (part in parts) {
+            if (!part.isTranslated) continue
+            val localIdx = part.segments.indexOfFirst { it.globalIndex == globalIndex }
+            if (localIdx >= 0) {
+                return part.translatedWordAlignments?.getOrNull(localIdx)
             }
         }
         return null

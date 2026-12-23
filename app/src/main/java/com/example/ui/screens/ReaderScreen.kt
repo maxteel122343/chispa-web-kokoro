@@ -133,6 +133,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.local.UserLanguageEntity
 import com.example.data.model.ReaderBackgroundTheme
+import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderContentDisplay
 import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
@@ -143,6 +144,7 @@ import com.example.data.model.ReaderSourceKind
 import com.example.data.model.ReaderTtsTarget
 import com.example.data.model.ReaderUiState
 import com.example.data.model.ReaderViewMode
+import com.example.data.model.ReaderWordAlignment
 import com.example.data.model.getTargetLanguage
 import com.example.data.reader.EyeGestureEvent
 import com.example.data.reader.EyeTrackingSnapshot
@@ -154,6 +156,7 @@ import com.example.ui.components.ReaderInteractiveWordFlow
 import com.example.ui.components.ReaderPalette
 import com.example.ui.components.ReaderSettingsSheet
 import com.example.ui.components.ReaderWordControlsBar
+import com.example.ui.components.buildChromocodeAnnotatedText
 import com.example.ui.components.readerFontFamilyFor
 import com.example.ui.components.readerPaletteFor
 import com.example.ui.theme.ChispaSpark
@@ -180,6 +183,8 @@ fun ReaderScreen(
     onSetFontSizeSp: (Float) -> Unit,
     onSetWordSpacingDp: (Float) -> Unit,
     onResetWordSpacing: () -> Unit,
+    onSetChromocodeEnabled: (Boolean) -> Unit,
+    onSetChromocodeMode: (ReaderChromocodeMode) -> Unit,
     onSetBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
     onSetAutoFollowPlayback: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
@@ -950,6 +955,7 @@ fun ReaderScreen(
                                         ReaderLineBlock(
                                             segment = seg,
                                             translation = state.translationForSegment(seg.globalIndex),
+                                            wordAlignment = state.wordAlignmentForSegment(seg.globalIndex),
                                             display = state.contentDisplay,
                                             isActive = seg.globalIndex == state.activeLineIndex,
                                             isTtsActive = seg.globalIndex == state.ttsActiveSegmentIndex,
@@ -1005,6 +1011,7 @@ fun ReaderScreen(
                                 ReaderLineBlock(
                                     segment = seg,
                                     translation = state.translationForSegment(seg.globalIndex),
+                                    wordAlignment = state.wordAlignmentForSegment(seg.globalIndex),
                                     display = state.contentDisplay,
                                     isActive = seg.globalIndex == state.activeLineIndex,
                                     isTtsActive = seg.globalIndex == state.ttsActiveSegmentIndex,
@@ -1333,6 +1340,8 @@ fun ReaderScreen(
             onSetFontSizeSp = onSetFontSizeSp,
             onSetWordSpacingDp = onSetWordSpacingDp,
             onResetWordSpacing = onResetWordSpacing,
+            onSetChromocodeEnabled = onSetChromocodeEnabled,
+            onSetChromocodeMode = onSetChromocodeMode,
             onSetBackgroundTheme = onSetBackgroundTheme,
             onSetAutoFollowPlayback = onSetAutoFollowPlayback,
             onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
@@ -1700,6 +1709,7 @@ private fun PdfControlsHeader(
 private fun ReaderLineBlock(
     segment: ReaderSegment,
     translation: String?,
+    wordAlignment: ReaderWordAlignment?,
     display: ReaderContentDisplay,
     isActive: Boolean,
     isTtsActive: Boolean,
@@ -1782,10 +1792,34 @@ private fun ReaderLineBlock(
                         palette = palette,
                         fontFamily = fontFamily,
                         onSelectWord = onSelectWord,
+                        chromocodeTranslation = translation,
+                        wordAlignment = wordAlignment,
+                        chromocodeMode = preferences.chromocodeMode,
                     )
                 } else {
-                    val originalAnnotated = remember(segment.text, extraSpaceSp) {
-                        buildWordSpacedText(segment.text, extraSpaceSp)
+                    val originalAnnotated = remember(
+                        segment.text,
+                        extraSpaceSp,
+                        translation,
+                        wordAlignment,
+                        preferences.chromocodeEnabled,
+                        preferences.chromocodeMode,
+                        fontSizeSp,
+                        palette.activeBorder,
+                    ) {
+                        if (preferences.chromocodeEnabled && translation != null && wordAlignment != null) {
+                            buildChromocodeAnnotatedText(
+                                sourceText = segment.text,
+                                translatedText = translation,
+                                alignment = wordAlignment,
+                                mode = preferences.chromocodeMode,
+                                fontSizeSp = fontSizeSp,
+                                orderColor = palette.activeBorder,
+                                extraSpaceSp = extraSpaceSp,
+                            )
+                        } else {
+                            buildWordSpacedText(segment.text, extraSpaceSp)
+                        }
                     }
                     Text(
                         text = originalAnnotated,
@@ -1795,6 +1829,18 @@ private fun ReaderLineBlock(
                             lineHeight = (fontSizeSp * 1.48f).sp,
                             color = palette.ink,
                         ),
+                    )
+                }
+                if (
+                    preferences.chromocodeEnabled &&
+                    translation != null &&
+                    wordAlignment == null &&
+                    (display == ReaderContentDisplay.BOTH || display == ReaderContentDisplay.ORIGINAL)
+                ) {
+                    Text(
+                        text = "Chromocode indisponível neste trecho: alinhamento palavra a palavra não validado.",
+                        style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
+                        modifier = Modifier.testTag("reader_chromocode_alignment_unavailable_${segment.globalIndex}"),
                     )
                 }
             }

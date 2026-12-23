@@ -2,6 +2,7 @@ package com.example.data.reader
 
 import com.example.data.model.ReaderChunkPart
 import com.example.data.model.ReaderSegment
+import com.example.data.model.ReaderWordInsertion
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReaderTranslationValidatorTest {
+
+    @Test
+    fun `parses reordered word alignment with omitted source word and inserted translation word`() {
+        val result = ReaderTranslationValidator.parseSegmentTranslationResponse(
+            rawContent = """{"translation":"Ontem fui para casa.","sourceWordToTargetWordIndices":[[],[1],[3],[0]],"insertions":[{"targetWordIndex":2,"afterSourceWordIndex":1}]}""",
+            sourceText = "I went home yesterday",
+        )
+
+        assertEquals("Ontem fui para casa.", result.text)
+        assertEquals(
+            listOf(emptyList(), listOf(1), listOf(3), listOf(0)),
+            result.wordAlignment?.sourceWordToTargetWordIndices,
+        )
+        assertEquals(
+            listOf(ReaderWordInsertion(targetWordIndex = 2, afterSourceWordIndex = 1)),
+            result.wordAlignment?.insertions,
+        )
+    }
+
+    @Test
+    fun `keeps a valid translation when alignment metadata is invalid`() {
+        val result = ReaderTranslationValidator.parseSegmentTranslationResponse(
+            rawContent = """{"translation":"Olá mundo","sourceWordToTargetWordIndices":[[0]],"insertions":[]}""",
+            sourceText = "Hello world",
+        )
+
+        assertEquals("Olá mundo", result.text)
+        assertNull(result.wordAlignment)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun `rejects valid JSON that is not a translation object`() {
+        ReaderTranslationValidator.parseSegmentTranslationResponse(
+            rawContent = """["Olá mundo"]""",
+            sourceText = "Hello world",
+        )
+    }
 
     @Test
     fun `rejects truncated response when finish_reason is length`() {

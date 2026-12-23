@@ -1,10 +1,13 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalLayoutApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -45,11 +49,13 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.example.data.model.ReaderBackgroundTheme
+import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
 import com.example.data.model.ReaderPageAlignment
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderViewMode
+import com.example.data.reader.ReaderChromocodeEngine
 import com.example.ui.theme.ChispaBorder
 import com.example.ui.theme.ChispaInk
 import com.example.ui.theme.ChispaInkMuted
@@ -127,7 +133,7 @@ fun readerFontFamilyFor(choice: ReaderFontChoice): FontFamily = when (choice) {
     ReaderFontChoice.MONO -> MonoFontFamily
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ReaderSettingsSheet(
     preferences: ReaderPreferences,
@@ -138,6 +144,8 @@ fun ReaderSettingsSheet(
     onSetFontSizeSp: (Float) -> Unit,
     onSetWordSpacingDp: (Float) -> Unit,
     onResetWordSpacing: () -> Unit,
+    onSetChromocodeEnabled: (Boolean) -> Unit,
+    onSetChromocodeMode: (ReaderChromocodeMode) -> Unit,
     onSetBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
     onSetAutoFollowPlayback: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
@@ -672,8 +680,106 @@ fun ReaderSettingsSheet(
                 }
             }
 
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Cromocode", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Codifica as letras da tradução sobre o texto original.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                        )
+                    }
+                    Switch(
+                        checked = preferences.chromocodeEnabled,
+                        onCheckedChange = onSetChromocodeEnabled,
+                        modifier = Modifier.testTag("reader_chromocode_toggle"),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ReaderChromocodeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = preferences.chromocodeMode == mode,
+                            onClick = { onSetChromocodeMode(mode) },
+                            label = { Text(mode.label.removePrefix("Cromocode ")) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .testTag("reader_chromocode_${mode.name.lowercase()}"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ChispaSparkSoft,
+                                selectedLabelColor = ChispaSparkDark,
+                            ),
+                        )
+                    }
+                }
+
+                if (preferences.chromocodeEnabled) {
+                    ReaderChromocodeLegend(mode = preferences.chromocodeMode)
+                }
+            }
+
             Spacer(modifier = Modifier.height(6.dp))
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReaderChromocodeLegend(mode: ReaderChromocodeMode) {
+    val entries = remember(mode) { ReaderChromocodeEngine.legendEntries(mode) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Legenda de cores", style = MaterialTheme.typography.labelLarge)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            entries.forEach { entry ->
+                val upper = Color(entry.style.upperTone.argb)
+                val lower = Color(entry.style.lowerTone.argb)
+                Box(
+                    modifier = Modifier
+                        .size(width = 30.dp, height = 32.dp)
+                        .background(Brush.verticalGradient(listOf(upper, lower)), RoundedCornerShape(4.dp))
+                        .border(1.dp, ChispaBorder, RoundedCornerShape(4.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        entry.letter.toString(),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                    if (entry.style.dotted) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 2.dp)
+                                .size(4.dp)
+                                .background(Color.Black, CircleShape),
+                        )
+                    }
+                }
+            }
+        }
+        if (mode == ReaderChromocodeMode.CODE_3 || mode == ReaderChromocodeMode.CODE_4) {
+            Text(
+                "Nos códigos 3/4, o ponto distingue letras; Q usa C, Z usa S e W/Y ficam sem código.",
+                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+            )
+        }
+        Text(
+            "Para maior contraste, escolha o fundo Noite em Cor de fundo. Letras não latinas ainda não são codificadas.",
+            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+        )
     }
 }
 

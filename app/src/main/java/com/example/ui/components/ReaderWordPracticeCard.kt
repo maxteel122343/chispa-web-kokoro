@@ -37,15 +37,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.ReaderBlockStats
+import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSegment
 import com.example.data.model.ReaderUiState
+import com.example.data.model.ReaderWordAlignment
 import com.example.data.reader.ReaderWordEngine
 import com.example.ui.theme.MonoFontFamily
 
@@ -64,18 +67,51 @@ fun ReaderInteractiveWordFlow(
     fontFamily: FontFamily,
     onSelectWord: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    chromocodeTranslation: String? = null,
+    wordAlignment: ReaderWordAlignment? = null,
+    chromocodeMode: ReaderChromocodeMode = ReaderChromocodeMode.CODE_3,
 ) {
     if (words.isEmpty()) return
     val wordGapDp = remember(preferences.wordSpacingDp) {
         ReaderWordEngine.computeWordGapDp(preferences.wordSpacingDp)
     }
     val fontSizeSp = preferences.clampedFontSizeSp()
+    val targetWords = remember(chromocodeTranslation) {
+        chromocodeTranslation?.let { ReaderWordEngine.splitIntoWords(it) }.orEmpty()
+    }
 
     FlowRow(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(wordGapDp.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        if (
+            preferences.chromocodeEnabled &&
+            chromocodeTranslation != null &&
+            wordAlignment != null
+        ) {
+            wordAlignment.insertions
+                .filter { it.afterSourceWordIndex == -1 }
+                .sortedBy { it.targetWordIndex }
+                .forEach { insertion ->
+                    val targetWord = targetWords.getOrNull(insertion.targetWordIndex) ?: return@forEach
+                    Text(
+                        text = buildChromocodeInsertionAnnotatedWord(
+                            targetWordIndex = insertion.targetWordIndex,
+                            targetWord = targetWord,
+                            mode = chromocodeMode,
+                            fontSizeSp = fontSizeSp,
+                            orderColor = palette.activeBorder,
+                        ),
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontFamily = fontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * 1.24f).sp,
+                            color = palette.ink,
+                        ),
+                    )
+                }
+        }
         words.forEachIndexed { idx, word ->
             val isCurrent = idx == safeWordIdx && !state.blockCompleted
             val recordedMs = state.wordDurationsMs[idx]
@@ -112,8 +148,28 @@ fun ReaderInteractiveWordFlow(
                     shape = RoundedCornerShape(5.dp),
                     border = if (isCurrent) BorderStroke(1.5.dp, palette.activeBorder) else null,
                 ) {
+                    val targetIndices = wordAlignment
+                        ?.sourceWordToTargetWordIndices
+                        ?.getOrNull(idx)
+                        .orEmpty()
+                    val wordText = if (
+                        preferences.chromocodeEnabled &&
+                        chromocodeTranslation != null &&
+                        wordAlignment != null
+                    ) {
+                        buildChromocodeAnnotatedWord(
+                            sourceWord = word,
+                            targetIndices = targetIndices,
+                            targetWords = targetWords,
+                            mode = chromocodeMode,
+                            fontSizeSp = fontSizeSp,
+                            orderColor = palette.activeBorder,
+                        )
+                    } else {
+                        buildAnnotatedString { append(word) }
+                    }
                     Text(
-                        text = word,
+                        text = wordText,
                         style = MaterialTheme.typography.bodyLarge.copy(
                             fontFamily = fontFamily,
                             fontSize = fontSizeSp.sp,
@@ -127,6 +183,33 @@ fun ReaderInteractiveWordFlow(
                         ),
                     )
                 }
+            }
+            if (
+                preferences.chromocodeEnabled &&
+                chromocodeTranslation != null &&
+                wordAlignment != null
+            ) {
+                wordAlignment.insertions
+                    .filter { it.afterSourceWordIndex == idx }
+                    .sortedBy { it.targetWordIndex }
+                    .forEach { insertion ->
+                        val targetWord = targetWords.getOrNull(insertion.targetWordIndex) ?: return@forEach
+                        Text(
+                            text = buildChromocodeInsertionAnnotatedWord(
+                                targetWordIndex = insertion.targetWordIndex,
+                                targetWord = targetWord,
+                                mode = chromocodeMode,
+                                fontSizeSp = fontSizeSp,
+                                orderColor = palette.activeBorder,
+                            ),
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontFamily = fontFamily,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp * 1.24f).sp,
+                                color = palette.ink,
+                            ),
+                        )
+                    }
             }
         }
     }

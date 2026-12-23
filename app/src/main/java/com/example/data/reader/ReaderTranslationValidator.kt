@@ -1,9 +1,20 @@
 package com.example.data.reader
 
 import com.example.data.model.ReaderChunkPart
+import com.example.data.model.ReaderSegmentTranslation
+import com.example.data.model.ReaderWordAlignment
+import com.example.data.model.ReaderWordInsertion
 import kotlinx.coroutines.CancellationException
-import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.isString
+import kotlin.coroutines.coroutineContext
 
 data class TranslationCompletion(
     val content: String,
@@ -27,6 +38,7 @@ object ReaderTranslationValidator {
     const val MAX_ALLOWED_TOKENS: Int = 3200
 
     private val markerRegex = Regex("<<<(\\d+)>>>")
+    private val translationJson = Json { ignoreUnknownKeys = true }
 
     fun estimateMaxTokens(batchTexts: List<String>): Int {
         val totalChars = batchTexts.sumOf { it.length }
@@ -62,6 +74,47 @@ object ReaderTranslationValidator {
         val firstNewline = trimmed.indexOf('\n')
         val withoutOpen = if (firstNewline >= 0) trimmed.substring(firstNewline + 1) else trimmed.removePrefix("```")
         return withoutOpen.removeSuffix("```").trim()
+    }
+
+    fun parseSegmentTranslationResponse(
+        rawContent: String,
+        sourceText: String,
+    ): ReaderSegmentTranslation {
+        val cleaned = stripCodeFences(rawContent)
+        val parsedJson = try {
+            translationJson.parseToJsonElement(cleaned)
+        } catch (exception: SerializationException) {
+            if (cleaned.startsWith("{")) {
+                throw IllegalStateException("A resposta estruturada da tradução veio inválida.", exception)
+            }
+            null
+        }
+        val response = parsedJson as? JsonObject
+        if (parsedJson != null && response == null) {
+            throw IllegalStateException("A resposta estruturada da tradução precisa ser um objeto JSON.")
+        }
+        if (response == null) {
+            if (cleaned.isBlank()) {
+                throw IllegalStateException("A resposta da tradução veio vazia.")
+            }
+            return ReaderSegmentTranslation(text = cleaned, wordAlignment = null)
+        }
+
+        val translation = (response["translation"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.contentOrNull
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("A resposta estruturada não contém uma tradução válida.")
+
+        return ReaderSegmentTranslation(
+            text = translation,
+            wordAlignment = parseWordAlignment(
+                response = response,
+                sourceWordCount = ReaderWordEngine.splitIntoWords(sourceText).size,
+                targetWordCount = ReaderWordEngine.splitIntoWords(translation).size,
+            ),
+        )
     }
 
     fun parseAndValidateBatchResponse(
@@ -248,19 +301,70 @@ object ReaderTranslationValidator {
         partIndex: Int,
         translatedSegments: List<String>,
         targetLanguageCode: String,
+        wordAlignments: List<ReaderWordAlignment?>? = null,
     ): List<ReaderChunkPart>? {
         val targetPart = parts.getOrNull(partIndex) ?: return null
         if (translatedSegments.size != targetPart.segments.size) return null
         if (translatedSegments.any { it.isBlank() }) return null
+        if (wordAlignments != null && wordAlignments.size != translatedSegments.size) return null
         return parts.mapIndexed { idx, part ->
             if (idx == partIndex) {
                 part.copy(
                     translatedSegments = translatedSegments.toList(),
+                    translatedWordAlignments = wordAlignments?.toList(),
                     targetLanguageCode = targetLanguageCode,
                 )
             } else {
                 part
             }
         }
+    }
+
+    private fun parseWordAlignment(
+        response: JsonObject,
+        sourceWordCount: Int,
+        targetWordCount: Int,
+    ): ReaderWordAlignment? {
+        val rawSourceMap = response["sourceWordToTargetWordIndices"] as? JsonArray ?: return null
+        if (rawSourceMap.size != sourceWordCount) return null
+
+        val sourceMap = mutableListOf<List<Int>>()
+        for (rawIndices in rawSourceMap) {
+            val indicesArray = rawIndices as? JsonArray ?: return null
+            val indices = mutableListOf<Int>()
+            for (rawIndex in indicesArray) {
+                val index = (rawIndex as? JsonPrimitive)?.intOrNull ?: return null
+                if (index !in 0 until targetWordCount) return null
+                indices += index
+            }
+            if (indices.distinct().size != indices.size) return null
+            sourceMap += indices
+        }
+
+        val rawInsertions = response["insertions"]
+        val insertions = if (rawInsertions == null) {
+            emptyList()
+        } else {
+            val insertionArray = rawInsertions as? JsonArray ?: return null
+            val parsed = mutableListOf<ReaderWordInsertion>()
+            for (rawInsertion in insertionArray) {
+                val insertion = rawInsertion as? JsonObject ?: return null
+                val targetIndex = (insertion["targetWordIndex"] as? JsonPrimitive)?.intOrNull ?: return null
+                val afterSourceIndex =
+                    (insertion["afterSourceWordIndex"] as? JsonPrimitive)?.intOrNull ?: return null
+                if (targetIndex !in 0 until targetWordCount) return null
+                if (afterSourceIndex !in -1 until sourceWordCount) return null
+                parsed += ReaderWordInsertion(targetIndex, afterSourceIndex)
+            }
+            parsed
+        }
+
+        val mappedTargetIndices = sourceMap.flatten().toSet()
+        val insertedTargetIndices = insertions.map { it.targetWordIndex }
+        if (insertedTargetIndices.distinct().size != insertedTargetIndices.size) return null
+        if (insertedTargetIndices.any { it in mappedTargetIndices }) return null
+        if ((0 until targetWordCount).any { it !in mappedTargetIndices && it !in insertedTargetIndices }) return null
+
+        return ReaderWordAlignment(sourceMap, insertions)
     }
 }

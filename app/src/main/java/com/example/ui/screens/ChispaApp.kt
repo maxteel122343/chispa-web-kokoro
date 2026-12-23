@@ -300,6 +300,8 @@ fun ChispaApp(
                         onSetFontSizeSp = viewModel.readerController::setFontSizeSp,
                         onSetWordSpacingDp = viewModel.readerController::setWordSpacingDp,
                         onResetWordSpacing = viewModel.readerController::resetWordSpacing,
+                        onSetChromocodeEnabled = viewModel.readerController::setChromocodeEnabled,
+                        onSetChromocodeMode = viewModel.readerController::setChromocodeMode,
                         onSetBackgroundTheme = viewModel.readerController::setBackgroundTheme,
                         onSetAutoFollowPlayback = viewModel.readerController::setAutoFollowPlayback,
                         onSetSmoothFollowReadingEnabled = viewModel.readerController::setSmoothFollowReadingEnabled,

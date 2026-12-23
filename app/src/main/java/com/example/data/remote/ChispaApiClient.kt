@@ -7,6 +7,7 @@ import com.example.data.model.FlameMood
 import com.example.data.model.GeneratedCardDraft
 import com.example.data.model.GlobalTutorPersonality
 import com.example.data.model.RoastIntensity
+import com.example.data.model.ReaderSegmentTranslation
 import com.example.data.model.StudySituation
 import com.example.data.model.TutorReply
 import com.example.data.model.TutorSituationType
@@ -1086,7 +1087,7 @@ class ChispaApiClient(
         segments: List<String>,
         targetLanguageCode: String,
         targetLanguageName: String,
-    ): Result<List<String>> = withContext(Dispatchers.IO) {
+    ): Result<List<ReaderSegmentTranslation>> = withContext(Dispatchers.IO) {
         if (segments.isEmpty()) return@withContext Result.success(emptyList())
         if (!isLiveAiEnabled()) {
             return@withContext Result.failure(
@@ -1098,11 +1099,18 @@ class ChispaApiClient(
             "You are a precise literary and document translator.",
             "Translate each numbered segment accurately into $targetLanguageName ($targetLanguageCode).",
             "Rules:",
-            "- Preserve meaning, tone, punctuation, and paragraph boundaries.",
-            "- Output ONLY the translated segments keeping the exact same markers: <<<0>>>, <<<1>>>, etc.",
-            "- Never skip, merge, reorder, or truncate any marker.",
-            "- If a segment is already in $targetLanguageName, keep it natural in $targetLanguageName.",
-            "- Do NOT add explanations, notes, commentary, markdown fences, or extra headings.",
+            "- Preserve meaning, tone, punctuation, paragraph boundaries, and natural target-language word order.",
+            "- After each exact marker, output one JSON object with: translation, sourceWordToTargetWordIndices, insertions.",
+            "- Keep the exact segment markers: <<<0>>>, <<<1>>>, etc.; never skip, merge, reorder, or truncate a marker.",
+            "- translation must be the complete natural translation as one string.",
+            "- Index source and translated words by whitespace-separated tokens in their exact text order; punctuation stays attached to its token. Indices are zero-based.",
+            "- sourceWordToTargetWordIndices must have one array per source token. Each array lists the translated token indices corresponding to that source token; use [] when the natural translation omits that source word.",
+            "- Do not add optional pronouns or words only to force a mapping. Include them only when they are natural and faithful in $targetLanguageName.",
+            "- Any translated token without a source token (for example an added preposition) must appear once in insertions as {\"targetWordIndex\": n, \"afterSourceWordIndex\": m}; use -1 for m when it belongs before the first source token.",
+            "- Every translated token must be represented by sourceWordToTargetWordIndices or insertions. Reordering is represented by the translated token indices, not by changing the translation.",
+            "- Align words and multi-word expressions by meaning in context, never by position alone. Leave uncertain source words unaligned rather than assigning a misleading translation.",
+            "- The one-based target token index is the small reading-order number shown above the source word; do not include these numbers in translation.",
+            "- Output ONLY JSON objects after the markers. Do NOT add explanations, notes, markdown fences, or headings.",
         ).joinToString("\n")
 
         ReaderTranslationValidator.translateAllWithRetry(segments) { batchTexts, maxTokens ->
@@ -1117,6 +1125,10 @@ class ChispaApiClient(
                 temperature = 0.2,
                 maxTokens = maxTokens,
             )
+        }.mapCatching { rawSegments ->
+            rawSegments.mapIndexed { index, raw ->
+                ReaderTranslationValidator.parseSegmentTranslationResponse(raw, segments[index])
+            }
         }
     }
 }

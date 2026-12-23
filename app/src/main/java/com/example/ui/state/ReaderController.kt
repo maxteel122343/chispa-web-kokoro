@@ -5,6 +5,7 @@ import android.net.Uri
 import com.example.data.local.PreferencesStore
 import com.example.data.model.KokoroHelpers
 import com.example.data.model.ReaderBackgroundTheme
+import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderContentDisplay
 import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
@@ -103,6 +104,14 @@ class ReaderController(
                 it.copy(wordSpacingDp = ReaderPreferences.DEFAULT_WORD_SPACING_DP)
             }
         }
+    }
+
+    fun setChromocodeEnabled(enabled: Boolean) {
+        scope.launch { preferencesStore.updateReaderPreferences { it.copy(chromocodeEnabled = enabled) } }
+    }
+
+    fun setChromocodeMode(mode: ReaderChromocodeMode) {
+        scope.launch { preferencesStore.updateReaderPreferences { it.copy(chromocodeMode = mode) } }
     }
 
     fun setBackgroundTheme(theme: ReaderBackgroundTheme) {
@@ -876,11 +885,14 @@ class ReaderController(
                 targetLanguageName = targetLang.nameEn,
             )
             result.onSuccess { translated ->
+                val translatedTexts = translated.map { it.text }
+                val wordAlignments = translated.map { it.wordAlignment }
                 val applied = ReaderTranslationValidator.applyValidatedPartTranslation(
                     parts = _state.value.parts,
                     partIndex = nextIdx,
-                    translatedSegments = translated,
+                    translatedSegments = translatedTexts,
                     targetLanguageCode = targetLang.code,
+                    wordAlignments = wordAlignments,
                 )
                 if (applied == null) {
                     _state.update {
@@ -908,6 +920,9 @@ class ReaderController(
                 if (snap.parts.size > 1) {
                     val done = nextIdx + 1
                     onBanner("Parte $done de ${snap.parts.size} traduzida para ${targetLang.name}.")
+                }
+                if (preferences.value.chromocodeEnabled && wordAlignments.any { it == null }) {
+                    onBanner("A tradução foi salva, mas o Chromocode não pôde ser alinhado em alguns trechos.")
                 }
             }.onFailure { err ->
                 _state.update {
