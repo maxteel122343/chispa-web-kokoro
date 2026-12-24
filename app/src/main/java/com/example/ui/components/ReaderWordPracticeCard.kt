@@ -44,11 +44,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.ReaderBlockStats
+import com.example.data.model.ReaderChromocodeColorStyle
 import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSegment
 import com.example.data.model.ReaderUiState
 import com.example.data.model.ReaderWordAlignment
+import com.example.data.reader.ChromocodeGlyph
+import com.example.data.reader.ReaderChromocodeEngine
 import com.example.data.reader.ReaderWordEngine
 import com.example.ui.theme.MonoFontFamily
 
@@ -79,138 +82,236 @@ fun ReaderInteractiveWordFlow(
     val targetWords = remember(chromocodeTranslation) {
         chromocodeTranslation?.let { ReaderWordEngine.splitIntoWords(it) }.orEmpty()
     }
-
-    FlowRow(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(wordGapDp.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+    val validAlignment = remember(
+        preferences.chromocodeEnabled,
+        chromocodeTranslation,
+        wordAlignment,
+        words.size,
+        targetWords.size,
     ) {
-        if (
-            preferences.chromocodeEnabled &&
-            chromocodeTranslation != null &&
-            wordAlignment != null
-        ) {
-            wordAlignment.insertions
-                .filter { it.afterSourceWordIndex == -1 }
-                .sortedBy { it.targetWordIndex }
-                .forEach { insertion ->
-                    val targetWord = targetWords.getOrNull(insertion.targetWordIndex) ?: return@forEach
-                    Text(
-                        text = buildChromocodeInsertionAnnotatedWord(
-                            targetWordIndex = insertion.targetWordIndex,
-                            targetWord = targetWord,
-                            mode = chromocodeMode,
-                            fontSizeSp = fontSizeSp,
-                            orderColor = palette.activeBorder,
-                        ),
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontFamily = fontFamily,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.24f).sp,
-                            color = palette.ink,
-                        ),
-                    )
-                }
+        if (!preferences.chromocodeEnabled || chromocodeTranslation == null) {
+            null
+        } else {
+            wordAlignment?.takeIf {
+                ReaderChromocodeEngine.isValidAlignment(it, words.size, targetWords.size)
+            }
         }
-        words.forEachIndexed { idx, word ->
-            val isCurrent = idx == safeWordIdx && !state.blockCompleted
-            val recordedMs = state.wordDurationsMs[idx]
-            val timerLabel = when {
-                isCurrent -> ReaderWordEngine.formatWordSeconds(state.wordElapsedMs).replace(" s", "s")
-                recordedMs != null -> ReaderWordEngine.formatWordSeconds(recordedMs).replace(" s", "s")
-                else -> null
-            }
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onSelectWord(idx) }
-                    .testTag("reader_word_$idx"),
-            ) {
-                if (timerLabel != null) {
-                    Text(
-                        text = timerLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = MonoFontFamily,
-                            fontSize = 8.sp,
-                            lineHeight = 10.sp,
-                            color = if (isCurrent) palette.activeBorder else palette.muted,
-                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                        ),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                } else {
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-                Surface(
-                    color = if (isCurrent) palette.activeBg else Color.Transparent,
-                    shape = RoundedCornerShape(5.dp),
-                    border = if (isCurrent) BorderStroke(1.5.dp, palette.activeBorder) else null,
-                ) {
-                    val targetIndices = wordAlignment
-                        ?.sourceWordToTargetWordIndices
-                        ?.getOrNull(idx)
-                        .orEmpty()
-                    val wordText = if (
-                        preferences.chromocodeEnabled &&
-                        chromocodeTranslation != null &&
-                        wordAlignment != null
-                    ) {
-                        buildChromocodeAnnotatedWord(
-                            sourceWord = word,
-                            targetIndices = targetIndices,
-                            targetWords = targetWords,
-                            mode = chromocodeMode,
-                            fontSizeSp = fontSizeSp,
-                            orderColor = palette.activeBorder,
-                        )
-                    } else {
-                        buildAnnotatedString { append(word) }
-                    }
-                    Text(
-                        text = wordText,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontFamily = fontFamily,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.24f).sp,
-                            color = if (isCurrent) palette.ink else palette.ink.copy(alpha = 0.90f),
-                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                        ),
-                        modifier = Modifier.padding(
-                            horizontal = if (isCurrent) 3.dp else 0.dp,
-                            vertical = 1.dp,
-                        ),
-                    )
-                }
-            }
-            if (
-                preferences.chromocodeEnabled &&
-                chromocodeTranslation != null &&
-                wordAlignment != null
-            ) {
-                wordAlignment.insertions
-                    .filter { it.afterSourceWordIndex == idx }
+    }
+    val chromocodeUnavailableNotice = when {
+        !preferences.chromocodeEnabled -> null
+        chromocodeTranslation == null -> "Cromocode disponível após traduzir esta parte."
+        validAlignment == null -> "Cromocode indisponível neste trecho (sem alinhamento válido)."
+        else -> null
+    }
+    val dotColor = if (palette.isDark) Color.White else Color.Black
+    val useBackgroundCells = preferences.chromocodeColorStyle == ReaderChromocodeColorStyle.COLOR_BACKGROUND
+    val separatorColor = if (palette.isDark) Color.Black else Color(0xFF141414)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(wordGapDp.dp),
+            verticalArrangement = Arrangement.spacedBy(if (useBackgroundCells) 4.dp else 2.dp),
+        ) {
+            if (validAlignment != null) {
+                validAlignment.insertions
+                    .filter { it.afterSourceWordIndex == -1 }
                     .sortedBy { it.targetWordIndex }
                     .forEach { insertion ->
                         val targetWord = targetWords.getOrNull(insertion.targetWordIndex) ?: return@forEach
-                        Text(
-                            text = buildChromocodeInsertionAnnotatedWord(
-                                targetWordIndex = insertion.targetWordIndex,
-                                targetWord = targetWord,
+                        if (useBackgroundCells) {
+                            val overflow = ReaderChromocodeEngine.encodeWord(
+                                sourceWord = "",
+                                targetWords = listOf(targetWord),
                                 mode = chromocodeMode,
-                                fontSizeSp = fontSizeSp,
-                                orderColor = palette.activeBorder,
-                            ),
-                            style = MaterialTheme.typography.bodyLarge.copy(
+                            ).overflow
+                            ChromocodeColoredCellsWord(
+                                targetIndices = listOf(insertion.targetWordIndex),
+                                glyphs = emptyList(),
+                                overflow = overflow,
                                 fontFamily = fontFamily,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * 1.24f).sp,
-                                color = palette.ink,
-                            ),
-                        )
+                                fontSizeSp = fontSizeSp,
+                                textColor = palette.ink,
+                                orderColor = palette.activeBorder,
+                                separatorColor = separatorColor,
+                            )
+                        } else {
+                            Text(
+                                text = buildChromocodeInsertionAnnotatedWord(
+                                    targetWordIndex = insertion.targetWordIndex,
+                                    targetWord = targetWord,
+                                    mode = chromocodeMode,
+                                    fontSizeSp = fontSizeSp,
+                                    orderColor = palette.activeBorder,
+                                    dotColor = dotColor,
+                                    colorStyle = preferences.chromocodeColorStyle,
+                                ),
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontFamily = fontFamily,
+                                    fontSize = fontSizeSp.sp,
+                                    lineHeight = (fontSizeSp * 1.24f).sp,
+                                    color = palette.ink,
+                                ),
+                            )
+                        }
                     }
             }
+            words.forEachIndexed { idx, word ->
+                val isCurrent = idx == safeWordIdx && !state.blockCompleted
+                val recordedMs = state.wordDurationsMs[idx]
+                val timerLabel = when {
+                    isCurrent -> ReaderWordEngine.formatWordSeconds(state.wordElapsedMs).replace(" s", "s")
+                    recordedMs != null -> ReaderWordEngine.formatWordSeconds(recordedMs).replace(" s", "s")
+                    else -> null
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onSelectWord(idx) }
+                        .testTag("reader_word_$idx"),
+                ) {
+                    if (timerLabel != null) {
+                        Text(
+                            text = timerLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontSize = 8.sp,
+                                lineHeight = 10.sp,
+                                color = if (isCurrent) palette.activeBorder else palette.muted,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                            ),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+                    Surface(
+                        color = if (isCurrent) palette.activeBg else Color.Transparent,
+                        shape = RoundedCornerShape(5.dp),
+                        border = if (isCurrent) BorderStroke(1.5.dp, palette.activeBorder) else null,
+                    ) {
+                        val targetIndices = validAlignment
+                            ?.sourceWordToTargetWordIndices
+                            ?.getOrNull(idx)
+                            ?.filter { it in targetWords.indices }
+                            ?.distinct()
+                            ?.sorted()
+                            .orEmpty()
+                        if (validAlignment != null && useBackgroundCells) {
+                            val encoded = if (targetIndices.isNotEmpty()) {
+                                ReaderChromocodeEngine.encodeWord(
+                                    sourceWord = word,
+                                    targetWords = targetIndices.map(targetWords::get),
+                                    mode = chromocodeMode,
+                                )
+                            } else {
+                                null
+                            }
+                            ChromocodeColoredCellsWord(
+                                targetIndices = targetIndices,
+                                glyphs = encoded?.glyphs ?: word.map { ChromocodeGlyph(it) },
+                                overflow = encoded?.overflow.orEmpty(),
+                                fontFamily = fontFamily,
+                                fontSizeSp = fontSizeSp,
+                                textColor = if (isCurrent) palette.ink else palette.ink.copy(alpha = 0.90f),
+                                orderColor = palette.activeBorder,
+                                separatorColor = separatorColor,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.padding(
+                                    horizontal = if (isCurrent) 3.dp else 0.dp,
+                                    vertical = 1.dp,
+                                ),
+                            )
+                        } else {
+                            val wordText = if (validAlignment != null) {
+                                buildChromocodeAnnotatedWord(
+                                    sourceWord = word,
+                                    targetIndices = targetIndices,
+                                    targetWords = targetWords,
+                                    mode = chromocodeMode,
+                                    fontSizeSp = fontSizeSp,
+                                    orderColor = palette.activeBorder,
+                                    dotColor = dotColor,
+                                    colorStyle = preferences.chromocodeColorStyle,
+                                )
+                            } else {
+                                buildAnnotatedString { append(word) }
+                            }
+                            Text(
+                                text = wordText,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontFamily = fontFamily,
+                                    fontSize = fontSizeSp.sp,
+                                    lineHeight = (fontSizeSp * 1.24f).sp,
+                                    color = if (isCurrent) palette.ink else palette.ink.copy(alpha = 0.90f),
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                ),
+                                modifier = Modifier.padding(
+                                    horizontal = if (isCurrent) 3.dp else 0.dp,
+                                    vertical = 1.dp,
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (validAlignment != null) {
+                    validAlignment.insertions
+                        .filter { it.afterSourceWordIndex == idx }
+                        .sortedBy { it.targetWordIndex }
+                        .forEach { insertion ->
+                            val targetWord = targetWords.getOrNull(insertion.targetWordIndex) ?: return@forEach
+                            if (useBackgroundCells) {
+                                val overflow = ReaderChromocodeEngine.encodeWord(
+                                    sourceWord = "",
+                                    targetWords = listOf(targetWord),
+                                    mode = chromocodeMode,
+                                ).overflow
+                                ChromocodeColoredCellsWord(
+                                    targetIndices = listOf(insertion.targetWordIndex),
+                                    glyphs = emptyList(),
+                                    overflow = overflow,
+                                    fontFamily = fontFamily,
+                                    fontSizeSp = fontSizeSp,
+                                    textColor = palette.ink,
+                                    orderColor = palette.activeBorder,
+                                    separatorColor = separatorColor,
+                                )
+                            } else {
+                                Text(
+                                    text = buildChromocodeInsertionAnnotatedWord(
+                                        targetWordIndex = insertion.targetWordIndex,
+                                        targetWord = targetWord,
+                                        mode = chromocodeMode,
+                                        fontSizeSp = fontSizeSp,
+                                        orderColor = palette.activeBorder,
+                                        dotColor = dotColor,
+                                        colorStyle = preferences.chromocodeColorStyle,
+                                    ),
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = fontFamily,
+                                        fontSize = fontSizeSp.sp,
+                                        lineHeight = (fontSizeSp * 1.24f).sp,
+                                        color = palette.ink,
+                                    ),
+                                )
+                            }
+                        }
+                }
+            }
+        }
+        if (chromocodeUnavailableNotice != null) {
+            Text(
+                text = chromocodeUnavailableNotice,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = palette.muted,
+                ),
+                modifier = Modifier.testTag("reader_chromocode_unavailable_notice"),
+            )
         }
     }
 }

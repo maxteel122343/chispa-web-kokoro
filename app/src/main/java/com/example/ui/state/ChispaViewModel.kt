@@ -77,6 +77,7 @@ class ChispaViewModel(
     private val ttsClient: KokoroTtsClient,
     private val supabaseClient: SupabaseRestClient,
     private val speechEngine: VoiceSpeechEngine,
+    private val readerHistoryDir: java.io.File? = null,
 ) : ViewModel() {
 
     private val _isBootstrapped = MutableStateFlow(false)
@@ -225,8 +226,10 @@ class ChispaViewModel(
     val readerController = ReaderController(
         scope = viewModelScope,
         preferencesStore = repository.preferencesStore,
+        historyDao = repository.readerDocumentHistoryDao,
         apiClient = apiClient,
         ttsClient = ttsClient,
+        supabaseClient = supabaseClient,
         activeTargetLanguageCode = { activeLanguage.value.code },
         ttsVoiceMode = { preferences.value.ttsVoiceMode },
         resolveTargetVoice = { code ->
@@ -238,6 +241,8 @@ class ChispaViewModel(
         },
         resolveOriginalVoice = { resolvedTutorExplanationVoice() },
         onBanner = { msg -> showBanner(msg) },
+        historyDir = readerHistoryDir,
+        originalLanguageCode = { preferences.value.effectiveExplanationLanguageCode() },
     )
 
     init {
@@ -2198,6 +2203,7 @@ class ChispaViewModel(
                 ttsClient = app.ttsClient,
                 supabaseClient = app.supabaseClient,
                 speechEngine = app.speechEngine,
+                readerHistoryDir = java.io.File(app.filesDir, "reader_history"),
             ) as T
         }
     }

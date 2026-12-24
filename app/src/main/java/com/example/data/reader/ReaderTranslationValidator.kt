@@ -5,15 +5,21 @@ import com.example.data.model.ReaderSegmentTranslation
 import com.example.data.model.ReaderWordAlignment
 import com.example.data.model.ReaderWordInsertion
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.isString
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 
 data class TranslationCompletion(
@@ -32,18 +38,21 @@ sealed class TranslationBatchResult {
  * document translation. Keeps ordering strict and never marks partial responses as complete.
  */
 object ReaderTranslationValidator {
-    const val MAX_BATCH_CHARS: Int = 900
-    const val MAX_BATCH_SEGMENTS: Int = 6
-    const val MIN_MAX_TOKENS: Int = 512
-    const val MAX_ALLOWED_TOKENS: Int = 3200
+    const val MAX_BATCH_CHARS: Int = 750
+    const val MAX_BATCH_SEGMENTS: Int = 4
+    const val MIN_MAX_TOKENS: Int = 1024
+    const val MAX_ALLOWED_TOKENS: Int = 4096
+    const val DEFAULT_MAX_CONCURRENCY: Int = 3
 
     private val markerRegex = Regex("<<<(\\d+)>>>")
     private val translationJson = Json { ignoreUnknownKeys = true }
 
     fun estimateMaxTokens(batchTexts: List<String>): Int {
         val totalChars = batchTexts.sumOf { it.length }
-        // Generous multiplier accounts for language expansion (PT/FR/DE/CJK) and <<<n>>> markers.
-        return ((totalChars * 1.35f) + 420f).toInt().coerceIn(MIN_MAX_TOKENS, MAX_ALLOWED_TOKENS)
+        val totalWords = batchTexts.sumOf { ReaderWordEngine.splitIntoWords(it).size }
+        // Accounts for language expansion (PT/FR/DE/CJK), <<<n>>> markers, and word-alignment JSON.
+        val estimated = (totalChars * 1.5f) + (totalWords * 6f) + (batchTexts.size * 140f) + 420f
+        return estimated.toInt().coerceIn(MIN_MAX_TOKENS, MAX_ALLOWED_TOKENS)
     }
 
     fun buildBatches(segments: List<String>): List<List<Pair<Int, String>>> {
@@ -76,6 +85,18 @@ object ReaderTranslationValidator {
         return withoutOpen.removeSuffix("```").trim()
     }
 
+    fun formatIndexedTokens(text: String): String {
+        val tokens = ReaderWordEngine.splitIntoWords(text)
+        return tokens.mapIndexed { idx, tok -> "$idx:$tok" }.joinToString(" | ")
+    }
+
+    private fun extractOutermostJsonObject(raw: String): String? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return raw.substring(start, end + 1)
+    }
+
     fun parseSegmentTranslationResponse(
         rawContent: String,
         sourceText: String,
@@ -84,10 +105,21 @@ object ReaderTranslationValidator {
         val parsedJson = try {
             translationJson.parseToJsonElement(cleaned)
         } catch (exception: SerializationException) {
-            if (cleaned.startsWith("{")) {
+            val extracted = extractOutermostJsonObject(cleaned)
+            if (extracted != null) {
+                try {
+                    translationJson.parseToJsonElement(extracted)
+                } catch (inner: SerializationException) {
+                    if (cleaned.startsWith("{")) {
+                        throw IllegalStateException("A resposta estruturada da tradução veio inválida.", inner)
+                    }
+                    null
+                }
+            } else if (cleaned.startsWith("{")) {
                 throw IllegalStateException("A resposta estruturada da tradução veio inválida.", exception)
+            } else {
+                null
             }
-            null
         }
         val response = parsedJson as? JsonObject
         if (parsedJson != null && response == null) {
@@ -114,6 +146,23 @@ object ReaderTranslationValidator {
                 sourceWordCount = ReaderWordEngine.splitIntoWords(sourceText).size,
                 targetWordCount = ReaderWordEngine.splitIntoWords(translation).size,
             ),
+        )
+    }
+
+    fun parseAlignmentOnlyResponse(
+        rawContent: String,
+        sourceText: String,
+        translatedText: String,
+    ): ReaderWordAlignment? {
+        val cleaned = stripCodeFences(rawContent)
+        val candidate = extractOutermostJsonObject(cleaned) ?: cleaned
+        val response = runCatching {
+            translationJson.parseToJsonElement(candidate) as? JsonObject
+        }.getOrNull() ?: return null
+        return parseWordAlignment(
+            response = response,
+            sourceWordCount = ReaderWordEngine.splitIntoWords(sourceText).size,
+            targetWordCount = ReaderWordEngine.splitIntoWords(translatedText).size,
         )
     }
 
@@ -192,15 +241,44 @@ object ReaderTranslationValidator {
      */
     suspend fun translateAllWithRetry(
         segments: List<String>,
+        maxConcurrency: Int = DEFAULT_MAX_CONCURRENCY,
+        onProgress: ((completed: Int, total: Int) -> Unit)? = null,
+        plainFallbackCaller: (suspend (text: String, maxTokens: Int) -> TranslationCompletion?)? = null,
         batchCaller: suspend (batchTexts: List<String>, maxTokens: Int) -> TranslationCompletion?,
     ): Result<List<String>> {
         if (segments.isEmpty()) return Result.success(emptyList())
-        val results = MutableList(segments.size) { "" }
         val batches = buildBatches(segments)
+        val totalSegments = segments.size
+        val completedCount = AtomicInteger(0)
+        runCatching { onProgress?.invoke(0, totalSegments) }
 
-        for (batch in batches) {
-            coroutineContext.ensureActive()
-            val batchResult = translateBatchRecursive(batch.map { it.second }, batchCaller, depth = 0)
+        val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
+        val batchOutcomes = coroutineScope {
+            batches.map { batch ->
+                async {
+                    semaphore.withPermit {
+                        coroutineContext.ensureActive()
+                        val outcome = translateBatchRecursive(
+                            texts = batch.map { it.second },
+                            batchCaller = batchCaller,
+                            plainFallbackCaller = plainFallbackCaller,
+                            depth = 0,
+                        )
+                        if (outcome is TranslationBatchResult.Success &&
+                            outcome.translations.size == batch.size &&
+                            outcome.translations.none { it.isBlank() }
+                        ) {
+                            val done = completedCount.addAndGet(batch.size).coerceAtMost(totalSegments)
+                            runCatching { onProgress?.invoke(done, totalSegments) }
+                        }
+                        batch to outcome
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val results = MutableList(segments.size) { "" }
+        for ((batch, batchResult) in batchOutcomes) {
             when (batchResult) {
                 is TranslationBatchResult.Success -> {
                     if (batchResult.translations.size != batch.size || batchResult.translations.any { it.isBlank() }) {
@@ -236,6 +314,7 @@ object ReaderTranslationValidator {
     private suspend fun translateBatchRecursive(
         texts: List<String>,
         batchCaller: suspend (List<String>, Int) -> TranslationCompletion?,
+        plainFallbackCaller: (suspend (String, Int) -> TranslationCompletion?)?,
         depth: Int,
     ): TranslationBatchResult {
         coroutineContext.ensureActive()
@@ -262,30 +341,63 @@ object ReaderTranslationValidator {
         // If a batch of 2+ segments was incomplete/truncated, split in half and retry cleanly.
         if (texts.size > 1 && depth < 4) {
             val mid = texts.size / 2
-            val left = translateBatchRecursive(texts.subList(0, mid), batchCaller, depth + 1)
+            val left = translateBatchRecursive(texts.subList(0, mid), batchCaller, plainFallbackCaller, depth + 1)
             if (left !is TranslationBatchResult.Success) return left
-            val right = translateBatchRecursive(texts.subList(mid, texts.size), batchCaller, depth + 1)
+            val right = translateBatchRecursive(texts.subList(mid, texts.size), batchCaller, plainFallbackCaller, depth + 1)
             if (right !is TranslationBatchResult.Success) return right
             return TranslationBatchResult.Success(left.translations + right.translations)
         }
 
-        // Single segment incomplete: allow one retry with extra token headroom if truncated.
-        if (texts.size == 1 && depth == 0 && completion.finishReason?.equals("length", ignoreCase = true) == true) {
-            val boosted = (maxTokens * 1.6f).toInt().coerceAtMost(MAX_ALLOWED_TOKENS)
-            val retryCompletion = try {
-                batchCaller(texts, boosted)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return TranslationBatchResult.Failed(
-                    e.message ?: "Falha ao repetir segmento truncado.",
+        // Single segment truncated: retry with boosted token headroom regardless of split depth.
+        if (texts.size == 1 && completion.finishReason?.equals("length", ignoreCase = true) == true) {
+            var currentTokens = maxTokens
+            var lastParsed: TranslationBatchResult = parsed
+            repeat(2) {
+                if (currentTokens >= MAX_ALLOWED_TOKENS) return@repeat
+                val boosted = (currentTokens * 1.8f).toInt().coerceIn(currentTokens + 1, MAX_ALLOWED_TOKENS)
+                currentTokens = boosted
+                coroutineContext.ensureActive()
+                val retryCompletion = try {
+                    batchCaller(texts, boosted)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return TranslationBatchResult.Failed(
+                        e.message ?: "Falha ao repetir segmento truncado.",
+                    )
+                } ?: return TranslationBatchResult.Failed("Falha ao repetir segmento truncado.")
+                lastParsed = parseAndValidateBatchResponse(
+                    rawContent = retryCompletion.content,
+                    expectedCount = 1,
+                    finishReason = retryCompletion.finishReason,
                 )
-            } ?: return TranslationBatchResult.Failed("Falha ao repetir segmento truncado.")
-            return parseAndValidateBatchResponse(
-                rawContent = retryCompletion.content,
-                expectedCount = 1,
-                finishReason = retryCompletion.finishReason,
-            )
+                if (lastParsed is TranslationBatchResult.Success) return lastParsed
+                if (retryCompletion.finishReason?.equals("length", ignoreCase = true) != true) {
+                    return lastParsed
+                }
+            }
+            // If alignment JSON still exceeded the output cap on this single segment, try plain text
+            // strictly for this segment so all already-completed batches keep their alignment.
+            if (plainFallbackCaller != null) {
+                coroutineContext.ensureActive()
+                val fallbackCompletion = try {
+                    plainFallbackCaller(texts.first(), MAX_ALLOWED_TOKENS)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return TranslationBatchResult.Failed(
+                        e.message ?: "Falha ao traduzir segmento em texto simples.",
+                    )
+                }
+                if (fallbackCompletion != null) {
+                    return parseAndValidateBatchResponse(
+                        rawContent = fallbackCompletion.content,
+                        expectedCount = 1,
+                        finishReason = fallbackCompletion.finishReason,
+                    )
+                }
+            }
+            return lastParsed
         }
 
         return parsed
@@ -328,42 +440,63 @@ object ReaderTranslationValidator {
         val rawSourceMap = response["sourceWordToTargetWordIndices"] as? JsonArray ?: return null
         if (rawSourceMap.size != sourceWordCount) return null
 
+        val claimedTargetIndices = mutableSetOf<Int>()
         val sourceMap = mutableListOf<List<Int>>()
-        for (rawIndices in rawSourceMap) {
-            val indicesArray = rawIndices as? JsonArray ?: return null
+        val targetToSource = mutableMapOf<Int, Int>()
+        for ((sourceIdx, rawIndices) in rawSourceMap.withIndex()) {
             val indices = mutableListOf<Int>()
-            for (rawIndex in indicesArray) {
-                val index = (rawIndex as? JsonPrimitive)?.intOrNull ?: return null
-                if (index !in 0 until targetWordCount) return null
-                indices += index
+            when (rawIndices) {
+                is JsonArray -> {
+                    for (rawIndex in rawIndices) {
+                        val index = (rawIndex as? JsonPrimitive)?.intOrNull ?: continue
+                        if (index !in 0 until targetWordCount) continue
+                        if (claimedTargetIndices.add(index)) {
+                            indices += index
+                            targetToSource[index] = sourceIdx
+                        }
+                    }
+                }
+                is JsonPrimitive -> {
+                    val index = rawIndices.intOrNull
+                    if (index != null && index in 0 until targetWordCount && claimedTargetIndices.add(index)) {
+                        indices += index
+                        targetToSource[index] = sourceIdx
+                    }
+                }
+                is JsonNull -> Unit
+                else -> return null
             }
-            if (indices.distinct().size != indices.size) return null
             sourceMap += indices
         }
 
+        val insertions = mutableListOf<ReaderWordInsertion>()
+        val insertedTargetIndices = mutableSetOf<Int>()
         val rawInsertions = response["insertions"]
-        val insertions = if (rawInsertions == null) {
-            emptyList()
-        } else {
-            val insertionArray = rawInsertions as? JsonArray ?: return null
-            val parsed = mutableListOf<ReaderWordInsertion>()
-            for (rawInsertion in insertionArray) {
-                val insertion = rawInsertion as? JsonObject ?: return null
-                val targetIndex = (insertion["targetWordIndex"] as? JsonPrimitive)?.intOrNull ?: return null
+        if (rawInsertions is JsonArray) {
+            for (rawInsertion in rawInsertions) {
+                val insertion = rawInsertion as? JsonObject ?: continue
+                val targetIndex = (insertion["targetWordIndex"] as? JsonPrimitive)?.intOrNull ?: continue
                 val afterSourceIndex =
-                    (insertion["afterSourceWordIndex"] as? JsonPrimitive)?.intOrNull ?: return null
-                if (targetIndex !in 0 until targetWordCount) return null
-                if (afterSourceIndex !in -1 until sourceWordCount) return null
-                parsed += ReaderWordInsertion(targetIndex, afterSourceIndex)
+                    (insertion["afterSourceWordIndex"] as? JsonPrimitive)?.intOrNull ?: continue
+                if (targetIndex !in 0 until targetWordCount) continue
+                if (afterSourceIndex !in -1 until sourceWordCount) continue
+                if (targetIndex in claimedTargetIndices) continue
+                if (insertedTargetIndices.add(targetIndex)) {
+                    insertions += ReaderWordInsertion(targetIndex, afterSourceIndex)
+                }
             }
-            parsed
         }
 
-        val mappedTargetIndices = sourceMap.flatten().toSet()
-        val insertedTargetIndices = insertions.map { it.targetWordIndex }
-        if (insertedTargetIndices.distinct().size != insertedTargetIndices.size) return null
-        if (insertedTargetIndices.any { it in mappedTargetIndices }) return null
-        if ((0 until targetWordCount).any { it !in mappedTargetIndices && it !in insertedTargetIndices }) return null
+        // Automatically attach any target words omitted by the model near their neighboring word.
+        var lastAnchorSourceIndex = -1
+        for (targetIndex in 0 until targetWordCount) {
+            val mappedSource = targetToSource[targetIndex]
+            if (mappedSource != null) {
+                lastAnchorSourceIndex = mappedSource
+            } else if (insertedTargetIndices.add(targetIndex)) {
+                insertions += ReaderWordInsertion(targetIndex, lastAnchorSourceIndex)
+            }
+        }
 
         return ReaderWordAlignment(sourceMap, insertions)
     }

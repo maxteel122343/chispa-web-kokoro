@@ -1,7 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.Modifier
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.example.data.model.ReaderBackgroundTheme
+import com.example.data.model.ReaderChromocodeColorStyle
 import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderEyeSensitivity
 import com.example.data.model.ReaderFontChoice
@@ -114,14 +116,14 @@ fun readerPaletteFor(theme: ReaderBackgroundTheme): ReaderPalette = when (theme)
         isDark = true,
     )
     ReaderBackgroundTheme.NIGHT -> ReaderPalette(
-        stageBg = Color(0xFF0A0D12),
-        pageBg = Color(0xFF131720),
-        ink = Color(0xFFE8ECF4),
-        muted = Color(0xFF8B95A7),
-        border = Color(0xFF252C3B),
-        activeBg = Color(0xFF2B1D14),
+        stageBg = Color(0xFF000000),
+        pageBg = Color(0xFF08080A),
+        ink = Color(0xFFF3F4F6),
+        muted = Color(0xFF9CA3AF),
+        border = Color(0xFF23272F),
+        activeBg = Color(0xFF1F1610),
         activeBorder = Color(0xFFFF8A4C),
-        translatedInk = Color(0xFF7DD3FC),
+        translatedInk = Color(0xFF93C5FD),
         isDark = true,
     )
 }
@@ -145,7 +147,12 @@ fun ReaderSettingsSheet(
     onSetWordSpacingDp: (Float) -> Unit,
     onResetWordSpacing: () -> Unit,
     onSetChromocodeEnabled: (Boolean) -> Unit,
+    onSetShowOriginalWhenChromocodeEnabled: (Boolean) -> Unit,
     onSetChromocodeMode: (ReaderChromocodeMode) -> Unit,
+    onSetChromocodeColorStyle: (ReaderChromocodeColorStyle) -> Unit,
+    onSetShowOnlyTranslation: (Boolean) -> Unit,
+    onSetCharsPerPartLimit: (Int) -> Unit,
+    onSetAutoTranslateFirstPartEnabled: (Boolean) -> Unit,
     onSetBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
     onSetAutoFollowPlayback: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
@@ -206,6 +213,42 @@ fun ReaderSettingsSheet(
                             ),
                         )
                     }
+                }
+            }
+
+            // Show only translation toggle (ON by default for new installs)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = ChispaSparkSoft.copy(alpha = 0.35f),
+                border = BorderStroke(1.dp, ChispaBorder),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Mostrar somente a tradução",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            "Exibe apenas o texto traduzido sem misturar original e tradução na mesma página. Desative para ver ambos juntos.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                        )
+                    }
+                    Switch(
+                        checked = preferences.showOnlyTranslation,
+                        onCheckedChange = onSetShowOnlyTranslation,
+                        modifier = Modifier.testTag("reader_show_only_translation_toggle"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = ChispaSpark,
+                        ),
+                    )
                 }
             }
 
@@ -299,6 +342,87 @@ fun ReaderSettingsSheet(
                 onCheckedChange = onSetLoopBlockAudioEnabled,
                 testTag = "reader_loop_block_audio_toggle",
             )
+
+            // Proportional PDF chunking limit & opt-in auto-translate Part 1 after upload
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = ChispaSparkSoft.copy(alpha = 0.30f),
+                border = BorderStroke(1.dp, ChispaBorder),
+            ) {
+                val limitChars = preferences.clampedCharsPerPartLimit()
+                val estWords = (limitChars / 6).coerceAtLeast(1)
+                val stepCount = (
+                    (ReaderPreferences.MAX_CHARS_PER_PART_LIMIT - ReaderPreferences.MIN_CHARS_PER_PART_LIMIT) /
+                        ReaderPreferences.CHARS_PER_PART_STEP
+                    ) - 1
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Limite por parte (PDF)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "%,d carac.".format(limitChars).replace(',', '.'),
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontFamily = MonoFontFamily,
+                                color = ChispaSparkDark,
+                            ),
+                            modifier = Modifier.testTag("reader_chars_per_part_value"),
+                        )
+                    }
+                    Text(
+                        "Divide automaticamente cada PDF proporcionalmente ao tamanho (~$estWords palavras por parte), sem cortar frases.",
+                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                    )
+                    Slider(
+                        value = limitChars.toFloat(),
+                        onValueChange = { raw ->
+                            val step = ReaderPreferences.CHARS_PER_PART_STEP
+                            val snapped = ((raw / step).roundToInt() * step)
+                            onSetCharsPerPartLimit(snapped)
+                        },
+                        valueRange = ReaderPreferences.MIN_CHARS_PER_PART_LIMIT.toFloat()..ReaderPreferences.MAX_CHARS_PER_PART_LIMIT.toFloat(),
+                        steps = stepCount,
+                        modifier = Modifier.testTag("reader_chars_per_part_slider"),
+                        colors = SliderDefaults.colors(
+                            thumbColor = ChispaSpark,
+                            activeTrackColor = ChispaSpark,
+                        ),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Traduzir Parte 1 automaticamente",
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                "Quando ativado, inicia a tradução da Parte 1 assim que um PDF for importado. Desativado por padrão.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                            )
+                        }
+                        Switch(
+                            checked = preferences.autoTranslateFirstPartEnabled,
+                            onCheckedChange = onSetAutoTranslateFirstPartEnabled,
+                            modifier = Modifier.testTag("reader_auto_translate_first_part_toggle"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ChispaSpark,
+                            ),
+                        )
+                    }
+                }
+            }
 
             // 2) SEPARATE auto-advance word pacing & scoring mode
             Surface(
@@ -681,25 +805,117 @@ fun ReaderSettingsSheet(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
+                Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (preferences.chromocodeEnabled) {
+                        ChispaSparkSoft.copy(alpha = 0.25f)
+                    } else {
+                        Color.Transparent
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (preferences.chromocodeEnabled) ChispaSpark.copy(alpha = 0.45f) else ChispaBorder,
+                    ),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Cromocode", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Codifica as letras da tradução sobre o texto original.",
-                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
-                        )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Cromocode", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Codifica o texto original usando o alinhamento com a tradução (qualquer idioma).",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                                )
+                            }
+                            Switch(
+                                checked = preferences.chromocodeEnabled,
+                                onCheckedChange = onSetChromocodeEnabled,
+                                modifier = Modifier.testTag("reader_chromocode_toggle"),
+                            )
+                        }
+
+                        if (preferences.chromocodeEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 3.dp, height = 44.dp)
+                                        .background(ChispaSpark.copy(alpha = 0.75f), CircleShape),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Exibir texto original (Cromocode)",
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                    Text(
+                                        "Ativado por padrão porque o Cromocode é aplicado ao texto original. Mostra apenas o original codificado no modo Tradução (use Ambos para ver os dois).",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                                    )
+                                }
+                                Switch(
+                                    checked = preferences.showOriginalWhenChromocodeEnabled,
+                                    onCheckedChange = onSetShowOriginalWhenChromocodeEnabled,
+                                    modifier = Modifier.testTag("reader_chromocode_show_original_toggle"),
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = ChispaSpark,
+                                    ),
+                                )
+                            }
+                        }
                     }
-                    Switch(
-                        checked = preferences.chromocodeEnabled,
-                        onCheckedChange = onSetChromocodeEnabled,
-                        modifier = Modifier.testTag("reader_chromocode_toggle"),
-                    )
                 }
 
+                Text(
+                    "Estilo visual das cores",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ReaderChromocodeColorStyle.entries.forEach { style ->
+                        FilterChip(
+                            selected = preferences.chromocodeColorStyle == style,
+                            onClick = { onSetChromocodeColorStyle(style) },
+                            label = { Text(style.label, style = MaterialTheme.typography.labelMedium) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("reader_chromocode_style_${style.name.lowercase()}"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ChispaSparkSoft,
+                                selectedLabelColor = ChispaSparkDark,
+                            ),
+                        )
+                    }
+                }
+
+                ChromocodeStylePreview(
+                    mode = preferences.chromocodeMode,
+                    colorStyle = preferences.chromocodeColorStyle,
+                    fontFamily = readerFontFamilyFor(preferences.fontChoice),
+                    palette = readerPaletteFor(preferences.backgroundTheme),
+                )
+
+                Text(
+                    "Modo do código",
+                    style = MaterialTheme.typography.labelLarge,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -711,7 +927,7 @@ fun ReaderSettingsSheet(
                             label = { Text(mode.label.removePrefix("Cromocode ")) },
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 44.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("reader_chromocode_${mode.name.lowercase()}"),
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = ChispaSparkSoft,
@@ -722,7 +938,10 @@ fun ReaderSettingsSheet(
                 }
 
                 if (preferences.chromocodeEnabled) {
-                    ReaderChromocodeLegend(mode = preferences.chromocodeMode)
+                    ReaderChromocodeLegend(
+                        mode = preferences.chromocodeMode,
+                        palette = readerPaletteFor(preferences.backgroundTheme),
+                    )
                 }
             }
 
@@ -731,53 +950,18 @@ fun ReaderSettingsSheet(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReaderChromocodeLegend(mode: ReaderChromocodeMode) {
-    val entries = remember(mode) { ReaderChromocodeEngine.legendEntries(mode) }
+private fun ReaderChromocodeLegend(
+    mode: ReaderChromocodeMode,
+    palette: ReaderPalette,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("Legenda de cores", style = MaterialTheme.typography.labelLarge)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            entries.forEach { entry ->
-                val upper = Color(entry.style.upperTone.argb)
-                val lower = Color(entry.style.lowerTone.argb)
-                Box(
-                    modifier = Modifier
-                        .size(width = 30.dp, height = 32.dp)
-                        .background(Brush.verticalGradient(listOf(upper, lower)), RoundedCornerShape(4.dp))
-                        .border(1.dp, ChispaBorder, RoundedCornerShape(4.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        entry.letter.toString(),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            color = Color.Black,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                    )
-                    if (entry.style.dotted) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 2.dp)
-                                .size(4.dp)
-                                .background(Color.Black, CircleShape),
-                        )
-                    }
-                }
-            }
-        }
-        if (mode == ReaderChromocodeMode.CODE_3 || mode == ReaderChromocodeMode.CODE_4) {
-            Text(
-                "Nos códigos 3/4, o ponto distingue letras; Q usa C, Z usa S e W/Y ficam sem código.",
-                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
-            )
-        }
+        ChromocodeLegendCard(
+            mode = mode,
+            palette = palette,
+        )
         Text(
-            "Para maior contraste, escolha o fundo Noite em Cor de fundo. Letras não latinas ainda não são codificadas.",
+            "No modo 'Colorir fundo das letras', cada letra recebe um bloco retangular colorido com texto branco contornado. Se faltar alinhamento válido em um trecho, use o botão de alinhamento.",
             style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
         )
     }

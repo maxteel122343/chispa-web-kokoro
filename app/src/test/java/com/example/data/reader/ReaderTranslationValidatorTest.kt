@@ -41,6 +41,24 @@ class ReaderTranslationValidatorTest {
         assertNull(result.wordAlignment)
     }
 
+    @Test
+    fun `repairs duplicate and omitted target word indices in alignment metadata`() {
+        val result = ReaderTranslationValidator.parseSegmentTranslationResponse(
+            rawContent = """{"translation":"Ontem fui para casa.","sourceWordToTargetWordIndices":[[0],[1,1],[3],[]],"insertions":[]}""",
+            sourceText = "Yesterday went home now",
+        )
+
+        assertEquals("Ontem fui para casa.", result.text)
+        assertEquals(
+            listOf(listOf(0), listOf(1), listOf(3), emptyList()),
+            result.wordAlignment?.sourceWordToTargetWordIndices,
+        )
+        assertEquals(
+            listOf(ReaderWordInsertion(targetWordIndex = 2, afterSourceWordIndex = 1)),
+            result.wordAlignment?.insertions,
+        )
+    }
+
     @Test(expected = IllegalStateException::class)
     fun `rejects valid JSON that is not a translation object`() {
         ReaderTranslationValidator.parseSegmentTranslationResponse(
@@ -107,9 +125,9 @@ class ReaderTranslationValidatorTest {
             segments = listOf("One", "Two", "Three", "Four"),
         ) { batchTexts, _ ->
             calls.add(batchTexts)
-            if (batchTexts.size >= 4) {
+            if (batchTexts.size >= 2) {
                 TranslationCompletion(
-                    content = "<<<0>>> Um\n<<<1>>> Dois",
+                    content = "<<<0>>> Um",
                     finishReason = "length",
                 )
             } else {
@@ -160,6 +178,59 @@ class ReaderTranslationValidatorTest {
         assertEquals(listOf("Parágrafo longo completo."), result.getOrNull())
         assertEquals(2, seenTokens.size)
         assertTrue("Expected boosted maxTokens on retry", seenTokens[1] > seenTokens[0])
+    }
+
+    @Test
+    fun `retries single truncated segment with boosted maxTokens after batch split`() = runBlocking {
+        val betaTokens = mutableListOf<Int>()
+        val result = ReaderTranslationValidator.translateAllWithRetry(
+            segments = listOf("Alpha", "Beta paragraph"),
+        ) { batchTexts, maxTokens ->
+            if (batchTexts.size > 1) {
+                TranslationCompletion(content = "<<<0>>> Alfa", finishReason = "length")
+            } else if (batchTexts.single() == "Alpha") {
+                TranslationCompletion(content = "<<<0>>> Alfa", finishReason = "stop")
+            } else {
+                betaTokens.add(maxTokens)
+                if (betaTokens.size == 1) {
+                    TranslationCompletion(content = "<<<0>>> Beta trunc", finishReason = "length")
+                } else {
+                    TranslationCompletion(content = "<<<0>>> Beta completo.", finishReason = "stop")
+                }
+            }
+        }
+
+        assertTrue(result.isSuccess)
+        assertEquals(listOf("Alfa", "Beta completo."), result.getOrNull())
+        assertEquals(2, betaTokens.size)
+        assertTrue("Expected boosted maxTokens after split", betaTokens[1] > betaTokens[0])
+    }
+
+    @Test
+    fun `falls back to plain text only for the single persistently truncated segment`() = runBlocking {
+        val fallbackTexts = mutableListOf<String>()
+        val progressEvents = mutableListOf<Pair<Int, Int>>()
+        val result = ReaderTranslationValidator.translateAllWithRetry(
+            segments = listOf("First", "Second"),
+            onProgress = { done, total -> progressEvents.add(done to total) },
+            plainFallbackCaller = { text, _ ->
+                fallbackTexts.add(text)
+                TranslationCompletion(content = "<<<0>>> Plain:$text", finishReason = "stop")
+            },
+        ) { batchTexts, _ ->
+            if (batchTexts.size > 1) {
+                TranslationCompletion(content = "<<<0>>> One", finishReason = "length")
+            } else if (batchTexts.single() == "First") {
+                TranslationCompletion(content = "<<<0>>> JSON:First", finishReason = "stop")
+            } else {
+                TranslationCompletion(content = "<<<0>>> Trunc", finishReason = "length")
+            }
+        }
+
+        assertTrue(result.isSuccess)
+        assertEquals(listOf("JSON:First", "Plain:Second"), result.getOrNull())
+        assertEquals(listOf("Second"), fallbackTexts)
+        assertEquals(2 to 2, progressEvents.last())
     }
 
     @Test
@@ -214,5 +285,43 @@ class ReaderTranslationValidatorTest {
         assertTrue(afterPart1[1].isTranslated)
         assertEquals(listOf("Bom", "Dia"), afterPart1[1].translatedSegments)
         assertFalse(afterPart1[2].isTranslated)
+    }
+
+    @Test
+    fun `formatIndexedTokens numbers whitespace-separated source tokens from zero`() {
+        assertEquals(
+            "0:Samedi | 1:matin, | 2:Ciara",
+            ReaderTranslationValidator.formatIndexedTokens("Samedi matin, Ciara"),
+        )
+    }
+
+    @Test
+    fun `parseSegmentTranslationResponse extracts outermost JSON object around stray prose`() {
+        val result = ReaderTranslationValidator.parseSegmentTranslationResponse(
+            rawContent = """Result: {"translation":"Bom dia","sourceWordToTargetWordIndices":[[0],[1]],"insertions":[]}""",
+            sourceText = "Good morning",
+        )
+        assertEquals("Bom dia", result.text)
+        assertEquals(listOf(listOf(0), listOf(1)), result.wordAlignment?.sourceWordToTargetWordIndices)
+    }
+
+    @Test
+    fun `parseAlignmentOnlyResponse accepts null and scalar entries but rejects mismatched token count`() {
+        val valid = ReaderTranslationValidator.parseAlignmentOnlyResponse(
+            rawContent = """{"sourceWordToTargetWordIndices":[null,0,[1]],"insertions":[]}""",
+            sourceText = "The cat sleeps",
+            translatedText = "Gato dorme",
+        )
+        assertEquals(
+            listOf(emptyList(), listOf(0), listOf(1)),
+            valid?.sourceWordToTargetWordIndices,
+        )
+
+        val mismatched = ReaderTranslationValidator.parseAlignmentOnlyResponse(
+            rawContent = """{"sourceWordToTargetWordIndices":[[0]],"insertions":[]}""",
+            sourceText = "Good morning",
+            translatedText = "Bom dia",
+        )
+        assertNull(mismatched)
     }
 }

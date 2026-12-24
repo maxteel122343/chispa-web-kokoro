@@ -33,6 +33,7 @@ class ChispaRepository(
     private val db: ChispaDatabase,
     val preferencesStore: PreferencesStore,
 ) {
+    val readerDocumentHistoryDao = db.readerDocumentHistoryDao()
     val languagesFlow: Flow<List<UserLanguageEntity>> = db.userLanguageDao().observeAll()
     val memoriesFlow: Flow<List<TutorMemoryEntity>> = db.tutorMemoryDao().observeAll()
     val preferencesFlow: Flow<UserPreferences> = preferencesStore.preferencesFlow

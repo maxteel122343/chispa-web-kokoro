@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -56,18 +57,24 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
@@ -85,6 +92,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -124,6 +132,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -132,7 +142,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.local.UserLanguageEntity
+import com.example.data.model.ALL_TARGET_LANGUAGES
 import com.example.data.model.ReaderBackgroundTheme
+import com.example.data.model.ReaderChromocodeColorStyle
 import com.example.data.model.ReaderChromocodeMode
 import com.example.data.model.ReaderContentDisplay
 import com.example.data.model.ReaderEyeSensitivity
@@ -146,12 +158,19 @@ import com.example.data.model.ReaderUiState
 import com.example.data.model.ReaderViewMode
 import com.example.data.model.ReaderWordAlignment
 import com.example.data.model.getTargetLanguage
+import com.example.data.model.resolveReaderBlockVisibility
 import com.example.data.reader.EyeGestureEvent
 import com.example.data.reader.EyeTrackingSnapshot
 import com.example.data.reader.EyeTrackingUiStatus
 import com.example.data.reader.LocalEyeTracker
+import com.example.data.reader.ReaderChromocodeEngine
 import com.example.data.reader.ReaderWordEngine
+import com.example.data.model.ReaderHistoryItem
+import com.example.ui.components.ChromocodeLegendCard
+import com.example.ui.components.ChromocodeTitleLine
+import com.example.ui.components.ReaderChromocodeParagraphCells
 import com.example.ui.components.ReaderEyePreviewPopup
+import com.example.ui.components.ReaderHistorySheet
 import com.example.ui.components.ReaderInteractiveWordFlow
 import com.example.ui.components.ReaderPalette
 import com.example.ui.components.ReaderSettingsSheet
@@ -184,7 +203,12 @@ fun ReaderScreen(
     onSetWordSpacingDp: (Float) -> Unit,
     onResetWordSpacing: () -> Unit,
     onSetChromocodeEnabled: (Boolean) -> Unit,
+    onSetShowOriginalWhenChromocodeEnabled: (Boolean) -> Unit,
     onSetChromocodeMode: (ReaderChromocodeMode) -> Unit,
+    onSetChromocodeColorStyle: (ReaderChromocodeColorStyle) -> Unit,
+    onSetShowOnlyTranslation: (Boolean) -> Unit,
+    onSetCharsPerPartLimit: (Int) -> Unit,
+    onSetAutoTranslateFirstPartEnabled: (Boolean) -> Unit,
     onSetBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
     onSetAutoFollowPlayback: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
@@ -222,6 +246,17 @@ fun ReaderScreen(
     onSeekAudio: (Long) -> Unit,
     onPlayPdfTts: (ReaderTtsTarget) -> Unit,
     onStopPdfTts: () -> Unit,
+    onOpenHistoryDocument: (String) -> Unit,
+    onBackupAllHistory: () -> Unit,
+    onBackupDocument: (String) -> Unit,
+    onRestoreHistoryFromBackup: () -> Unit,
+    onClearTranslationHistory: (String) -> Unit,
+    onDeleteHistoryDocument: (String) -> Unit,
+    onRefreshCloudAvailability: () -> Unit,
+    onDismissBackupStatus: () -> Unit,
+    onSelectTranslationLanguage: (String) -> Unit,
+    onRetranslateInLanguage: (String) -> Unit,
+    onAlignMissingChromocode: () -> Unit,
 ) {
     // Back exits fullscreen first before navigating away from Reader.
     BackHandler {
@@ -241,6 +276,7 @@ fun ReaderScreen(
     var noticeDismissed by remember(state.fileName) { mutableStateOf(false) }
     var eyeStatusExpanded by remember { mutableStateOf(false) }
     var translationPanelExpanded by remember(state.fileName) { mutableStateOf(false) }
+    var showChromocodeLegend by remember { mutableStateOf(false) }
     val hasEyeError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
     LaunchedEffect(hasEyeError) {
         if (hasEyeError) eyeStatusExpanded = true
@@ -351,10 +387,19 @@ fun ReaderScreen(
     val palette = remember(preferences.backgroundTheme) { readerPaletteFor(preferences.backgroundTheme) }
     val readerFont = remember(preferences.fontChoice) { readerFontFamilyFor(preferences.fontChoice) }
     val activeTarget = remember(activeLanguage.code) { getTargetLanguage(activeLanguage.code) }
-    val usedTarget = remember(state.targetLanguageCodeUsed, activeLanguage.code) {
-        getTargetLanguage(state.targetLanguageCodeUsed.ifBlank { activeLanguage.code })
+    val usedTarget = remember(
+        state.targetLanguageCodeUsed,
+        preferences.preferredTranslationLanguageCode,
+        activeLanguage.code,
+    ) {
+        val code = state.targetLanguageCodeUsed
+            .ifBlank { preferences.preferredTranslationLanguageCode.orEmpty() }
+            .ifBlank { activeLanguage.code }
+        getTargetLanguage(code)
     }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
+    var showLanguagePickerDialog by remember { mutableStateOf(false) }
 
     val pdfPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -369,11 +414,19 @@ fun ReaderScreen(
     }
 
     val allSegments = remember(state.parts) { state.allSegments }
-    val virtualPages = remember(allSegments, preferences.fontSizeSp, state.contentDisplay) {
+    val virtualPages = remember(
+        allSegments,
+        preferences.fontSizeSp,
+        state.contentDisplay,
+        preferences.chromocodeEnabled,
+        preferences.showOriginalWhenChromocodeEnabled,
+    ) {
         buildStableReaderPages(
             segments = allSegments,
             fontSizeSp = preferences.clampedFontSizeSp(),
             display = state.contentDisplay,
+            chromocodeEnabled = preferences.chromocodeEnabled,
+            showOriginalWhenChromocodeEnabled = preferences.showOriginalWhenChromocodeEnabled,
         )
     }
     val totalPages = virtualPages.size.coerceAtLeast(1)
@@ -509,15 +562,85 @@ fun ReaderScreen(
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (state.hasDocument) state.fileName else "Leitor de PDF e Áudio",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontFamily = DisplayFontFamily,
-                                    color = palette.ink,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            val firstSeg = if (state.sourceKind == ReaderSourceKind.PDF) {
+                                allSegments.firstOrNull()
+                            } else {
+                                null
+                            }
+                            val titleTranslation = remember(firstSeg?.globalIndex, state.parts) {
+                                firstSeg?.let { state.translationForSegment(it.globalIndex) }
+                            }
+                            val titleAlignment = remember(firstSeg?.globalIndex, state.parts) {
+                                firstSeg?.let { state.wordAlignmentForSegment(it.globalIndex) }
+                            }
+                            val titleVisibility = resolveReaderBlockVisibility(
+                                display = state.contentDisplay,
+                                chromocodeEnabled = preferences.chromocodeEnabled,
+                                showOriginalWhenChromocodeEnabled = preferences.showOriginalWhenChromocodeEnabled,
                             )
+                            val titleHasValidChromocode = remember(
+                                firstSeg?.text,
+                                titleTranslation,
+                                titleAlignment,
+                                preferences.chromocodeEnabled,
+                            ) {
+                                if (!preferences.chromocodeEnabled || firstSeg == null || titleTranslation == null) {
+                                    false
+                                } else {
+                                    ReaderChromocodeEngine.isValidAlignment(
+                                        titleAlignment,
+                                        ReaderWordEngine.splitIntoWords(firstSeg.text).size,
+                                        ReaderWordEngine.splitIntoWords(titleTranslation).size,
+                                    )
+                                }
+                            }
+                            val isShortTitleSegment = firstSeg != null && firstSeg.text.length <= 120
+                            if (
+                                state.hasDocument &&
+                                state.sourceKind == ReaderSourceKind.PDF &&
+                                isShortTitleSegment &&
+                                firstSeg != null &&
+                                titleTranslation != null &&
+                                titleAlignment != null &&
+                                titleHasValidChromocode &&
+                                titleVisibility.showOriginal
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                ) {
+                                    ChromocodeTitleLine(
+                                        sourceText = firstSeg.text,
+                                        translatedText = titleTranslation,
+                                        alignment = titleAlignment,
+                                        mode = preferences.chromocodeMode,
+                                        colorStyle = preferences.chromocodeColorStyle,
+                                        fontFamily = DisplayFontFamily,
+                                        fontSizeSp = 16f,
+                                        palette = palette,
+                                    )
+                                }
+                            } else {
+                                val toolbarTitle = when {
+                                    !state.hasDocument -> "Leitor de PDF e Áudio"
+                                    state.sourceKind == ReaderSourceKind.PDF &&
+                                        isShortTitleSegment &&
+                                        titleVisibility.showTranslated &&
+                                        !titleVisibility.showOriginal &&
+                                        !titleTranslation.isNullOrBlank() -> titleTranslation
+                                    else -> state.fileName
+                                }
+                                Text(
+                                    text = toolbarTitle,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontFamily = DisplayFontFamily,
+                                        color = palette.ink,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             val subtitle = if (state.hasDocument) {
                                 when (state.sourceKind) {
                                     ReaderSourceKind.PDF ->
@@ -566,6 +689,29 @@ fun ReaderScreen(
                                     contentDescription = "Fechar documento e descartar temporário",
                                     tint = palette.ink,
                                 )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                onRefreshCloudAvailability()
+                                showHistorySheet = true
+                            },
+                            modifier = Modifier.testTag("reader_history_button"),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Default.History,
+                                    contentDescription = "Histórico de PDFs e backup",
+                                    tint = palette.ink,
+                                )
+                                if (state.historyItems.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .background(ChispaSpark, CircleShape),
+                                    )
+                                }
                             }
                         }
                         IconButton(
@@ -708,8 +854,14 @@ fun ReaderScreen(
             ReaderEmptyState(
                 palette = palette,
                 activeTargetLabel = "${activeTarget.flagEmoji} ${activeTarget.name}",
+                historyItems = state.historyItems,
                 onPickPdf = { pdfPicker.launch(arrayOf("application/pdf")) },
                 onPickAudio = { audioPicker.launch(arrayOf("audio/*")) },
+                onOpenHistoryItem = onOpenHistoryDocument,
+                onOpenHistorySheet = {
+                    onRefreshCloudAvailability()
+                    showHistorySheet = true
+                },
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
@@ -772,18 +924,107 @@ fun ReaderScreen(
                         preferences = preferences,
                         palette = palette,
                         usedTargetLabel = "${usedTarget.flagEmoji} ${usedTarget.name}",
+                        activeLanguageCode = activeLanguage.code,
                         eyeStatusExpanded = eyeStatusExpanded,
                         onToggleEyeStatus = { eyeStatusExpanded = !eyeStatusExpanded },
                         translationPanelExpanded = translationPanelExpanded,
                         onToggleTranslationPanel = { translationPanelExpanded = !translationPanelExpanded },
+                        showChromocodeLegend = showChromocodeLegend,
+                        onToggleChromocodeLegend = { showChromocodeLegend = !showChromocodeLegend },
                         onSetViewMode = onSetViewMode,
                         onSetContentDisplay = onSetContentDisplay,
                         onSelectSplitCount = onSelectSplitCount,
                         onTranslateNextPart = onTranslateNextPart,
                         onToggleWordStudyExpanded = onToggleWordStudyExpanded,
+                        onSetChromocodeEnabled = onSetChromocodeEnabled,
                         onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
                         onSetLoopBlockAudioEnabled = onSetLoopBlockAudioEnabled,
+                        onOpenSettings = { showSettingsSheet = true },
+                        onOpenHistory = {
+                            onRefreshCloudAvailability()
+                            showHistorySheet = true
+                        },
+                        onBackupActiveDocument = {
+                            state.activeDocumentKey?.let(onBackupDocument)
+                        },
+                        onOpenLanguagePicker = { showLanguagePickerDialog = true },
+                        onRetranslateInLanguage = onRetranslateInLanguage,
+                        onAlignMissingChromocode = onAlignMissingChromocode,
                     )
+
+                    val hasMissingChromocodeAlignment = remember(state.parts, preferences.chromocodeEnabled) {
+                        preferences.chromocodeEnabled && state.parts.any { part ->
+                            if (!part.isTranslated) return@any false
+                            val translations = part.translatedSegments ?: return@any true
+                            val alignments = part.translatedWordAlignments ?: return@any true
+                            if (alignments.size != part.segments.size) return@any true
+                            part.segments.indices.any { idx ->
+                                val tr = translations.getOrNull(idx) ?: return@any true
+                                val al = alignments.getOrNull(idx)
+                                !ReaderChromocodeEngine.isValidAlignment(
+                                    al,
+                                    ReaderWordEngine.splitIntoWords(part.segments[idx].text).size,
+                                    ReaderWordEngine.splitIntoWords(tr).size,
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = hasMissingChromocodeAlignment && state.translatedPartCount > 0 && !state.isBusy) {
+                        Surface(
+                            color = if (palette.isDark) Color(0xFF1A2230) else Color(0xFFEFF6FF),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ChispaSpark.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .testTag("reader_chromocode_align_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.Palette,
+                                    contentDescription = null,
+                                    tint = ChispaSpark,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    "Trechos sem alinhamento do Cromocode.",
+                                    style = MaterialTheme.typography.labelSmall.copy(color = palette.ink),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    onClick = onAlignMissingChromocode,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .heightIn(min = 36.dp)
+                                        .testTag("reader_chromocode_align_now_button"),
+                                ) {
+                                    Text("Alinhar", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = preferences.chromocodeEnabled && showChromocodeLegend) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            ChromocodeLegendCard(
+                                mode = preferences.chromocodeMode,
+                                palette = palette,
+                            )
+                        }
+                    }
 
                     // Compact live local eye-tracking status bar (collapsed behind eye icon unless expanded or error).
                     val showEyeBar = (state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()) &&
@@ -1030,38 +1271,129 @@ fun ReaderScreen(
                     }
                 }
 
-                // Clear, discreet pill to restore controls when collapsed or in fullscreen.
+                // Clear, discreet pill row for fullscreen / collapsed controls (keeps eye-tracking & Chromocode accessible).
                 if (!controlsVisible) {
-                    Surface(
-                        onClick = onRevealControls,
-                        shape = RoundedCornerShape(999.dp),
-                        color = palette.pageBg.copy(alpha = 0.94f),
-                        border = BorderStroke(1.dp, palette.border),
-                        shadowElevation = 3.dp,
+                    val eyeDotColor = when {
+                        hasEyeError -> Color(0xFFEF4444)
+                        state.eyeTrackingStatus == EyeTrackingUiStatus.ACTIVE && state.eyeTrackingFaceDetected -> Color(0xFF22C55E)
+                        state.eyeTrackingStatus == EyeTrackingUiStatus.CALIBRATING -> Color(0xFFF59E0B)
+                        else -> Color(0xFF94A3B8)
+                    }
+                    Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(top = 6.dp, end = 6.dp)
-                            .minimumInteractiveComponentSize()
-                            .testTag("reader_show_controls_chip"),
+                            .padding(top = 6.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        if (state.eyeTrackingEnabled || hasEyeError) {
+                            Surface(
+                                onClick = {
+                                    if (hasEyeError) {
+                                        onRevealControls()
+                                    } else {
+                                        onToggleEyeCameraPreview()
+                                    }
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.pageBg.copy(alpha = 0.94f),
+                                border = BorderStroke(1.dp, eyeDotColor.copy(alpha = 0.65f)),
+                                shadowElevation = 3.dp,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reader_fullscreen_eye_status_chip"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(eyeDotColor, CircleShape),
+                                    )
+                                    Icon(
+                                        Icons.Default.Visibility,
+                                        contentDescription = if (hasEyeError) {
+                                            "Ver erro da leitura com os olhos"
+                                        } else if (state.eyeCameraPreviewVisible) {
+                                            "Ocultar prévia da câmera"
+                                        } else {
+                                            "Mostrar prévia da câmera"
+                                        },
+                                        tint = eyeDotColor,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Surface(
+                            onClick = { onSetChromocodeEnabled(!preferences.chromocodeEnabled) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (preferences.chromocodeEnabled) palette.activeBg else palette.pageBg.copy(alpha = 0.94f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (preferences.chromocodeEnabled) palette.activeBorder else palette.border,
+                            ),
+                            shadowElevation = 3.dp,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("reader_fullscreen_chromocode_toggle"),
                         ) {
-                            Icon(
-                                Icons.Default.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = ChispaSpark,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                "Controles",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = palette.ink,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.Palette,
+                                    contentDescription = if (preferences.chromocodeEnabled) {
+                                        "Desativar Cromocode"
+                                    } else {
+                                        "Ativar Cromocode"
+                                    },
+                                    tint = if (preferences.chromocodeEnabled) ChispaSpark else palette.muted,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    "Cromo",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = palette.ink,
+                                        fontWeight = if (preferences.chromocodeEnabled) FontWeight.Bold else FontWeight.Medium,
+                                    ),
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onRevealControls,
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.pageBg.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, palette.border),
+                            shadowElevation = 3.dp,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("reader_show_controls_chip"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = ChispaSpark,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    "Controles",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = palette.ink,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -1341,7 +1673,12 @@ fun ReaderScreen(
             onSetWordSpacingDp = onSetWordSpacingDp,
             onResetWordSpacing = onResetWordSpacing,
             onSetChromocodeEnabled = onSetChromocodeEnabled,
+            onSetShowOriginalWhenChromocodeEnabled = onSetShowOriginalWhenChromocodeEnabled,
             onSetChromocodeMode = onSetChromocodeMode,
+            onSetChromocodeColorStyle = onSetChromocodeColorStyle,
+            onSetShowOnlyTranslation = onSetShowOnlyTranslation,
+            onSetCharsPerPartLimit = onSetCharsPerPartLimit,
+            onSetAutoTranslateFirstPartEnabled = onSetAutoTranslateFirstPartEnabled,
             onSetBackgroundTheme = onSetBackgroundTheme,
             onSetAutoFollowPlayback = onSetAutoFollowPlayback,
             onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
@@ -1360,19 +1697,59 @@ fun ReaderScreen(
             onSetEyeCheekLiftEnabled = onSetEyeCheekLiftEnabled,
         )
     }
+
+    if (showHistorySheet) {
+        ReaderHistorySheet(
+            items = state.historyItems,
+            activeDocumentKey = state.activeDocumentKey,
+            palette = palette,
+            isBackingUp = state.isBackingUp,
+            isRestoringBackup = state.isRestoringBackup,
+            isCloudAvailable = state.isCloudAvailable,
+            statusMessage = state.backupStatusMessage,
+            statusIsError = state.backupStatusIsError,
+            onDismiss = { showHistorySheet = false },
+            onOpenDocument = onOpenHistoryDocument,
+            onBackupAll = onBackupAllHistory,
+            onBackupDocument = onBackupDocument,
+            onRestoreFromBackup = onRestoreHistoryFromBackup,
+            onClearTranslations = onClearTranslationHistory,
+            onDeleteDocument = onDeleteHistoryDocument,
+            onDismissStatus = onDismissBackupStatus,
+        )
+    }
+
+    if (showLanguagePickerDialog) {
+        val currentLanguageCode = state.pendingRetranslateLanguageCode
+            ?: state.targetLanguageCodeUsed
+                .ifBlank { preferences.preferredTranslationLanguageCode.orEmpty() }
+                .ifBlank { activeLanguage.code }
+        ReaderTranslationLanguageDialog(
+            selectedCode = currentLanguageCode,
+            palette = palette,
+            onSelect = { code ->
+                showLanguagePickerDialog = false
+                onSelectTranslationLanguage(code)
+            },
+            onDismiss = { showLanguagePickerDialog = false },
+        )
+    }
 }
 
 @Composable
 private fun ReaderEmptyState(
     palette: ReaderPalette,
     activeTargetLabel: String,
+    historyItems: List<ReaderHistoryItem>,
     onPickPdf: () -> Unit,
     onPickAudio: () -> Unit,
+    onOpenHistoryItem: (String) -> Unit,
+    onOpenHistorySheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(
-        modifier = modifier.padding(20.dp),
-        contentAlignment = Alignment.Center,
+        modifier = modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
         Column(
             modifier = Modifier
@@ -1380,7 +1757,7 @@ private fun ReaderEmptyState(
                 .widthIn(max = 500.dp)
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -1428,14 +1805,158 @@ private fun ReaderEmptyState(
             }
             Surface(
                 color = palette.pageBg,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("reader_empty_recent_history_card"),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.History,
+                                contentDescription = null,
+                                tint = ChispaSpark,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (historyItems.isEmpty()) {
+                                    "Últimos arquivos"
+                                } else {
+                                    "Últimos arquivos (${historyItems.size})"
+                                },
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenHistorySheet,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("reader_open_history_empty_button"),
+                        ) {
+                            Text(
+                                text = if (historyItems.isEmpty()) "Backup / Restaurar" else "Ver todos / Backup",
+                                color = ChispaSparkDark,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    if (historyItems.isEmpty()) {
+                        Text(
+                            text = "Nenhum arquivo salvo ainda. Ao enviar um PDF, ele aparece aqui para você reabrir ou restaurar da nuvem.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = palette.muted),
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                    } else {
+                        historyItems.take(5).forEach { item ->
+                            val lang = getTargetLanguage(item.targetLanguageCode.ifBlank { "en-GB" })
+                            val progress = if (item.totalPartCount > 0) {
+                                (item.translatedPartCount.toFloat() / item.totalPartCount.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            }
+                            Surface(
+                                color = palette.stageBg,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, palette.border),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clickable { onOpenHistoryItem(item.documentKey) }
+                                    .testTag("reader_recent_pdf_${item.documentKey}"),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.PictureAsPdf,
+                                            contentDescription = null,
+                                            tint = ChispaSpark,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = item.fileName,
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    color = palette.ink,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${item.pdfPageCount} pág. · ${item.translatedPartCount}/${item.totalPartCount} partes · ${lang.flagEmoji} ${lang.name}",
+                                                style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (item.isBackedUp) {
+                                            Icon(
+                                                Icons.Default.CloudDone,
+                                                contentDescription = "Backup salvo",
+                                                tint = Color(0xFF15803D),
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.ArrowForward,
+                                            contentDescription = "Abrir ${item.fileName}",
+                                            tint = palette.muted,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { progress },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(3.dp)
+                                            .clip(RoundedCornerShape(999.dp)),
+                                        color = ChispaSpark,
+                                        trackColor = palette.border,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Surface(
+                color = palette.pageBg,
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, palette.border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    "• Arquivos são processados temporariamente e descartados ao fechar.\n" +
+                    "• PDFs e traduções ficam salvos automaticamente no histórico local.\n" +
+                        "• Use o botão Backup no histórico para salvar na sua conta Supabase.\n" +
                         "• PDFs escaneados sem texto extraível não possuem OCR.\n" +
-                        "• Áudio importado abre no player local; transcrição automática requer um serviço STT configurado.",
+                        "• Áudio importado abre no player local; o arquivo temporário é descartado ao fechar.",
                     style = MaterialTheme.typography.bodySmall.copy(color = palette.muted),
                     modifier = Modifier.padding(14.dp),
                 )
@@ -1450,19 +1971,29 @@ private fun PdfControlsHeader(
     preferences: ReaderPreferences,
     palette: ReaderPalette,
     usedTargetLabel: String,
+    activeLanguageCode: String,
     eyeStatusExpanded: Boolean,
     onToggleEyeStatus: () -> Unit,
     translationPanelExpanded: Boolean,
     onToggleTranslationPanel: () -> Unit,
+    showChromocodeLegend: Boolean,
+    onToggleChromocodeLegend: () -> Unit,
     onSetViewMode: (ReaderViewMode) -> Unit,
     onSetContentDisplay: (ReaderContentDisplay) -> Unit,
     onSelectSplitCount: (Int) -> Unit,
     onTranslateNextPart: () -> Unit,
     onToggleWordStudyExpanded: () -> Unit,
+    onSetChromocodeEnabled: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
     onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onBackupActiveDocument: () -> Unit,
+    onOpenLanguagePicker: () -> Unit,
+    onRetranslateInLanguage: (String) -> Unit,
+    onAlignMissingChromocode: () -> Unit,
 ) {
-    val showTranslationControl = state.isLongContent || !state.allPartsTranslated
+    val showTranslationControl = state.hasDocument && state.sourceKind == ReaderSourceKind.PDF
     val showEyeStatusIcon = state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()
     val isEyeError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
     val eyeDotColor = when {
@@ -1532,6 +2063,42 @@ private fun PdfControlsHeader(
                         selectedLabelColor = palette.ink,
                     ),
                 )
+                FilterChip(
+                    selected = preferences.chromocodeEnabled,
+                    onClick = { onSetChromocodeEnabled(!preferences.chromocodeEnabled) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Palette,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    },
+                    label = { Text("Cromocode", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_chromocode_toggle"),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.activeBg,
+                        selectedLabelColor = palette.ink,
+                        selectedLeadingIconColor = ChispaSpark,
+                    ),
+                )
+                if (preferences.chromocodeEnabled) {
+                    FilterChip(
+                        selected = showChromocodeLegend,
+                        onClick = onToggleChromocodeLegend,
+                        label = { Text("Chave", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(32.dp)
+                            .testTag("reader_quick_chromocode_legend_toggle"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.activeBg,
+                            selectedLabelColor = palette.ink,
+                        ),
+                    )
+                }
                 FilterChip(
                     selected = preferences.smoothFollowReadingEnabled,
                     onClick = { onSetSmoothFollowReadingEnabled(!preferences.smoothFollowReadingEnabled) },
@@ -1643,10 +2210,14 @@ private fun PdfControlsHeader(
                 ) {
                     val totalParts = state.parts.size
                     val doneParts = state.translatedPartCount
+                    val limitChars = preferences.clampedCharsPerPartLimit()
+                    val formattedTotal = "%,d".format(state.totalSourceChars).replace(',', '.')
+                    val formattedLimit = "%,d".format(limitChars).replace(',', '.')
                     Text(
                         text = when {
                             state.allPartsTranslated -> "Tradução completa ($doneParts de $totalParts)"
-                            totalParts > 1 && doneParts == 0 -> "Texto longo — escolha 3 ou 5 partes ($usedTargetLabel)"
+                            totalParts > 1 && doneParts == 0 ->
+                                "Divisão proporcional: $totalParts partes ($usedTargetLabel)"
                             totalParts > 1 -> "Progresso: Parte $doneParts de $totalParts traduzida"
                             else -> "Pronto para traduzir para $usedTargetLabel"
                         },
@@ -1656,26 +2227,144 @@ private fun PdfControlsHeader(
                         ),
                     )
 
-                    if (state.isLongContent && state.translatedPartCount == 0 && !state.isBusy) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(3, 5).forEach { count ->
-                                val selected = state.selectedSplitCount == count
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { onSelectSplitCount(count) },
-                                    label = {
-                                        Text(
-                                            "Dividir em $count partes",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .height(34.dp)
-                                        .testTag("reader_split_$count"),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val partLabel = if (totalParts == 1) "1 parte" else "$totalParts partes"
+                        Text(
+                            text = "$formattedTotal carac. · $partLabel (limite $formattedLimit/parte)",
+                            style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onOpenSettings,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("reader_adjust_part_limit_button"),
+                        ) {
+                            Text(
+                                "Ajustar limite",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = ChispaSparkDark,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                    }
+
+                    val selectedLangCode = state.pendingRetranslateLanguageCode
+                        ?: state.targetLanguageCodeUsed
+                            .ifBlank { preferences.preferredTranslationLanguageCode.orEmpty() }
+                            .ifBlank { activeLanguageCode }
+                    val selectedLang = getTargetLanguage(selectedLangCode)
+                    val missingAlignment = remember(state.parts, preferences.chromocodeEnabled) {
+                        preferences.chromocodeEnabled && state.parts.any { part ->
+                            part.isTranslated && (
+                                part.translatedWordAlignments == null ||
+                                    part.translatedWordAlignments.size != part.segments.size ||
+                                    part.translatedWordAlignments.any { it == null }
                                 )
-                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onOpenLanguagePicker,
+                        color = palette.stageBg,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_panel_language_selector"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Idioma:",
+                                style = MaterialTheme.typography.labelMedium.copy(color = palette.muted),
+                            )
+                            Text(
+                                text = selectedLang.flagEmoji,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                text = selectedLang.name,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Selecionar idioma de tradução",
+                                tint = palette.muted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    val pendingCode = state.pendingRetranslateLanguageCode
+                    if (pendingCode != null && state.translatedPartCount > 0 && !state.isBusy) {
+                        val pendingLang = getTargetLanguage(pendingCode)
+                        OutlinedButton(
+                            onClick = { onRetranslateInLanguage(pendingCode) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            border = BorderStroke(1.dp, ChispaSpark),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 48.dp)
+                                .testTag("reader_retranslate_new_language_button"),
+                        ) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = null,
+                                tint = ChispaSpark,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                "Retraduzir para ${pendingLang.flagEmoji} ${pendingLang.name}",
+                                style = MaterialTheme.typography.labelMedium.copy(color = palette.ink),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else if (missingAlignment && state.translatedPartCount > 0 && !state.isBusy) {
+                        OutlinedButton(
+                            onClick = onAlignMissingChromocode,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 48.dp)
+                                .testTag("reader_retranslate_for_chromocode_button"),
+                        ) {
+                            Icon(
+                                Icons.Default.Palette,
+                                contentDescription = null,
+                                tint = ChispaSpark,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                "Gerar alinhamento (Cromocode)",
+                                style = MaterialTheme.typography.labelMedium.copy(color = palette.ink),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -1697,6 +2386,60 @@ private fun PdfControlsHeader(
                             colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
                         ) {
                             Text(btnLabel, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    if (state.activeDocumentKey != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onBackupActiveDocument,
+                                enabled = !state.isBackingUp && !state.isRestoringBackup,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, palette.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reader_panel_backup_button"),
+                            ) {
+                                Icon(
+                                    Icons.Default.CloudUpload,
+                                    contentDescription = null,
+                                    tint = ChispaSpark,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    if (state.isBackingUp) "Salvando…" else "Backup",
+                                    color = palette.ink,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                            TextButton(
+                                onClick = onOpenHistory,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reader_panel_history_button"),
+                            ) {
+                                Icon(
+                                    Icons.Default.History,
+                                    contentDescription = null,
+                                    tint = palette.ink,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    "Histórico (${state.historyItems.size})",
+                                    color = palette.ink,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
                         }
                     }
                 }
@@ -1774,7 +2517,15 @@ private fun ReaderLineBlock(
                     )
                 }
             }
-            if (display == ReaderContentDisplay.BOTH || display == ReaderContentDisplay.ORIGINAL) {
+            val visibility = resolveReaderBlockVisibility(
+                display = display,
+                chromocodeEnabled = preferences.chromocodeEnabled,
+                showOriginalWhenChromocodeEnabled = preferences.showOriginalWhenChromocodeEnabled,
+            )
+            val showOriginalBlock = visibility.showOriginal
+            val showTranslatedBlock = visibility.showTranslated
+
+            if (showOriginalBlock) {
                 val words = if (isActive && wordStudyEnabled) {
                     remember(segment.globalIndex, segment.text) {
                         ReaderWordEngine.splitIntoWords(segment.text)
@@ -1797,54 +2548,112 @@ private fun ReaderLineBlock(
                         chromocodeMode = preferences.chromocodeMode,
                     )
                 } else {
-                    val originalAnnotated = remember(
-                        segment.text,
-                        extraSpaceSp,
+                    val sourceCount = remember(segment.text) {
+                        ReaderWordEngine.splitIntoWords(segment.text).size
+                    }
+                    val targetCount = remember(translation) {
+                        translation?.let { ReaderWordEngine.splitIntoWords(it).size } ?: 0
+                    }
+                    val validAlignment = remember(
+                        preferences.chromocodeEnabled,
                         translation,
                         wordAlignment,
-                        preferences.chromocodeEnabled,
-                        preferences.chromocodeMode,
-                        fontSizeSp,
-                        palette.activeBorder,
+                        sourceCount,
+                        targetCount,
                     ) {
-                        if (preferences.chromocodeEnabled && translation != null && wordAlignment != null) {
-                            buildChromocodeAnnotatedText(
-                                sourceText = segment.text,
-                                translatedText = translation,
-                                alignment = wordAlignment,
-                                mode = preferences.chromocodeMode,
-                                fontSizeSp = fontSizeSp,
-                                orderColor = palette.activeBorder,
-                                extraSpaceSp = extraSpaceSp,
-                            )
+                        if (!preferences.chromocodeEnabled || translation == null) {
+                            null
                         } else {
-                            buildWordSpacedText(segment.text, extraSpaceSp)
+                            wordAlignment?.takeIf {
+                                ReaderChromocodeEngine.isValidAlignment(it, sourceCount, targetCount)
+                            }
                         }
                     }
-                    Text(
-                        text = originalAnnotated,
-                        style = MaterialTheme.typography.bodyLarge.copy(
+                    val chromocodeNotice = when {
+                        !preferences.chromocodeEnabled -> null
+                        translation == null -> "Cromocode disponível após traduzir esta parte."
+                        validAlignment == null -> "Cromocode indisponível neste trecho (sem alinhamento válido)."
+                        else -> null
+                    }
+                    val dotColor = if (palette.isDark) Color.White else Color.Black
+
+                    val isTitleHeading = segment.globalIndex == 0 && segment.text.length <= 90
+                    val blockFontSizeSp = if (isTitleHeading) fontSizeSp + 2f else fontSizeSp
+                    val blockFontWeight = if (isTitleHeading) FontWeight.SemiBold else FontWeight.Normal
+
+                    if (
+                        validAlignment != null &&
+                        translation != null &&
+                        preferences.chromocodeColorStyle == ReaderChromocodeColorStyle.COLOR_BACKGROUND
+                    ) {
+                        val wordGapDp = remember(wordSpacingDp) {
+                            ReaderWordEngine.computeWordGapDp(wordSpacingDp)
+                        }
+                        ReaderChromocodeParagraphCells(
+                            sourceText = segment.text,
+                            translatedText = translation,
+                            alignment = validAlignment,
+                            mode = preferences.chromocodeMode,
                             fontFamily = fontFamily,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.48f).sp,
-                            color = palette.ink,
-                        ),
-                    )
-                }
-                if (
-                    preferences.chromocodeEnabled &&
-                    translation != null &&
-                    wordAlignment == null &&
-                    (display == ReaderContentDisplay.BOTH || display == ReaderContentDisplay.ORIGINAL)
-                ) {
-                    Text(
-                        text = "Chromocode indisponível neste trecho: alinhamento palavra a palavra não validado.",
-                        style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
-                        modifier = Modifier.testTag("reader_chromocode_alignment_unavailable_${segment.globalIndex}"),
-                    )
+                            fontSizeSp = blockFontSizeSp,
+                            wordGapDp = wordGapDp,
+                            palette = palette,
+                            fontWeight = blockFontWeight,
+                        )
+                    } else {
+                        val originalAnnotated = remember(
+                            segment.text,
+                            extraSpaceSp,
+                            translation,
+                            validAlignment,
+                            preferences.chromocodeEnabled,
+                            preferences.chromocodeMode,
+                            preferences.chromocodeColorStyle,
+                            blockFontSizeSp,
+                            palette.activeBorder,
+                            palette.isDark,
+                        ) {
+                            if (validAlignment != null && translation != null) {
+                                buildChromocodeAnnotatedText(
+                                    sourceText = segment.text,
+                                    translatedText = translation,
+                                    alignment = validAlignment,
+                                    mode = preferences.chromocodeMode,
+                                    fontSizeSp = blockFontSizeSp,
+                                    orderColor = palette.activeBorder,
+                                    extraSpaceSp = extraSpaceSp,
+                                    dotColor = dotColor,
+                                    colorStyle = preferences.chromocodeColorStyle,
+                                )
+                            } else {
+                                buildWordSpacedText(segment.text, extraSpaceSp)
+                            }
+                        }
+                        Text(
+                            text = originalAnnotated,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontFamily = fontFamily,
+                                fontSize = blockFontSizeSp.sp,
+                                lineHeight = (blockFontSizeSp * 1.48f).sp,
+                                fontWeight = blockFontWeight,
+                                color = palette.ink,
+                            ),
+                        )
+                    }
+                    if (chromocodeNotice != null) {
+                        Text(
+                            text = chromocodeNotice,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = palette.muted,
+                            ),
+                            modifier = Modifier.testTag("reader_chromocode_unavailable_${segment.globalIndex}"),
+                        )
+                    }
                 }
             }
-            if (display == ReaderContentDisplay.BOTH || display == ReaderContentDisplay.TRANSLATED) {
+            if (showTranslatedBlock) {
+                val isTitleHeading = segment.globalIndex == 0 && segment.text.length <= 90
+                val translatedFontSizeSp = if (isTitleHeading) fontSizeSp + 1.5f else fontSizeSp * 0.96f
                 val translatedRaw = translation ?: "Aguardando tradução desta parte…"
                 val translatedAnnotated = remember(translatedRaw, extraSpaceSp) {
                     buildWordSpacedText(translatedRaw, extraSpaceSp)
@@ -1853,13 +2662,13 @@ private fun ReaderLineBlock(
                     text = translatedAnnotated,
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontFamily = fontFamily,
-                        fontSize = (fontSizeSp * 0.96f).sp,
-                        lineHeight = (fontSizeSp * 1.44f).sp,
+                        fontSize = translatedFontSizeSp.sp,
+                        lineHeight = (translatedFontSizeSp * 1.44f).sp,
                         color = if (translation != null) palette.translatedInk else palette.muted,
-                        fontWeight = if (display == ReaderContentDisplay.TRANSLATED && translation != null) {
-                            FontWeight.Normal
-                        } else {
-                            FontWeight.Medium
+                        fontWeight = when {
+                            isTitleHeading && translation != null -> FontWeight.SemiBold
+                            showOriginalBlock && translation != null -> FontWeight.Medium
+                            else -> FontWeight.Normal
                         },
                     ),
                 )
@@ -1963,10 +2772,18 @@ private fun buildStableReaderPages(
     segments: List<ReaderSegment>,
     fontSizeSp: Float,
     display: ReaderContentDisplay,
+    chromocodeEnabled: Boolean = false,
+    showOriginalWhenChromocodeEnabled: Boolean = true,
 ): List<List<ReaderSegment>> {
     if (segments.isEmpty()) return emptyList()
+    val visibility = resolveReaderBlockVisibility(
+        display = display,
+        chromocodeEnabled = chromocodeEnabled,
+        showOriginalWhenChromocodeEnabled = showOriginalWhenChromocodeEnabled,
+    )
+    val showsBothBlocks = visibility.showOriginal && visibility.showTranslated
     val maxCharsPerPage = when {
-        display == ReaderContentDisplay.BOTH -> (920f * (17f / fontSizeSp)).toInt().coerceIn(320, 1200)
+        showsBothBlocks -> (920f * (17f / fontSizeSp)).toInt().coerceIn(320, 1200)
         else -> (1450f * (17f / fontSizeSp)).toInt().coerceIn(500, 1800)
     }
     val pages = mutableListOf<List<ReaderSegment>>()
@@ -1975,7 +2792,7 @@ private fun buildStableReaderPages(
     var currentPdfPage = segments.first().pageNumber
 
     for (seg in segments) {
-        val segCost = seg.text.length * (if (display == ReaderContentDisplay.BOTH) 2 else 1)
+        val segCost = seg.text.length * (if (showsBothBlocks) 2 else 1)
         val pdfPageChanged = seg.pageNumber != currentPdfPage
         val wouldOverflow = currentPage.isNotEmpty() && (currentChars + segCost > maxCharsPerPage)
         if ((pdfPageChanged || wouldOverflow) && currentPage.isNotEmpty()) {
@@ -2016,6 +2833,142 @@ private fun setSystemBarsVisible(context: Context, view: android.view.View, visi
         } else {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+}
+
+@Composable
+private fun ReaderTranslationLanguageDialog(
+    selectedCode: String,
+    palette: ReaderPalette,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) {
+            ALL_TARGET_LANGUAGES
+        } else {
+            ALL_TARGET_LANGUAGES.filter {
+                it.name.lowercase().contains(q) ||
+                    it.nameEn.lowercase().contains(q) ||
+                    it.code.lowercase().contains(q)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            color = palette.pageBg,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, palette.border),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 28.dp)
+                .heightIn(max = 580.dp),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Idioma de tradução",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = DisplayFontFamily,
+                            color = palette.ink,
+                        ),
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("reader_language_picker_close"),
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Fechar seletor de idioma",
+                            tint = palette.ink,
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Buscar idioma…", color = palette.muted) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Search, contentDescription = null, tint = palette.muted)
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp)
+                        .testTag("reader_language_search_input"),
+                )
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(filtered, key = { it.code }) { lang ->
+                        val isCurrent = lang.code.equals(selectedCode, ignoreCase = true)
+                        Surface(
+                            onClick = { onSelect(lang.code) },
+                            color = if (isCurrent) palette.activeBg else palette.stageBg,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                width = if (isCurrent) 1.5.dp else 1.dp,
+                                color = if (isCurrent) palette.activeBorder else palette.border,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .testTag("reader_language_option_${lang.code}"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    text = lang.flagEmoji,
+                                    style = MaterialTheme.typography.titleLarge,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = lang.name,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            color = palette.ink,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = lang.nameEn,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (isCurrent) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "Idioma selecionado",
+                                        tint = ChispaSpark,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

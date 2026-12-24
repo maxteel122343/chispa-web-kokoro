@@ -10,7 +10,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AdminFilterConfig
 import com.example.data.model.DEFAULT_MY_LANGUAGE_CODE
 import com.example.data.model.GlobalTutorPersonality
+import com.example.data.model.ReaderBackgroundTheme
 import com.example.data.model.ReaderBlockStats
+import com.example.data.model.ReaderContentDisplay
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.RoastIntensity
 import com.example.data.model.TtsVoiceMode
@@ -20,6 +22,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 
 private val Context.chispaDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "chispa_preferences",
@@ -27,6 +30,10 @@ private val Context.chispaDataStore: DataStore<Preferences> by preferencesDataSt
 
 class PreferencesStore(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val jsonEncode = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     private object Keys {
         val NATIVE_LANGUAGE = stringPreferencesKey("native_language")
@@ -52,13 +59,7 @@ class PreferencesStore(private val context: Context) {
     }
 
     val readerPreferencesFlow: Flow<ReaderPreferences> = context.chispaDataStore.data.map { prefs ->
-        val raw = prefs[Keys.READER_PREFERENCES]
-        if (!raw.isNullOrBlank()) {
-            runCatching { json.decodeFromString<ReaderPreferences>(raw) }
-                .getOrDefault(ReaderPreferences())
-        } else {
-            ReaderPreferences()
-        }
+        decodeReaderPreferences(prefs[Keys.READER_PREFERENCES], json)
     }
 
     val readerBlockStatsFlow: Flow<Map<String, ReaderBlockStats>> = context.chispaDataStore.data.map { prefs ->
@@ -207,11 +208,8 @@ class PreferencesStore(private val context: Context) {
         transform: (ReaderPreferences) -> ReaderPreferences,
     ) {
         context.chispaDataStore.edit { prefs ->
-            val current = prefs[Keys.READER_PREFERENCES]?.takeIf { it.isNotBlank() }?.let {
-                runCatching { json.decodeFromString<ReaderPreferences>(it) }
-                    .getOrDefault(ReaderPreferences())
-            } ?: ReaderPreferences()
-            prefs[Keys.READER_PREFERENCES] = json.encodeToString(transform(current))
+            val current = decodeReaderPreferences(prefs[Keys.READER_PREFERENCES], json)
+            prefs[Keys.READER_PREFERENCES] = jsonEncode.encodeToString(transform(current))
         }
     }
 
@@ -284,4 +282,39 @@ class PreferencesStore(private val context: Context) {
         val email = prefs[Keys.SUPABASE_USER_EMAIL].orEmpty()
         return if (token.isNotBlank() && userId.isNotBlank()) Triple(token, userId, email) else null
     }
+}
+
+/**
+ * Decodes saved [ReaderPreferences] JSON without overwriting legacy users' choices.
+ * Older builds saved JSON with `encodeDefaults = false`, so missing `backgroundTheme`
+ * or `showOnlyTranslation` keys in an existing record represent the previous defaults
+ * (`PAPER` and `false`). Truly new installs have a null/blank record and receive the new
+ * defaults (`NIGHT`, `showOnlyTranslation = true`, `CODE_4`, `COLOR_BACKGROUND`, and
+ * `autoTranslateFirstPartEnabled = true`).
+ */
+internal fun decodeReaderPreferences(
+    raw: String?,
+    json: Json = Json { ignoreUnknownKeys = true },
+): ReaderPreferences {
+    if (raw.isNullOrBlank()) return ReaderPreferences()
+    return runCatching {
+        val obj = json.parseToJsonElement(raw).jsonObject
+        val decoded = json.decodeFromString<ReaderPreferences>(raw)
+        val hasBackgroundTheme = obj.containsKey("backgroundTheme")
+        val hasShowOnlyTranslation = obj.containsKey("showOnlyTranslation")
+        val hasContentDisplay = obj.containsKey("contentDisplay")
+        val resolvedShowOnlyTranslation = if (hasShowOnlyTranslation) decoded.showOnlyTranslation else false
+        val resolvedContentDisplay = if (hasContentDisplay) {
+            decoded.contentDisplay
+        } else if (resolvedShowOnlyTranslation) {
+            ReaderContentDisplay.TRANSLATED
+        } else {
+            ReaderContentDisplay.BOTH
+        }
+        decoded.copy(
+            backgroundTheme = if (hasBackgroundTheme) decoded.backgroundTheme else ReaderBackgroundTheme.PAPER,
+            showOnlyTranslation = resolvedShowOnlyTranslation,
+            contentDisplay = resolvedContentDisplay,
+        )
+    }.getOrDefault(ReaderPreferences())
 }

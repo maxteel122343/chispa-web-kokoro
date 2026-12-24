@@ -4,6 +4,7 @@ import com.example.BuildConfig
 import com.example.data.local.GameSessionEntity
 import com.example.data.local.GrammarTopicEntity
 import com.example.data.local.PhrasebookEntryEntity
+import com.example.data.local.ReaderDocumentHistoryEntity
 import com.example.data.local.SituationHistoryEntity
 import com.example.data.local.TutorMemoryEntity
 import com.example.data.local.UserLanguageEntity
@@ -341,6 +342,157 @@ class SupabaseRestClient(
                 }
                 true
             }
+        }
+    }
+
+    suspend fun upsertReaderDocument(
+        accessToken: String,
+        userId: String,
+        doc: ReaderDocumentHistoryEntity,
+    ): Result<Unit> = upsertAllReaderDocuments(accessToken, userId, listOf(doc)).map { Unit }
+
+    suspend fun upsertAllReaderDocuments(
+        accessToken: String,
+        userId: String,
+        docs: List<ReaderDocumentHistoryEntity>,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        if (docs.isEmpty()) return@withContext Result.success(0)
+        runCatching {
+            val payload = buildJsonArray {
+                docs.forEach { doc ->
+                    add(
+                        buildJsonObject {
+                            put("user_id", userId)
+                            put("document_key", doc.documentKey)
+                            put("file_name", doc.fileName)
+                            put("file_size_bytes", doc.fileSizeBytes.coerceAtLeast(0L))
+                            put("pdf_page_count", doc.pdfPageCount.coerceAtLeast(0))
+                            put("total_source_chars", doc.totalSourceChars.coerceAtLeast(0))
+                            put("chars_per_part_limit", doc.charsPerPartLimit.coerceAtLeast(100))
+                            put("target_language_code", doc.targetLanguageCode.ifBlank { "en-GB" })
+                            put("parts_json", doc.partsJson)
+                            put("translated_part_count", doc.translatedPartCount.coerceAtLeast(0))
+                            put("total_part_count", doc.totalPartCount.coerceAtLeast(0))
+                            put("active_line_index", doc.activeLineIndex.coerceAtLeast(0))
+                            put("current_page_index", doc.currentPageIndex.coerceAtLeast(0))
+                            put("created_at_epoch_ms", doc.createdAtMs)
+                            put("updated_at_epoch_ms", doc.updatedAtMs)
+                        },
+                    )
+                }
+            }
+            val req = Request.Builder()
+                .url("${supabaseUrl()}/rest/v1/reader_documents?on_conflict=user_id,document_key")
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Prefer", "resolution=merge-duplicates")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    throw IllegalStateException(formatReaderTableError(resp.code, raw, "salvar backup dos PDFs"))
+                }
+                docs.size
+            }
+        }
+    }
+
+    suspend fun fetchReaderDocuments(
+        accessToken: String,
+        userId: String,
+    ): Result<List<ReaderDocumentHistoryEntity>> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        runCatching {
+            val encodedUser = URLEncoder.encode(userId, Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url(
+                    "${supabaseUrl()}/rest/v1/reader_documents" +
+                        "?select=document_key,file_name,file_size_bytes,pdf_page_count,total_source_chars," +
+                        "chars_per_part_limit,target_language_code,parts_json,translated_part_count," +
+                        "total_part_count,active_line_index,current_page_index,created_at_epoch_ms,updated_at_epoch_ms" +
+                        "&user_id=eq.$encodedUser&order=updated_at_epoch_ms.desc",
+                )
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(formatReaderTableError(resp.code, raw, "restaurar backup dos PDFs"))
+                }
+                val rows = json.parseToJsonElement(raw).jsonArray
+                rows.mapNotNull { elem ->
+                    val obj = elem.jsonObject
+                    val key = obj["document_key"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val fileName = obj["file_name"]?.jsonPrimitive?.contentOrNull ?: "PDF"
+                    val now = System.currentTimeMillis()
+                    val updatedAt = obj["updated_at_epoch_ms"]?.jsonPrimitive?.longOrNull ?: now
+                    ReaderDocumentHistoryEntity(
+                        documentKey = key,
+                        fileName = fileName,
+                        fileSizeBytes = obj["file_size_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        pdfPageCount = obj["pdf_page_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                        totalSourceChars = obj["total_source_chars"]?.jsonPrimitive?.intOrNull ?: 0,
+                        charsPerPartLimit = obj["chars_per_part_limit"]?.jsonPrimitive?.intOrNull ?: 2500,
+                        targetLanguageCode = obj["target_language_code"]?.jsonPrimitive?.contentOrNull ?: "en-GB",
+                        partsJson = obj["parts_json"]?.jsonPrimitive?.contentOrNull ?: "[]",
+                        translatedPartCount = obj["translated_part_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                        totalPartCount = obj["total_part_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                        activeLineIndex = obj["active_line_index"]?.jsonPrimitive?.intOrNull ?: 0,
+                        currentPageIndex = obj["current_page_index"]?.jsonPrimitive?.intOrNull ?: 0,
+                        isBackedUp = true,
+                        lastBackedUpAtMs = updatedAt,
+                        createdAtMs = obj["created_at_epoch_ms"]?.jsonPrimitive?.longOrNull ?: updatedAt,
+                        updatedAtMs = updatedAt,
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun deleteReaderDocument(
+        accessToken: String,
+        userId: String,
+        documentKey: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        runCatching {
+            val encodedUser = URLEncoder.encode(userId, Charsets.UTF_8.name())
+            val encodedKey = URLEncoder.encode(documentKey, Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url("${supabaseUrl()}/rest/v1/reader_documents?user_id=eq.$encodedUser&document_key=eq.$encodedKey")
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .delete()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    throw IllegalStateException(formatReaderTableError(resp.code, raw, "remover PDF do banco"))
+                }
+                Unit
+            }
+        }
+    }
+
+    private fun formatReaderTableError(code: Int, raw: String, action: String): String {
+        val missingTable = code == 404 ||
+            raw.contains("PGRST205", ignoreCase = true) ||
+            raw.contains("does not exist", ignoreCase = true)
+        return if (missingTable) {
+            "Tabela reader_documents não encontrada no Supabase. Execute o SQL de supabase/schema.sql no editor SQL."
+        } else {
+            extractError(raw, "Erro HTTP $code ao $action.")
         }
     }
 

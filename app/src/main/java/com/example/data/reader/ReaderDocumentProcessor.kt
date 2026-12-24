@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.model.ReaderChunkPart
+import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSegment
 import com.example.data.model.ReaderSourceKind
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -14,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -40,6 +42,14 @@ object ReaderDocumentProcessor {
     const val MAX_PDF_PAGES: Int = 120
     const val LONG_CONTENT_CHAR_THRESHOLD: Int = 2_000
     private const val MIN_EXTRACTABLE_PDF_CHARS = 20
+    private const val COPY_BUFFER_BYTES = 64 * 1024
+    private const val PROGRESS_THROTTLE_MS = 120L
+
+    private val horizontalWhitespaceRegex = Regex("[ \t]+")
+    private val blankLinesRegex = Regex("\n{2,}")
+    private val hyphenLineBreakRegex = Regex("-\\s*\n\\s*")
+    private val singleLineBreakRegex = Regex("\\s*\n\\s*")
+    private val sentenceBoundaryRegex = Regex("(?<=[.!?…])\\s+")
 
     @Volatile
     private var pdfBoxInitialized = false
@@ -145,6 +155,7 @@ object ReaderDocumentProcessor {
                 )
             }
 
+            var metadataTitle: String? = null
             doc.use { pdf ->
                 pageCount = pdf.numberOfPages
                 if (pageCount <= 0) {
@@ -152,14 +163,20 @@ object ReaderDocumentProcessor {
                         IllegalStateException("O arquivo PDF não possui páginas."),
                     )
                 }
+                metadataTitle = runCatching { pdf.documentInformation?.title?.trim() }.getOrNull()
                 val pagesToRead = pageCount.coerceAtMost(MAX_PDF_PAGES)
                 val stripper = PDFTextStripper().apply {
                     sortByPosition = true
                 }
                 var globalIdx = 0
+                var lastProgressMs = 0L
                 for (page in 1..pagesToRead) {
                     coroutineContext.ensureActive()
-                    onProgress("Extraindo página $page de $pagesToRead…", page.toFloat() / pagesToRead.toFloat())
+                    val nowMs = System.currentTimeMillis()
+                    if (page == 1 || page == pagesToRead || nowMs - lastProgressMs >= PROGRESS_THROTTLE_MS) {
+                        lastProgressMs = nowMs
+                        onProgress("Extraindo página $page de $pagesToRead…", page.toFloat() / pagesToRead.toFloat())
+                    }
                     stripper.startPage = page
                     stripper.endPage = page
                     val rawPageText = runCatching { stripper.getText(pdf) }.getOrDefault("")
@@ -177,7 +194,14 @@ object ReaderDocumentProcessor {
                 }
             }
 
-            if (totalChars < MIN_EXTRACTABLE_PDF_CHARS || segments.isEmpty()) {
+            val finalSegments = prependTitleIfMissing(
+                segments = segments,
+                metadataTitle = metadataTitle,
+                fileName = fileName,
+            )
+            val finalTotalChars = finalSegments.sumOf { it.text.length }
+
+            if (finalTotalChars < MIN_EXTRACTABLE_PDF_CHARS || finalSegments.isEmpty()) {
                 return@withContext Result.failure(
                     IllegalStateException(
                         "Este PDF parece escaneado ou não contém texto extraível. OCR não é suportado nesta versão.",
@@ -190,9 +214,9 @@ object ReaderDocumentProcessor {
                     fileName = fileName,
                     fileSizeBytes = copiedBytes,
                     pageCount = pageCount,
-                    segments = segments,
-                    totalChars = totalChars,
-                    isLongContent = totalChars >= LONG_CONTENT_CHAR_THRESHOLD,
+                    segments = finalSegments,
+                    totalChars = finalTotalChars,
+                    isLongContent = finalTotalChars >= LONG_CONTENT_CHAR_THRESHOLD,
                 ),
             )
         } catch (e: CancellationException) {
@@ -254,8 +278,8 @@ object ReaderDocumentProcessor {
             ?: throw IllegalStateException("Não foi possível abrir o arquivo selecionado.")
         var total = 0L
         input.use { src ->
-            FileOutputStream(destination).use { out ->
-                val buffer = ByteArray(16 * 1024)
+            BufferedOutputStream(FileOutputStream(destination), COPY_BUFFER_BYTES).use { out ->
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
                 while (true) {
                     coroutineContext.ensureActive()
                     val read = src.read(buffer)
@@ -281,17 +305,17 @@ object ReaderDocumentProcessor {
         val normalized = rawText
             .replace("\r\n", "\n")
             .replace('\r', '\n')
-            .replace(Regex("[ \t]+"), " ")
+            .replace(horizontalWhitespaceRegex, " ")
             .trim()
         if (normalized.isEmpty()) return emptyList()
 
-        val blocks = normalized.split(Regex("\n{2,}"))
+        val blocks = normalized.split(blankLinesRegex)
         val output = mutableListOf<String>()
         for (block in blocks) {
             // Re-join hyphenated line breaks and single wraps inside the same paragraph.
             val joined = block
-                .replace(Regex("-\\s*\n\\s*"), "")
-                .replace(Regex("\\s*\n\\s*"), " ")
+                .replace(hyphenLineBreakRegex, "")
+                .replace(singleLineBreakRegex, " ")
                 .trim()
             if (joined.isEmpty()) continue
 
@@ -299,7 +323,7 @@ object ReaderDocumentProcessor {
                 output.add(joined)
             } else {
                 // Split long paragraphs on sentence boundaries.
-                val sentences = joined.split(Regex("(?<=[.!?…])\\s+"))
+                val sentences = joined.split(sentenceBoundaryRegex)
                 var current = StringBuilder()
                 for (sentence in sentences) {
                     val s = sentence.trim()
@@ -338,8 +362,107 @@ object ReaderDocumentProcessor {
         return output
     }
 
+    private val ignoredTitlePrefixes = listOf(
+        "microsoft word",
+        "microsoft powerpoint",
+        "google docs",
+        "acrobat",
+        "untitled",
+        "sem título",
+        "document",
+        "documento",
+    )
+
+    internal fun cleanDocumentTitle(fileName: String): String {
+        val withoutExt = fileName.trim().replace(Regex("\\.[pP][dD][fF]$"), "")
+        return withoutExt
+            .replace(Regex("[_]+"), " ")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+    }
+
+    internal fun extractMeaningfulPdfTitle(
+        metadataTitle: String?,
+        fileName: String,
+    ): String? {
+        val meta = metadataTitle?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        if (meta.length in 2..160 && !isGenericTitle(meta)) {
+            return meta
+        }
+        val cleanedName = cleanDocumentTitle(fileName)
+        if (cleanedName.length in 2..160 && !isGenericTitle(cleanedName) && !cleanedName.all { it.isDigit() || it == '-' || it == ' ' }) {
+            return cleanedName
+        }
+        return null
+    }
+
+    private fun isGenericTitle(candidate: String): Boolean {
+        val low = candidate.trim().lowercase()
+        if (low.isBlank()) return true
+        return ignoredTitlePrefixes.any { prefix ->
+            low == prefix || low.startsWith("$prefix -") || low.startsWith("${prefix}_") ||
+                (low.startsWith("document") && low.removePrefix("document").trim().all { it.isDigit() })
+        }
+    }
+
+    private fun normalizeForTitleMatch(text: String): String =
+        text.lowercase()
+            .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+            .trim()
+
     /**
-     * Splits ordered segments into 1, 3, or 5 balanced parts WITHOUT cutting sentences/segments.
+     * Ensures the PDF title is included as the first translatable segment (`globalIndex = 0`)
+     * when it is not already present at the start of the extracted body text.
+     */
+    internal fun prependTitleIfMissing(
+        segments: List<ReaderSegment>,
+        metadataTitle: String?,
+        fileName: String,
+    ): List<ReaderSegment> {
+        val title = extractMeaningfulPdfTitle(metadataTitle, fileName) ?: return segments
+        val normalizedTitle = normalizeForTitleMatch(title)
+        if (normalizedTitle.isBlank()) return segments
+
+        val firstTextNormalized = segments.take(2)
+            .joinToString(" ") { it.text }
+            .let(::normalizeForTitleMatch)
+        if (firstTextNormalized.startsWith(normalizedTitle) || firstTextNormalized.contains(normalizedTitle)) {
+            return segments
+        }
+
+        val withTitle = mutableListOf(
+            ReaderSegment(
+                globalIndex = 0,
+                text = title,
+                pageNumber = 1,
+            ),
+        )
+        segments.forEachIndexed { idx, seg ->
+            withTitle.add(seg.copy(globalIndex = idx + 1))
+        }
+        return withTitle
+    }
+
+    /**
+     * Divides ordered segments proportionally into balanced parts based on [maxCharsPerPart]
+     * WITHOUT cutting sentences/segments.
+     */
+    fun splitIntoPartsByCharLimit(
+        segments: List<ReaderSegment>,
+        maxCharsPerPart: Int,
+    ): List<ReaderChunkPart> {
+        if (segments.isEmpty()) return emptyList()
+        val safeLimit = maxCharsPerPart.coerceIn(
+            ReaderPreferences.MIN_CHARS_PER_PART_LIMIT,
+            ReaderPreferences.MAX_CHARS_PER_PART_LIMIT,
+        )
+        val totalChars = segments.sumOf { it.text.length }.coerceAtLeast(1)
+        val partCount = ((totalChars + safeLimit - 1) / safeLimit).coerceIn(1, segments.size)
+        return splitIntoParts(segments, partCount)
+    }
+
+    /**
+     * Splits ordered segments into balanced parts WITHOUT cutting sentences/segments.
      */
     fun splitIntoParts(
         segments: List<ReaderSegment>,

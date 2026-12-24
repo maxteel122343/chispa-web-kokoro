@@ -145,3 +145,23 @@ data class SituationHistoryEntity(
     val turnsCount: Int = 1,
     val startedAt: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "reader_document_history")
+data class ReaderDocumentHistoryEntity(
+    @PrimaryKey val documentKey: String,
+    val fileName: String,
+    val fileSizeBytes: Long,
+    val pdfPageCount: Int,
+    val totalSourceChars: Int,
+    val charsPerPartLimit: Int,
+    val targetLanguageCode: String,
+    val partsJson: String,
+    val translatedPartCount: Int,
+    val totalPartCount: Int,
+    val activeLineIndex: Int = 0,
+    val currentPageIndex: Int = 0,
+    val isBackedUp: Boolean = false,
+    val lastBackedUpAtMs: Long? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)

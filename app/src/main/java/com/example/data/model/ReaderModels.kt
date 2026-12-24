@@ -29,6 +29,12 @@ enum class ReaderChromocodeMode(val label: String) {
 }
 
 @Serializable
+enum class ReaderChromocodeColorStyle(val label: String) {
+    COLOR_LETTERS("Colorir letras"),
+    COLOR_BACKGROUND("Colorir fundo das letras"),
+}
+
+@Serializable
 enum class ReaderPageAlignment(val label: String) {
     LEFT("Esquerda"),
     RIGHT("Direita"),
@@ -50,10 +56,50 @@ enum class ReaderBackgroundTheme(val label: String) {
     NIGHT("Noite"),
 }
 
+@Serializable
 enum class ReaderContentDisplay(val label: String) {
     BOTH("Ambos"),
     ORIGINAL("Original"),
     TRANSLATED("Tradução"),
+}
+
+data class ReaderBlockVisibility(
+    val showOriginal: Boolean,
+    val showTranslated: Boolean,
+)
+
+/**
+ * Single source of truth determining which text blocks are rendered per segment.
+ * - `ORIGINAL` always shows strictly the original text (never the translation).
+ * - `BOTH` shows original and translation together.
+ * - `TRANSLATED` shows strictly the translated text by default; when Chromocode is ON and
+ *   its connected toggle [showOriginalWhenChromocodeEnabled] is ON (default), it shows
+ *   strictly the coded original text so the page does not force both texts together.
+ */
+fun resolveReaderBlockVisibility(
+    display: ReaderContentDisplay,
+    chromocodeEnabled: Boolean,
+    showOriginalWhenChromocodeEnabled: Boolean,
+): ReaderBlockVisibility = when (display) {
+    ReaderContentDisplay.ORIGINAL -> ReaderBlockVisibility(
+        showOriginal = true,
+        showTranslated = false,
+    )
+    ReaderContentDisplay.BOTH -> ReaderBlockVisibility(
+        showOriginal = true,
+        showTranslated = true,
+    )
+    ReaderContentDisplay.TRANSLATED -> if (chromocodeEnabled && showOriginalWhenChromocodeEnabled) {
+        ReaderBlockVisibility(
+            showOriginal = true,
+            showTranslated = false,
+        )
+    } else {
+        ReaderBlockVisibility(
+            showOriginal = false,
+            showTranslated = true,
+        )
+    }
 }
 
 enum class ReaderTtsTarget {
@@ -77,7 +123,11 @@ data class ReaderPreferences(
     val fontSizeSp: Float = 17f,
     /** Gap between words in dp (default 4dp mirrors natural single-space prose). */
     val wordSpacingDp: Float = DEFAULT_WORD_SPACING_DP,
-    val backgroundTheme: ReaderBackgroundTheme = ReaderBackgroundTheme.PAPER,
+    val backgroundTheme: ReaderBackgroundTheme = ReaderBackgroundTheme.NIGHT,
+    /** When ON (default for new installs), shows only the translated text unless overridden by Chromocode original toggle. */
+    val showOnlyTranslation: Boolean = true,
+    /** Persisted display selection so choosing Original/Ambos/Tradução survives restarts accurately. */
+    val contentDisplay: ReaderContentDisplay = ReaderContentDisplay.TRANSLATED,
     /** Audio TTS follow (scroll/page-turn). Completely separate from auto-advance word pacing. */
     val autoFollowPlayback: Boolean = true,
     /** When ON, vertical mode glides gently to follow the reader's gaze instead of snapping blocks to the top. */
@@ -97,11 +147,22 @@ data class ReaderPreferences(
     val eyeBrowAsymmetryEnabled: Boolean = false,
     val eyeCheekLiftEnabled: Boolean = false,
     val chromocodeEnabled: Boolean = false,
-    val chromocodeMode: ReaderChromocodeMode = ReaderChromocodeMode.CODE_3,
+    /** Connected toggle beneath Chromocode (default ON): displays the original text so Chromocode can be applied. */
+    val showOriginalWhenChromocodeEnabled: Boolean = true,
+    val chromocodeMode: ReaderChromocodeMode = ReaderChromocodeMode.CODE_4,
+    val chromocodeColorStyle: ReaderChromocodeColorStyle = ReaderChromocodeColorStyle.COLOR_BACKGROUND,
+    /** Optional Reader-specific target language code selected in the translation panel (null = follow active study language). */
+    val preferredTranslationLanguageCode: String? = null,
+    /** Character limit per part used to divide uploaded PDFs proportionally. */
+    val charsPerPartLimit: Int = DEFAULT_CHARS_PER_PART_LIMIT,
+    /** When ON (default), automatically translates Part 1 right after uploading a PDF. */
+    val autoTranslateFirstPartEnabled: Boolean = true,
 ) {
     fun clampedFontSizeSp(): Float = fontSizeSp.coerceIn(MIN_FONT_SP, MAX_FONT_SP)
     fun clampedWordSpacingDp(): Float = wordSpacingDp.coerceIn(MIN_WORD_SPACING_DP, MAX_WORD_SPACING_DP)
     fun clampedWordTimeLimitSec(): Float = wordTimeLimitSec.coerceIn(MIN_WORD_TIME_SEC, MAX_WORD_TIME_SEC)
+    fun clampedCharsPerPartLimit(): Int =
+        charsPerPartLimit.coerceIn(MIN_CHARS_PER_PART_LIMIT, MAX_CHARS_PER_PART_LIMIT)
 
     companion object {
         const val MIN_FONT_SP = 13f
@@ -111,9 +172,14 @@ data class ReaderPreferences(
         const val MAX_WORD_SPACING_DP = 16f
         const val MIN_WORD_TIME_SEC = 0.5f
         const val MAX_WORD_TIME_SEC = 10.0f
+        const val MIN_CHARS_PER_PART_LIMIT = 1_000
+        const val DEFAULT_CHARS_PER_PART_LIMIT = 2_500
+        const val MAX_CHARS_PER_PART_LIMIT = 15_000
+        const val CHARS_PER_PART_STEP = 500
     }
 }
 
+@Serializable
 data class ReaderSegment(
     val globalIndex: Int,
     val text: String,
@@ -122,11 +188,13 @@ data class ReaderSegment(
     val endMs: Long? = null,
 )
 
+@Serializable
 data class ReaderWordInsertion(
     val targetWordIndex: Int,
     val afterSourceWordIndex: Int,
 )
 
+@Serializable
 data class ReaderWordAlignment(
     val sourceWordToTargetWordIndices: List<List<Int>>,
     val insertions: List<ReaderWordInsertion>,
@@ -137,6 +205,7 @@ data class ReaderSegmentTranslation(
     val wordAlignment: ReaderWordAlignment?,
 )
 
+@Serializable
 data class ReaderChunkPart(
     val partIndex: Int, // 0-based
     val totalParts: Int,
@@ -153,6 +222,24 @@ data class ReaderChunkPart(
             translatedSegments.all { it.isNotBlank() }
 }
 
+data class ReaderHistoryItem(
+    val documentKey: String,
+    val fileName: String,
+    val fileSizeBytes: Long,
+    val pdfPageCount: Int,
+    val totalSourceChars: Int,
+    val charsPerPartLimit: Int,
+    val targetLanguageCode: String,
+    val translatedPartCount: Int,
+    val totalPartCount: Int,
+    val activeLineIndex: Int,
+    val currentPageIndex: Int,
+    val isBackedUp: Boolean,
+    val lastBackedUpAtMs: Long?,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+)
+
 data class ReaderUiState(
     val isBusy: Boolean = false,
     val progressLabel: String = "",
@@ -168,9 +255,11 @@ data class ReaderUiState(
     val selectedSplitCount: Int = 1, // 1 for short content; 3 or 5 for long content
     val parts: List<ReaderChunkPart> = emptyList(),
     val targetLanguageCodeUsed: String = "",
+    /** When user switches language on an already-translated PDF, stores destination pending explicit re-translation. */
+    val pendingRetranslateLanguageCode: String? = null,
     val timestampsSupported: Boolean = false,
     val limitationNotice: String? = null,
-    val contentDisplay: ReaderContentDisplay = ReaderContentDisplay.BOTH,
+    val contentDisplay: ReaderContentDisplay = ReaderContentDisplay.TRANSLATED,
     val activeLineIndex: Int = 0,
     val currentPageIndex: Int = 0,
     // Fullscreen & collapsible chrome (preserves page, scroll position, and zoom)
@@ -208,6 +297,14 @@ data class ReaderUiState(
     val ttsTarget: ReaderTtsTarget = ReaderTtsTarget.TRANSLATED,
     val ttsActiveSegmentIndex: Int? = null,
     val ttsStatusNotice: String? = null,
+    // Local PDF & translation history + manual Supabase backup state
+    val activeDocumentKey: String? = null,
+    val historyItems: List<ReaderHistoryItem> = emptyList(),
+    val isBackingUp: Boolean = false,
+    val isRestoringBackup: Boolean = false,
+    val backupStatusMessage: String? = null,
+    val backupStatusIsError: Boolean = false,
+    val isCloudAvailable: Boolean = false,
 ) {
     val hasDocument: Boolean
         get() = sourceKind != null

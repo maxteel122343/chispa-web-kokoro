@@ -214,3 +214,39 @@ drop policy if exists "Users update own situation history" on public.situation_h
 create policy "Users update own situation history" on public.situation_history for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
 drop policy if exists "Users delete own situation history" on public.situation_history;
 create policy "Users delete own situation history" on public.situation_history for delete using (auth.uid() = user_id);
+
+-- 8. Reader PDF & Translation History (manual backup)
+create table if not exists public.reader_documents (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references auth.users(id) on delete cascade,
+    document_key text not null,
+    file_name text not null,
+    file_size_bytes bigint not null default 0 check (file_size_bytes >= 0),
+    pdf_page_count integer not null default 0 check (pdf_page_count >= 0),
+    total_source_chars integer not null default 0 check (total_source_chars >= 0),
+    chars_per_part_limit integer not null default 2500 check (chars_per_part_limit >= 100),
+    target_language_code text not null default 'en-GB',
+    parts_json text not null default '[]',
+    translated_part_count integer not null default 0 check (translated_part_count >= 0),
+    total_part_count integer not null default 0 check (total_part_count >= 0),
+    active_line_index integer not null default 0 check (active_line_index >= 0),
+    current_page_index integer not null default 0 check (current_page_index >= 0),
+    created_at_epoch_ms bigint not null default (extract(epoch from now()) * 1000)::bigint,
+    updated_at_epoch_ms bigint not null default (extract(epoch from now()) * 1000)::bigint,
+    updated_at timestamptz not null default now(),
+    unique (user_id, document_key)
+);
+
+create index if not exists idx_reader_documents_user_updated
+    on public.reader_documents (user_id, updated_at_epoch_ms desc);
+
+alter table public.reader_documents enable row level security;
+
+drop policy if exists "Users read own reader documents" on public.reader_documents;
+create policy "Users read own reader documents" on public.reader_documents for select using (auth.uid() = user_id);
+drop policy if exists "Users insert own reader documents" on public.reader_documents;
+create policy "Users insert own reader documents" on public.reader_documents for insert with check (auth.uid() = user_id);
+drop policy if exists "Users update own reader documents" on public.reader_documents;
+create policy "Users update own reader documents" on public.reader_documents for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "Users delete own reader documents" on public.reader_documents;
+create policy "Users delete own reader documents" on public.reader_documents for delete using (auth.uid() = user_id);

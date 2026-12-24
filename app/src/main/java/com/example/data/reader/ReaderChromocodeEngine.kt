@@ -1,6 +1,8 @@
 package com.example.data.reader
 
 import com.example.data.model.ReaderChromocodeMode
+import com.example.data.model.ReaderWordAlignment
+import com.example.data.model.ReaderWordInsertion
 import java.text.Normalizer
 
 enum class ChromocodeTone(val argb: Long) {
@@ -190,7 +192,7 @@ object ReaderChromocodeEngine {
         targetWords: List<String>,
         mode: ReaderChromocodeMode,
     ): ChromocodeWord {
-        val targetLetters = targetWords.flatMap { word -> word.filter(Char::isLetter) }
+        val targetLetters = targetWords.flatMap { word -> word.filter(Char::isLetter).toList() }
         var targetIndex = 0
         val glyphs = sourceWord.map { character ->
             if (!character.isLetter()) {
@@ -210,10 +212,76 @@ object ReaderChromocodeEngine {
         return ChromocodeWord(glyphs = glyphs, overflow = overflow)
     }
 
+    /**
+     * Checks whether [alignment] is structurally valid for [sourceWordCount] source words
+     * and [targetWordCount] translated words without fabricating missing mappings.
+     */
+    fun isValidAlignment(
+        alignment: ReaderWordAlignment?,
+        sourceWordCount: Int,
+        targetWordCount: Int,
+    ): Boolean {
+        if (alignment == null) return false
+        if (alignment.sourceWordToTargetWordIndices.size != sourceWordCount) return false
+        if (sourceWordCount == 0 && targetWordCount == 0) return true
+        val mappedValid = alignment.sourceWordToTargetWordIndices.all { targets ->
+            targets.all { it in 0 until targetWordCount }
+        }
+        val insertionsValid = alignment.insertions.all { insertion ->
+            insertion.targetWordIndex in 0 until targetWordCount &&
+                insertion.afterSourceWordIndex in -1 until sourceWordCount
+        }
+        if (!mappedValid || !insertionsValid) return false
+        if (sourceWordCount > 0 && targetWordCount > 0) {
+            val hasAnyLink = alignment.sourceWordToTargetWordIndices.any { it.isNotEmpty() } ||
+                alignment.insertions.isNotEmpty()
+            if (!hasAnyLink) return false
+        }
+        return true
+    }
+
+    /**
+     * Deprecated for reader UI rendering: never invent alignments when a segment lacks valid alignment.
+     * Kept solely for backwards compatibility with legacy utilities.
+     */
+    @Deprecated("Do not fabricate Chromocode alignments in the reader UI; use isValidAlignment instead.")
+    fun buildProportionalAlignment(
+        sourceWordCount: Int,
+        targetWordCount: Int,
+    ): ReaderWordAlignment {
+        if (sourceWordCount <= 0) {
+            val insertions = (0 until targetWordCount.coerceAtLeast(0)).map { idx ->
+                ReaderWordInsertion(targetWordIndex = idx, afterSourceWordIndex = -1)
+            }
+            return ReaderWordAlignment(sourceWordToTargetWordIndices = emptyList(), insertions = insertions)
+        }
+        if (targetWordCount <= 0) {
+            return ReaderWordAlignment(
+                sourceWordToTargetWordIndices = List(sourceWordCount) { emptyList() },
+                insertions = emptyList(),
+            )
+        }
+        val mapping = MutableList(sourceWordCount) { mutableListOf<Int>() }
+        for (targetIdx in 0 until targetWordCount) {
+            val mappedSourceIdx = if (sourceWordCount == 1) {
+                0
+            } else {
+                ((targetIdx.toLong() * sourceWordCount.toLong()) / targetWordCount.toLong())
+                    .toInt()
+                    .coerceIn(0, sourceWordCount - 1)
+            }
+            mapping[mappedSourceIdx].add(targetIdx)
+        }
+        return ReaderWordAlignment(
+            sourceWordToTargetWordIndices = mapping.map { it.toList() },
+            insertions = emptyList(),
+        )
+    }
+
     private fun normalizeLetter(character: Char): Char? {
         val lower = character.lowercaseChar()
         val deaccented = Normalizer.normalize(lower.toString(), Normalizer.Form.NFD)
-            .firstOrNull { Character.getType(it) != Character.NON_SPACING_MARK }
+            .firstOrNull { Character.getType(it) != Character.NON_SPACING_MARK.toInt() }
             ?: return null
         return when (deaccented) {
             'ß' -> 's'

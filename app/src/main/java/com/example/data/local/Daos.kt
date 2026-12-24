@@ -207,3 +207,57 @@ interface SituationHistoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: SituationHistoryEntity): Long
 }
+
+data class ReaderDocumentHistorySummary(
+    val documentKey: String,
+    val fileName: String,
+    val fileSizeBytes: Long,
+    val pdfPageCount: Int,
+    val totalSourceChars: Int,
+    val charsPerPartLimit: Int,
+    val targetLanguageCode: String,
+    val translatedPartCount: Int,
+    val totalPartCount: Int,
+    val activeLineIndex: Int,
+    val currentPageIndex: Int,
+    val isBackedUp: Boolean,
+    val lastBackedUpAtMs: Long?,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+)
+
+@Dao
+interface ReaderDocumentHistoryDao {
+    @Query(
+        "SELECT documentKey, fileName, fileSizeBytes, pdfPageCount, totalSourceChars, " +
+            "charsPerPartLimit, targetLanguageCode, translatedPartCount, totalPartCount, " +
+            "activeLineIndex, currentPageIndex, isBackedUp, lastBackedUpAtMs, createdAtMs, updatedAtMs " +
+            "FROM reader_document_history ORDER BY updatedAtMs DESC",
+    )
+    fun observeSummaries(): Flow<List<ReaderDocumentHistorySummary>>
+
+    @Query("SELECT * FROM reader_document_history ORDER BY updatedAtMs DESC")
+    suspend fun getAll(): List<ReaderDocumentHistoryEntity>
+
+    @Query("SELECT * FROM reader_document_history WHERE documentKey = :documentKey LIMIT 1")
+    suspend fun getByKey(documentKey: String): ReaderDocumentHistoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(doc: ReaderDocumentHistoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(docs: List<ReaderDocumentHistoryEntity>)
+
+    @Query(
+        "UPDATE reader_document_history SET activeLineIndex = :activeLineIndex, currentPageIndex = :currentPageIndex WHERE documentKey = :documentKey",
+    )
+    suspend fun updatePosition(documentKey: String, activeLineIndex: Int, currentPageIndex: Int)
+
+    @Query("DELETE FROM reader_document_history WHERE documentKey = :documentKey")
+    suspend fun deleteByKey(documentKey: String)
+
+    @Query(
+        "UPDATE reader_document_history SET isBackedUp = 1, lastBackedUpAtMs = :backedUpAtMs WHERE documentKey = :documentKey",
+    )
+    suspend fun markBackedUp(documentKey: String, backedUpAtMs: Long)
+}

@@ -8,10 +8,12 @@ import com.example.data.model.GeneratedCardDraft
 import com.example.data.model.GlobalTutorPersonality
 import com.example.data.model.RoastIntensity
 import com.example.data.model.ReaderSegmentTranslation
+import com.example.data.model.ReaderWordAlignment
 import com.example.data.model.StudySituation
 import com.example.data.model.TutorReply
 import com.example.data.model.TutorSituationType
 import com.example.data.reader.ReaderTranslationValidator
+import com.example.data.reader.ReaderWordEngine
 import com.example.data.reader.TranslationCompletion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -96,6 +98,11 @@ class ChispaApiClient(
         .retryOnConnectionFailure(true)
         .build(),
 ) {
+    private val translationHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(90, TimeUnit.SECONDS)
+            .build()
+    }
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -437,7 +444,7 @@ class ChispaApiClient(
             .build()
 
         return runCatching {
-            httpClient.newCall(request).execute().use { response ->
+            translationHttpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@use null
                 val rawBody = response.body?.string() ?: return@use null
                 val root = json.parseToJsonElement(rawBody).jsonObject
@@ -1087,6 +1094,7 @@ class ChispaApiClient(
         segments: List<String>,
         targetLanguageCode: String,
         targetLanguageName: String,
+        onProgress: ((completed: Int, total: Int) -> Unit)? = null,
     ): Result<List<ReaderSegmentTranslation>> = withContext(Dispatchers.IO) {
         if (segments.isEmpty()) return@withContext Result.success(emptyList())
         if (!isLiveAiEnabled()) {
@@ -1100,22 +1108,46 @@ class ChispaApiClient(
             "Translate each numbered segment accurately into $targetLanguageName ($targetLanguageCode).",
             "Rules:",
             "- Preserve meaning, tone, punctuation, paragraph boundaries, and natural target-language word order.",
-            "- After each exact marker, output one JSON object with: translation, sourceWordToTargetWordIndices, insertions.",
+            "- After each exact marker, output one compact single-line JSON object with keys: translation, sourceWordToTargetWordIndices, insertions.",
             "- Keep the exact segment markers: <<<0>>>, <<<1>>>, etc.; never skip, merge, reorder, or truncate a marker.",
             "- translation must be the complete natural translation as one string.",
-            "- Index source and translated words by whitespace-separated tokens in their exact text order; punctuation stays attached to its token. Indices are zero-based.",
-            "- sourceWordToTargetWordIndices must have one array per source token. Each array lists the translated token indices corresponding to that source token; use [] when the natural translation omits that source word.",
-            "- Do not add optional pronouns or words only to force a mapping. Include them only when they are natural and faithful in $targetLanguageName.",
-            "- Any translated token without a source token (for example an added preposition) must appear once in insertions as {\"targetWordIndex\": n, \"afterSourceWordIndex\": m}; use -1 for m when it belongs before the first source token.",
-            "- Every translated token must be represented by sourceWordToTargetWordIndices or insertions. Reordering is represented by the translated token indices, not by changing the translation.",
-            "- Align words and multi-word expressions by meaning in context, never by position alone. Leave uncertain source words unaligned rather than assigning a misleading translation.",
-            "- The one-based target token index is the small reading-order number shown above the source word; do not include these numbers in translation.",
-            "- Output ONLY JSON objects after the markers. Do NOT add explanations, notes, markdown fences, or headings.",
+            "- Each input segment provides its EXACT zero-based source tokens: '0:word | 1:word | ...'. Punctuation stays attached to its token.",
+            "- sourceWordToTargetWordIndices MUST have EXACTLY one array per listed source token (same length as the listed source token count). Use [] when omitted.",
+            "- Split translation on whitespace into zero-based target token indices.",
+            "- Any translated token without a source token goes in insertions as {\"targetWordIndex\": n, \"afterSourceWordIndex\": m} (-1 if before token 0).",
+            "- Every translated token must appear once in either sourceWordToTargetWordIndices or insertions.",
+            "- Example for 2 source tokens '0:Good | 1:morning': {\"translation\":\"Bom dia\",\"sourceWordToTargetWordIndices\":[[0],[1]],\"insertions\":[]}",
+            "- Output ONLY the markers and compact single-line JSON objects. Do NOT add explanations, notes, or markdown fences.",
         ).joinToString("\n")
 
-        ReaderTranslationValidator.translateAllWithRetry(segments) { batchTexts, maxTokens ->
+        val plainSystemPrompt = listOf(
+            "You are a precise literary and document translator.",
+            "Translate the segment accurately into $targetLanguageName ($targetLanguageCode).",
+            "Rules:",
+            "- Preserve meaning, tone, punctuation, and paragraph boundaries.",
+            "- Keep the exact segment marker: <<<0>>>.",
+            "- Output ONLY the marker followed by the translated text. Do NOT output JSON, explanations, notes, or markdown fences.",
+        ).joinToString("\n")
+
+        ReaderTranslationValidator.translateAllWithRetry(
+            segments = segments,
+            maxConcurrency = ReaderTranslationValidator.DEFAULT_MAX_CONCURRENCY,
+            onProgress = onProgress,
+            plainFallbackCaller = { text, maxTokens ->
+                callQwenDetailed(
+                    messages = listOf(
+                        ChatHistoryTurn("system", plainSystemPrompt),
+                        ChatHistoryTurn("user", "<<<0>>>\n$text"),
+                    ),
+                    temperature = 0.2,
+                    maxTokens = maxTokens,
+                )
+            },
+        ) { batchTexts, maxTokens ->
             val userContent = batchTexts.mapIndexed { localIdx, text ->
-                "<<<$localIdx>>>\n$text"
+                val count = ReaderWordEngine.splitIntoWords(text).size
+                val indexed = ReaderTranslationValidator.formatIndexedTokens(text)
+                "<<<$localIdx>>>\nSource tokens ($count): $indexed\nText: $text"
             }.joinToString("\n\n")
             callQwenDetailed(
                 messages = listOf(
@@ -1126,9 +1158,97 @@ class ChispaApiClient(
                 maxTokens = maxTokens,
             )
         }.mapCatching { rawSegments ->
-            rawSegments.mapIndexed { index, raw ->
+            val parsed = rawSegments.mapIndexed { index, raw ->
                 ReaderTranslationValidator.parseSegmentTranslationResponse(raw, segments[index])
+            }.toMutableList()
+
+            // Fast recovery for any segment where Qwen omitted or miscounted alignment indices.
+            for (idx in parsed.indices) {
+                val item = parsed[idx]
+                if (item.wordAlignment == null) {
+                    val recovered = alignSingleSegment(
+                        sourceText = segments[idx],
+                        translatedText = item.text,
+                        targetLanguageCode = targetLanguageCode,
+                        targetLanguageName = targetLanguageName,
+                    )
+                    if (recovered != null) {
+                        parsed[idx] = item.copy(wordAlignment = recovered)
+                    }
+                }
             }
+            parsed
         }
+    }
+
+    /**
+     * Computes exact Chromocode word alignments for already-translated source/target pairs
+     * without altering or re-translating the user's text.
+     */
+    suspend fun alignSegments(
+        pairs: List<Pair<String, String>>,
+        targetLanguageCode: String,
+        targetLanguageName: String,
+        onProgress: ((completed: Int, total: Int) -> Unit)? = null,
+    ): Result<List<ReaderWordAlignment?>> = withContext(Dispatchers.IO) {
+        if (pairs.isEmpty()) return@withContext Result.success(emptyList())
+        if (!isLiveAiEnabled()) {
+            return@withContext Result.failure(
+                IllegalStateException("Serviço de alinhamento (QWEN_API_KEY) não está configurado."),
+            )
+        }
+        val results = MutableList<ReaderWordAlignment?>(pairs.size) { null }
+        var completed = 0
+        runCatching { onProgress?.invoke(0, pairs.size) }
+        for (idx in pairs.indices) {
+            val (source, target) = pairs[idx]
+            results[idx] = alignSingleSegment(
+                sourceText = source,
+                translatedText = target,
+                targetLanguageCode = targetLanguageCode,
+                targetLanguageName = targetLanguageName,
+            )
+            completed += 1
+            runCatching { onProgress?.invoke(completed, pairs.size) }
+        }
+        Result.success(results)
+    }
+
+    private fun alignSingleSegment(
+        sourceText: String,
+        translatedText: String,
+        targetLanguageCode: String,
+        targetLanguageName: String,
+    ): ReaderWordAlignment? {
+        val sourceCount = ReaderWordEngine.splitIntoWords(sourceText).size
+        val targetCount = ReaderWordEngine.splitIntoWords(translatedText).size
+        if (sourceCount == 0 || targetCount == 0) return null
+        val sourceIndexed = ReaderTranslationValidator.formatIndexedTokens(sourceText)
+        val targetIndexed = ReaderTranslationValidator.formatIndexedTokens(translatedText)
+        val systemPrompt = listOf(
+            "You align words between a source segment and its translation in $targetLanguageName ($targetLanguageCode).",
+            "Output ONLY one compact JSON object: {\"sourceWordToTargetWordIndices\":[[...]],\"insertions\":[{\"targetWordIndex\":n,\"afterSourceWordIndex\":m}]}",
+            "Rules:",
+            "- sourceWordToTargetWordIndices MUST have EXACTLY $sourceCount arrays (one for each source index 0..${sourceCount - 1}). Use [] for omitted source words.",
+            "- Valid target indices are 0..${targetCount - 1}. Each target index appears at most once.",
+            "- Any target index omitted from sourceWordToTargetWordIndices goes into insertions (-1 if before source index 0).",
+            "- No markdown fences, no prose, JSON only.",
+        ).joinToString("\n")
+        val userContent = "Source tokens ($sourceCount): $sourceIndexed\nTarget tokens ($targetCount): $targetIndexed"
+        val maxTokens = (sourceCount * 10 + targetCount * 6 + 256).coerceIn(512, 2048)
+        val completion = callQwenDetailed(
+            messages = listOf(
+                ChatHistoryTurn("system", systemPrompt),
+                ChatHistoryTurn("user", userContent),
+            ),
+            temperature = 0.0,
+            maxTokens = maxTokens,
+        ) ?: return null
+        if (completion.finishReason?.equals("length", ignoreCase = true) == true) return null
+        return ReaderTranslationValidator.parseAlignmentOnlyResponse(
+            rawContent = completion.content,
+            sourceText = sourceText,
+            translatedText = translatedText,
+        )
     }
 }
