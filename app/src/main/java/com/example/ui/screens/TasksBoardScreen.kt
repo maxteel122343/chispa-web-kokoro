@@ -29,7 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.CloudSync
-import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
@@ -75,8 +75,8 @@ import com.example.data.model.TtsVoiceMode
 import com.example.data.remote.KokoroTtsClient
 import com.example.data.speech.VoiceSpeechEngine
 import com.example.overlay.TasksOverlayService
+import com.example.lousa.ui.FurnitureLousaPanel
 import com.example.ui.components.ChispaCard
-import com.example.ui.components.LousaWhiteboardPanel
 import com.example.ui.components.TaskChatPanel
 import com.example.ui.components.TaskContinuousVoicePanel
 import com.example.ui.components.TasksListPanel
@@ -144,9 +144,13 @@ fun TasksBoardScreen(
 
     fun startInScreenListen() {
         if (!continuousActive) return
+        if (voiceStatus == TaskVoiceStatus.SPEAKING || voiceStatus == TaskVoiceStatus.THINKING) return
         voiceStatus = TaskVoiceStatus.LISTENING
         partialTranscript = ""
         scope.launch {
+            if (!continuousActive || voiceStatus == TaskVoiceStatus.SPEAKING || voiceStatus == TaskVoiceStatus.THINKING) {
+                return@launch
+            }
             val prefs = app.preferencesStore.current()
             val langTag = when (prefs.effectiveExplanationLanguageCode().lowercase()) {
                 "pt", "pt-br" -> "pt-BR"
@@ -154,72 +158,83 @@ fun TasksBoardScreen(
                 "en-gb" -> "en-GB"
                 else -> prefs.effectiveExplanationLanguageCode().ifBlank { "pt-BR" }
             }
-            inScreenSpeech.startListening(
-                bcp47 = langTag,
-                autoSubmitOnSilence = true,
-                silenceMs = 1200L,
-                onPartial = { p -> partialTranscript = p },
-                onFinal = { finalText ->
-                    partialTranscript = ""
-                    if (finalText.isNotBlank() && continuousActive) {
-                        lastUserText = finalText
-                        voiceStatus = TaskVoiceStatus.THINKING
-                        scope.launch {
-                            val reply = runCatching { app.tasksRepository.processAssistantInput(finalText) }
-                                .getOrElse { "Desculpe, houve um erro ao processar sua fala." }
-                            lastReply = reply
-                            if (!continuousActive) {
-                                voiceStatus = TaskVoiceStatus.IDLE
-                                return@launch
+            fun processCapturedUtterance(finalText: String) {
+                inScreenSpeech.stopListening()
+                lastUserText = finalText
+                voiceStatus = TaskVoiceStatus.THINKING
+                scope.launch {
+                    val reply = runCatching { app.tasksRepository.processAssistantInput(finalText) }
+                        .getOrElse { "Desculpe, houve um erro ao processar sua fala." }
+                    lastReply = reply
+                    if (!continuousActive) {
+                        voiceStatus = TaskVoiceStatus.IDLE
+                        return@launch
+                    }
+                    val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
+                        KokoroHelpers.recommendedKokoroVoice(prefs.effectiveExplanationLanguageCode())
+                            ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
+                    }
+                    inScreenSpeech.stopListening()
+                    voiceStatus = TaskVoiceStatus.SPEAKING
+                    inScreenTts.speak(
+                        scope = scope,
+                        text = reply,
+                        languageCode = langTag,
+                        voiceMode = prefs.ttsVoiceMode,
+                        kokoroVoiceId = voiceId,
+                        onFinished = {
+                            voiceStatus = TaskVoiceStatus.IDLE
+                            scope.launch {
+                                delay(550L)
+                                if (continuousActive) startInScreenListen()
                             }
-                            val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-                                KokoroHelpers.recommendedKokoroVoice(prefs.effectiveExplanationLanguageCode())
-                                    ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-                            }
-                            voiceStatus = TaskVoiceStatus.SPEAKING
-                            inScreenTts.speak(
-                                scope = scope,
-                                text = reply,
-                                languageCode = langTag,
-                                voiceMode = prefs.ttsVoiceMode,
-                                kokoroVoiceId = voiceId,
-                                onFinished = {
-                                    scope.launch {
-                                        delay(350L)
-                                        if (continuousActive) startInScreenListen()
-                                    }
-                                },
-                                onError = {
-                                    if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && continuousActive) {
-                                        inScreenTts.speak(
-                                            scope = scope,
-                                            text = reply,
-                                            languageCode = langTag,
-                                            voiceMode = TtsVoiceMode.SYSTEM,
-                                            kokoroVoiceId = null,
-                                            onFinished = {
-                                                scope.launch {
-                                                    delay(350L)
-                                                    if (continuousActive) startInScreenListen()
-                                                }
-                                            },
-                                            onError = {
-                                                scope.launch {
-                                                    delay(550L)
-                                                    if (continuousActive) startInScreenListen()
-                                                }
-                                            },
-                                        )
-                                    } else {
+                        },
+                        onError = {
+                            if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && continuousActive) {
+                                inScreenTts.speak(
+                                    scope = scope,
+                                    text = reply,
+                                    languageCode = langTag,
+                                    voiceMode = TtsVoiceMode.SYSTEM,
+                                    kokoroVoiceId = null,
+                                    onFinished = {
+                                        voiceStatus = TaskVoiceStatus.IDLE
                                         scope.launch {
                                             delay(550L)
                                             if (continuousActive) startInScreenListen()
                                         }
-                                    }
-                                },
-                            )
-                        }
+                                    },
+                                    onError = {
+                                        voiceStatus = TaskVoiceStatus.IDLE
+                                        scope.launch {
+                                            delay(650L)
+                                            if (continuousActive) startInScreenListen()
+                                        }
+                                    },
+                                )
+                            } else {
+                                voiceStatus = TaskVoiceStatus.IDLE
+                                scope.launch {
+                                    delay(650L)
+                                    if (continuousActive) startInScreenListen()
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            inScreenSpeech.startListening(
+                bcp47 = langTag,
+                autoSubmitOnSilence = true,
+                silenceMs = 2800L,
+                patientUtteranceMode = true,
+                onPartial = { p -> partialTranscript = p },
+                onFinal = { finalText ->
+                    partialTranscript = ""
+                    if (finalText.isNotBlank() && continuousActive) {
+                        processCapturedUtterance(finalText)
                     } else if (continuousActive) {
+                        voiceStatus = TaskVoiceStatus.IDLE
                         scope.launch {
                             delay(550L)
                             if (continuousActive) startInScreenListen()
@@ -232,6 +247,7 @@ fun TasksBoardScreen(
                     if (fatal) {
                         stopInScreenVoice()
                     } else if (continuousActive) {
+                        voiceStatus = TaskVoiceStatus.IDLE
                         scope.launch {
                             delay(1000L)
                             if (continuousActive) startInScreenListen()
@@ -239,10 +255,20 @@ fun TasksBoardScreen(
                     }
                 },
                 onEnd = { hadPartial ->
-                    if (!hadPartial && continuousActive) {
-                        scope.launch {
-                            delay(550L)
-                            if (continuousActive) startInScreenListen()
+                    if (continuousActive &&
+                        voiceStatus != TaskVoiceStatus.THINKING &&
+                        voiceStatus != TaskVoiceStatus.SPEAKING
+                    ) {
+                        val buffered = partialTranscript.trim()
+                        partialTranscript = ""
+                        if (hadPartial && buffered.isNotBlank()) {
+                            processCapturedUtterance(buffered)
+                        } else {
+                            voiceStatus = TaskVoiceStatus.IDLE
+                            scope.launch {
+                                delay(550L)
+                                if (continuousActive) startInScreenListen()
+                            }
                         }
                     }
                 },
@@ -313,6 +339,44 @@ fun TasksBoardScreen(
     LaunchedEffect(selectedMode) {
         if (selectedMode != OverlayPanelMode.VOICE && continuousActive) {
             stopInScreenVoice()
+        }
+    }
+
+    // Fala automaticamente avisos/sermões pela voz da IA quando o overlay não está cuidando disso
+    LaunchedEffect(Unit) {
+        app.tasksRepository.alarmEngine.speechEvents.collect { spoken ->
+            if (!TasksOverlayService.isRunning.value) {
+                val prefs = app.preferencesStore.current()
+                val langCode = prefs.effectiveExplanationLanguageCode()
+                val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
+                    KokoroHelpers.recommendedKokoroVoice(langCode)
+                        ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
+                }
+                if (continuousActive) inScreenSpeech.stopListening()
+                inScreenTts.speak(
+                    scope = scope,
+                    text = spoken,
+                    languageCode = langCode,
+                    voiceMode = prefs.ttsVoiceMode,
+                    kokoroVoiceId = voiceId,
+                    onFinished = {
+                        if (continuousActive) {
+                            scope.launch {
+                                delay(500L)
+                                if (continuousActive) startInScreenListen()
+                            }
+                        }
+                    },
+                    onError = {
+                        if (continuousActive) {
+                            scope.launch {
+                                delay(500L)
+                                if (continuousActive) startInScreenListen()
+                            }
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -468,7 +532,7 @@ fun TasksBoardScreen(
                 )
                 ModeChip(
                     label = "Lousa",
-                    icon = Icons.Default.Draw,
+                    icon = Icons.Default.Dashboard,
                     selected = selectedMode == OverlayPanelMode.BOARD,
                     onClick = { selectedMode = OverlayPanelMode.BOARD },
                     modifier = Modifier.weight(1f),
@@ -516,6 +580,15 @@ fun TasksBoardScreen(
                                 inScreenTts.stopAll()
                                 inScreenSpeech.stopListening()
                                 voiceStatus = TaskVoiceStatus.IDLE
+                                if (continuousActive) {
+                                    scope.launch {
+                                        delay(450L)
+                                        if (continuousActive) startInScreenListen()
+                                    }
+                                }
+                            },
+                            onSubmitNow = {
+                                inScreenSpeech.submitPatientUtteranceNow()
                             },
                         )
                         OverlayPanelMode.CHAT -> TaskChatPanel(
@@ -524,21 +597,118 @@ fun TasksBoardScreen(
                             onSendMessage = { msg -> scope.launch { app.tasksRepository.processAssistantInput(msg) } },
                             onClearHistory = { app.tasksRepository.clearChatHistory() },
                         )
-                        OverlayPanelMode.BOARD -> LousaWhiteboardPanel(
-                            board = board,
-                            onAddStroke = { s -> scope.launch { app.tasksRepository.addStroke(s) } },
-                            onUndoStroke = { scope.launch { app.tasksRepository.undoLastStroke() } },
-                            onClearStrokes = { scope.launch { app.tasksRepository.clearStrokes() } },
-                            onAddStickyNote = { t -> scope.launch { app.tasksRepository.addStickyNote(t) } },
-                            onRemoveStickyNote = { id -> scope.launch { app.tasksRepository.removeStickyNote(id) } },
+                        OverlayPanelMode.BOARD -> FurnitureLousaPanel(
+                            store = app.tasksRepository.furnitureLousa,
+                            onAiGuidanceSpeak = { guidance ->
+                                if (continuousActive) {
+                                    scope.launch {
+                                        val prefs = app.preferencesStore.current()
+                                        val langCode = prefs.effectiveExplanationLanguageCode()
+                                        val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
+                                            KokoroHelpers.recommendedKokoroVoice(langCode)
+                                                ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
+                                        }
+                                        inScreenTts.speak(
+                                            scope = scope,
+                                            text = guidance,
+                                            languageCode = langCode,
+                                            voiceMode = prefs.ttsVoiceMode,
+                                            kokoroVoiceId = voiceId,
+                                        )
+                                    }
+                                }
+                            },
                         )
-                        OverlayPanelMode.TASKS -> TasksListPanel(
-                            tasks = tasks,
-                            onCreateTask = { t, n, p -> scope.launch { app.tasksRepository.createTask(t, n, p) } },
-                            onUpdateTask = { id, t, n, p -> scope.launch { app.tasksRepository.updateTask(id, t, n, p) } },
-                            onToggleCompleted = { task -> scope.launch { app.tasksRepository.toggleTaskCompleted(task) } },
-                            onDeleteTask = { id -> scope.launch { app.tasksRepository.deleteTask(id) } },
-                        )
+                        OverlayPanelMode.TASKS -> {
+                            val lousaState by app.tasksRepository.furnitureLousa.state.collectAsStateWithLifecycle()
+                            val alarmBanner by app.tasksRepository.alarmEngine.activeBanner.collectAsStateWithLifecycle()
+                            val backtimeSession by app.tasksRepository.alarmEngine.backtimeSession.collectAsStateWithLifecycle()
+                            val metaMap = remember(lousaState) { app.tasksRepository.furnitureLousa.allMetadataByTaskId() }
+                            val dailyTaskIdsSet = remember(lousaState.dailyMode.dailyTaskIds) {
+                                lousaState.dailyMode.dailyTaskIds.toSet()
+                            }
+                            TasksListPanel(
+                                tasks = tasks,
+                                onCreateTask = { t, n, p -> scope.launch { app.tasksRepository.createTask(t, n, p) } },
+                                onUpdateTask = { id, t, n, p -> scope.launch { app.tasksRepository.updateTask(id, t, n, p) } },
+                                onToggleCompleted = { task ->
+                                    if (task.isCompleted) {
+                                        app.tasksRepository.furnitureLousa.markNotCompleted(task.id)
+                                    } else {
+                                        app.tasksRepository.furnitureLousa.markCompleted(task.id)
+                                    }
+                                    app.tasksRepository.rescheduleAlarmForTask(task.id)
+                                },
+                                onDeleteTask = { id -> scope.launch { app.tasksRepository.deleteTask(id) } },
+                                taskMetadataById = metaMap,
+                                onCreateTaskRich = { payload ->
+                                    scope.launch {
+                                        val created = app.tasksRepository.createTask(
+                                            title = payload.title,
+                                            notes = payload.description,
+                                            priority = payload.priority,
+                                            dueDateIso = payload.dueDateIso,
+                                        )
+                                        app.tasksRepository.furnitureLousa.applyRichTaskDetails(
+                                            taskId = created.id,
+                                            title = created.title,
+                                            description = payload.description,
+                                            requirements = payload.requirements,
+                                            timerOnClick = payload.timerOnClick,
+                                            doubleClickCompletes = payload.doubleClickCompletes,
+                                            expiresAtDateIso = payload.expiresAtDateIso,
+                                            updateExpiresAt = true,
+                                            scheduleType = payload.scheduleType,
+                                            alarm = payload.alarm,
+                                        )
+                                        app.tasksRepository.rescheduleAlarmForTask(created.id)
+                                    }
+                                },
+                                onUpdateTaskRich = { id, payload ->
+                                    scope.launch {
+                                        app.tasksRepository.updateTask(
+                                            taskId = id,
+                                            title = payload.title,
+                                            notes = payload.description,
+                                            priority = payload.priority,
+                                            dueDateIso = payload.dueDateIso,
+                                        )
+                                        app.tasksRepository.furnitureLousa.applyRichTaskDetails(
+                                            taskId = id,
+                                            title = payload.title,
+                                            description = payload.description,
+                                            requirements = payload.requirements,
+                                            timerOnClick = payload.timerOnClick,
+                                            doubleClickCompletes = payload.doubleClickCompletes,
+                                            expiresAtDateIso = payload.expiresAtDateIso,
+                                            updateExpiresAt = true,
+                                            scheduleType = payload.scheduleType,
+                                            alarm = payload.alarm,
+                                        )
+                                        app.tasksRepository.rescheduleAlarmForTask(id)
+                                    }
+                                },
+                                onToggleRequirement = { taskId, reqId ->
+                                    app.tasksRepository.furnitureLousa.toggleRequirement(taskId, reqId)
+                                },
+                                dailyMode = lousaState.dailyMode,
+                                sermonMode = lousaState.sermonMode,
+                                dailyTaskIds = dailyTaskIdsSet,
+                                alarmBanner = alarmBanner,
+                                onSaveDailyMode = { next -> app.tasksRepository.furnitureLousa.updateDailyMode(next) },
+                                onSaveSermonMode = { next -> app.tasksRepository.furnitureLousa.updateSermonMode(next) },
+                                onTestAlarmOrSermon = { d, s -> app.tasksRepository.triggerTestAlarmOrSermon(d, s) },
+                                onDismissAlarmBanner = { app.tasksRepository.alarmEngine.dismissBanner() },
+                                backtime = lousaState.backtime,
+                                backtimeSession = backtimeSession,
+                                onSaveBacktime = { next -> app.tasksRepository.furnitureLousa.updateBacktimeSettings(next) },
+                                onTestBacktime = { cfg -> app.tasksRepository.triggerTestBacktime(cfg) },
+                                onSubmitBacktimeAnswer = { ans ->
+                                    scope.launch { app.tasksRepository.submitBacktimeAnswer(ans, emitVoice = true) }
+                                },
+                                onDismissBacktime = { app.tasksRepository.alarmEngine.dismissBacktimeSession() },
+                            )
+                        }
                     }
                 }
             }

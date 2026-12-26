@@ -131,6 +131,175 @@ fun LousaFurniturePiece(
     }
 }
 
+/**
+ * Renderiza um móvel-tarefa da nova Lousa sem desenho livre:
+ * - Quando concluída, fica levemente apagada (alpha reduzido) + selo verde V.
+ * - Quando o cronômetro está rodando, exibe o tempo ao vivo EM CIMA do móvel.
+ * - Quando parada (não iniciada e não concluída), exibe o tempo negativo parado discreto.
+ * - Quando faz parte de uma área coerente, recebe borda verde/teal destacada.
+ */
+@Composable
+fun FurnitureTaskPiece(
+    item: com.example.lousa.model.FurnitureTaskState,
+    isCoherent: Boolean,
+    isSelected: Boolean,
+    nowMs: Long,
+    modifier: Modifier = Modifier,
+) {
+    val contentAlpha = if (item.isCompleted) 0.46f else 1f
+    val borderColor = when {
+        isSelected && item.isRevealed -> SelectedTeal
+        item.isTimerRunning && item.isRevealed -> Color(0xFF22C55E)
+        isCoherent && item.isRevealed -> CoherentMint
+        item.isRevealed && !item.isCompleted -> PendingAmber.copy(alpha = 0.65f)
+        else -> Color.Transparent
+    }
+    val elevation = if (item.isRevealed) {
+        when {
+            isSelected -> 16.dp
+            item.isCompleted -> 2.dp
+            else -> 7.dp
+        }
+    } else {
+        0.dp
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier,
+    ) {
+        // Cronômetro ativo em cima do móvel (ou selo negativo quando parado)
+        if (item.isRevealed) {
+            if (item.isTimerRunning) {
+                val elapsed = item.currentElapsedMs(nowMs)
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 2.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xE6065F46))
+                        .border(1.dp, Color(0xFF34D399), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = com.example.lousa.model.formatLousaDuration(elapsed),
+                        color = Color(0xFFECFDF5),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            } else if (!item.isCompleted) {
+                val idleMs = item.idleDurationMs(nowMs)
+                if (idleMs >= 1_000L) {
+                    Box(
+                        modifier = Modifier
+                            .padding(bottom = 2.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xD9450A0A))
+                            .border(1.dp, Color(0xFFF87171).copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = com.example.lousa.model.formatShortNegativeIdle(idleMs),
+                            color = Color(0xFFFECACA),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Corpo visual do móvel
+        Box(
+            modifier = Modifier
+                .size(
+                    width = item.furnitureType.widthDp.dp,
+                    height = item.furnitureType.heightDp.dp,
+                )
+                .shadow(elevation, RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(12.dp))
+                .border(
+                    width = if (item.isRevealed) (if (isSelected || item.isTimerRunning) 2.2.dp else 1.5.dp) else 0.dp,
+                    color = borderColor,
+                    shape = RoundedCornerShape(12.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                when (item.furnitureType) {
+                    FurnitureType.SOFA -> drawSofa()
+                    FurnitureType.TV -> drawTvConsole()
+                    FurnitureType.TABLE -> drawTable()
+                    FurnitureType.CHAIR -> drawChair()
+                    FurnitureType.FRIDGE -> drawFridge()
+                    FurnitureType.BED -> drawBed()
+                    FurnitureType.NIGHTSTAND -> drawNightstand()
+                    FurnitureType.STOVE -> drawStove()
+                    FurnitureType.DESK -> drawDesk()
+                    FurnitureType.LAMP -> drawLamp()
+                }
+            }
+
+            // Véu sutil quando concluída para dar visual "um pouco apagado"
+            if (item.isCompleted && item.isRevealed) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x880B1120)),
+                )
+            }
+
+            // Nome da tarefa escrito no móvel
+            if (item.isRevealed || item.revealRatio > 0.2f) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xC9090D14).copy(alpha = 0.78f * contentAlpha))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = item.title,
+                        color = Color.White.copy(alpha = contentAlpha),
+                        fontSize = 9.5.sp,
+                        lineHeight = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+
+            // Check discreto no canto quando concluída
+            if (item.isCompleted && item.isRevealed) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(3.dp)
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(CoherentMint.copy(alpha = 0.9f)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Tarefa concluída",
+                        tint = Color(0xFF042F2E),
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 private fun DrawScope.drawSofa() {
     val w = size.width
     val h = size.height

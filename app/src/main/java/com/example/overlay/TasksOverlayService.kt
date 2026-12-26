@@ -37,8 +37,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.DragIndicator
-import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material3.HorizontalDivider
@@ -81,7 +81,7 @@ import com.example.data.model.TaskVoiceStatus
 import com.example.data.model.TtsVoiceMode
 import com.example.data.remote.KokoroTtsClient
 import com.example.data.speech.VoiceSpeechEngine
-import com.example.ui.components.LousaWhiteboardPanel
+import com.example.lousa.ui.FurnitureLousaPanel
 import com.example.ui.components.TaskChatPanel
 import com.example.ui.components.TaskContinuousVoicePanel
 import com.example.ui.components.TasksListPanel
@@ -162,6 +162,14 @@ class TasksOverlayService :
             _isRunning.value = true
         } else {
             stopSelf()
+        }
+
+        // Fala automaticamente avisos/sermões quando disparados pelo alarme de tempo ocioso ou data/horário
+        serviceScope.launch {
+            app.tasksRepository.alarmEngine.speechEvents.collect { spoken ->
+                _lastReply.value = spoken
+                speakAndLoop(spoken)
+            }
         }
     }
 
@@ -425,10 +433,14 @@ class TasksOverlayService :
                                             ttsClient.stopAll()
                                             speechEngine.stopListening()
                                             if (_continuousVoiceActive.value) {
-                                                scheduleNextListen(300L)
+                                                _voiceStatus.value = TaskVoiceStatus.IDLE
+                                                scheduleNextListen(450L)
                                             } else {
                                                 _voiceStatus.value = TaskVoiceStatus.IDLE
                                             }
+                                        },
+                                        onSubmitNow = {
+                                            speechEngine.submitPatientUtteranceNow()
                                         },
                                     )
                                     OverlayPanelMode.CHAT -> TaskChatPanel(
@@ -439,29 +451,115 @@ class TasksOverlayService :
                                         },
                                         onClearHistory = { app.tasksRepository.clearChatHistory() },
                                     )
-                                    OverlayPanelMode.BOARD -> LousaWhiteboardPanel(
-                                        board = board,
-                                        onAddStroke = { s -> serviceScope.launch { app.tasksRepository.addStroke(s) } },
-                                        onUndoStroke = { serviceScope.launch { app.tasksRepository.undoLastStroke() } },
-                                        onClearStrokes = { serviceScope.launch { app.tasksRepository.clearStrokes() } },
-                                        onAddStickyNote = { t -> serviceScope.launch { app.tasksRepository.addStickyNote(t) } },
-                                        onRemoveStickyNote = { id -> serviceScope.launch { app.tasksRepository.removeStickyNote(id) } },
-                                    )
-                                    OverlayPanelMode.TASKS -> TasksListPanel(
-                                        tasks = tasks,
-                                        onCreateTask = { t, n, p ->
-                                            serviceScope.launch { app.tasksRepository.createTask(t, n, p) }
-                                        },
-                                        onUpdateTask = { id, t, n, p ->
-                                            serviceScope.launch { app.tasksRepository.updateTask(id, t, n, p) }
-                                        },
-                                        onToggleCompleted = { task ->
-                                            serviceScope.launch { app.tasksRepository.toggleTaskCompleted(task) }
-                                        },
-                                        onDeleteTask = { id ->
-                                            serviceScope.launch { app.tasksRepository.deleteTask(id) }
+                                    OverlayPanelMode.BOARD -> FurnitureLousaPanel(
+                                        store = app.tasksRepository.furnitureLousa,
+                                        onAiGuidanceSpeak = { guidance ->
+                                            serviceScope.launch {
+                                                if (_continuousVoiceActive.value) {
+                                                    _lastReply.value = guidance
+                                                    speakAndLoop(guidance)
+                                                }
+                                            }
                                         },
                                     )
+                                    OverlayPanelMode.TASKS -> {
+                                        val lousaState by app.tasksRepository.furnitureLousa.state.collectAsStateWithLifecycle()
+                                        val alarmBanner by app.tasksRepository.alarmEngine.activeBanner.collectAsStateWithLifecycle()
+                                        val backtimeSession by app.tasksRepository.alarmEngine.backtimeSession.collectAsStateWithLifecycle()
+                                        val metaMap = androidx.compose.runtime.remember(lousaState) {
+                                            app.tasksRepository.furnitureLousa.allMetadataByTaskId()
+                                        }
+                                        val dailyTaskIdsSet = androidx.compose.runtime.remember(lousaState.dailyMode.dailyTaskIds) {
+                                            lousaState.dailyMode.dailyTaskIds.toSet()
+                                        }
+                                        TasksListPanel(
+                                            tasks = tasks,
+                                            onCreateTask = { t, n, p ->
+                                                serviceScope.launch { app.tasksRepository.createTask(t, n, p) }
+                                            },
+                                            onUpdateTask = { id, t, n, p ->
+                                                serviceScope.launch { app.tasksRepository.updateTask(id, t, n, p) }
+                                            },
+                                            onToggleCompleted = { task ->
+                                                if (task.isCompleted) {
+                                                    app.tasksRepository.furnitureLousa.markNotCompleted(task.id)
+                                                } else {
+                                                    app.tasksRepository.furnitureLousa.markCompleted(task.id)
+                                                }
+                                                app.tasksRepository.rescheduleAlarmForTask(task.id)
+                                            },
+                                            onDeleteTask = { id ->
+                                                serviceScope.launch { app.tasksRepository.deleteTask(id) }
+                                            },
+                                            taskMetadataById = metaMap,
+                                            onCreateTaskRich = { payload ->
+                                                serviceScope.launch {
+                                                    val created = app.tasksRepository.createTask(
+                                                        title = payload.title,
+                                                        notes = payload.description,
+                                                        priority = payload.priority,
+                                                        dueDateIso = payload.dueDateIso,
+                                                    )
+                                                    app.tasksRepository.furnitureLousa.applyRichTaskDetails(
+                                                        taskId = created.id,
+                                                        title = created.title,
+                                                        description = payload.description,
+                                                        requirements = payload.requirements,
+                                                        timerOnClick = payload.timerOnClick,
+                                                        doubleClickCompletes = payload.doubleClickCompletes,
+                                                        expiresAtDateIso = payload.expiresAtDateIso,
+                                                        updateExpiresAt = true,
+                                                        scheduleType = payload.scheduleType,
+                                                        alarm = payload.alarm,
+                                                    )
+                                                    app.tasksRepository.rescheduleAlarmForTask(created.id)
+                                                }
+                                            },
+                                            onUpdateTaskRich = { id, payload ->
+                                                serviceScope.launch {
+                                                    app.tasksRepository.updateTask(
+                                                        taskId = id,
+                                                        title = payload.title,
+                                                        notes = payload.description,
+                                                        priority = payload.priority,
+                                                        dueDateIso = payload.dueDateIso,
+                                                    )
+                                                    app.tasksRepository.furnitureLousa.applyRichTaskDetails(
+                                                        taskId = id,
+                                                        title = payload.title,
+                                                        description = payload.description,
+                                                        requirements = payload.requirements,
+                                                        timerOnClick = payload.timerOnClick,
+                                                        doubleClickCompletes = payload.doubleClickCompletes,
+                                                        expiresAtDateIso = payload.expiresAtDateIso,
+                                                        updateExpiresAt = true,
+                                                        scheduleType = payload.scheduleType,
+                                                        alarm = payload.alarm,
+                                                    )
+                                                    app.tasksRepository.rescheduleAlarmForTask(id)
+                                                }
+                                            },
+                                            onToggleRequirement = { taskId, reqId ->
+                                                app.tasksRepository.furnitureLousa.toggleRequirement(taskId, reqId)
+                                            },
+                                            dailyMode = lousaState.dailyMode,
+                                            sermonMode = lousaState.sermonMode,
+                                            dailyTaskIds = dailyTaskIdsSet,
+                                            alarmBanner = alarmBanner,
+                                            onSaveDailyMode = { next -> app.tasksRepository.furnitureLousa.updateDailyMode(next) },
+                                            onSaveSermonMode = { next -> app.tasksRepository.furnitureLousa.updateSermonMode(next) },
+                                            onTestAlarmOrSermon = { d, s -> app.tasksRepository.triggerTestAlarmOrSermon(d, s) },
+                                            onDismissAlarmBanner = { app.tasksRepository.alarmEngine.dismissBanner() },
+                                            backtime = lousaState.backtime,
+                                            backtimeSession = backtimeSession,
+                                            onSaveBacktime = { next -> app.tasksRepository.furnitureLousa.updateBacktimeSettings(next) },
+                                            onTestBacktime = { cfg -> app.tasksRepository.triggerTestBacktime(cfg) },
+                                            onSubmitBacktimeAnswer = { ans ->
+                                                serviceScope.launch { app.tasksRepository.submitBacktimeAnswer(ans, emitVoice = true) }
+                                            },
+                                            onDismissBacktime = { app.tasksRepository.alarmEngine.dismissBacktimeSession() },
+                                        )
+                                    }
                                     null -> Unit
                                 }
                             }
@@ -526,21 +624,33 @@ class TasksOverlayService :
 
     private fun listenNextTurn() {
         if (!_continuousVoiceActive.value) return
+        // Never interrupt AI thinking/speaking or pick up speaker echo.
+        if (_voiceStatus.value == TaskVoiceStatus.SPEAKING || _voiceStatus.value == TaskVoiceStatus.THINKING) {
+            return
+        }
         _voiceStatus.value = TaskVoiceStatus.LISTENING
         _partialTranscript.value = ""
         serviceScope.launch {
+            if (!_continuousVoiceActive.value ||
+                _voiceStatus.value == TaskVoiceStatus.SPEAKING ||
+                _voiceStatus.value == TaskVoiceStatus.THINKING
+            ) {
+                return@launch
+            }
             val prefs = app.preferencesStore.current()
             val langTag = normalizeSpeechLang(prefs.effectiveExplanationLanguageCode())
             speechEngine.startListening(
                 bcp47 = langTag,
                 autoSubmitOnSilence = true,
-                silenceMs = 1200L,
+                silenceMs = 2800L,
+                patientUtteranceMode = true,
                 onPartial = { p -> _partialTranscript.value = p },
                 onFinal = { finalText ->
                     _partialTranscript.value = ""
                     if (finalText.isNotBlank() && _continuousVoiceActive.value) {
                         handleVoiceUtterance(finalText)
-                    } else {
+                    } else if (_continuousVoiceActive.value) {
+                        _voiceStatus.value = TaskVoiceStatus.IDLE
                         scheduleNextListen(600L)
                     }
                 },
@@ -550,12 +660,23 @@ class TasksOverlayService :
                     if (fatal) {
                         stopContinuousVoice()
                     } else {
+                        _voiceStatus.value = TaskVoiceStatus.IDLE
                         scheduleNextListen(1100L)
                     }
                 },
                 onEnd = { hadPartial ->
-                    if (!hadPartial && _continuousVoiceActive.value) {
-                        scheduleNextListen(550L)
+                    if (_continuousVoiceActive.value &&
+                        _voiceStatus.value != TaskVoiceStatus.THINKING &&
+                        _voiceStatus.value != TaskVoiceStatus.SPEAKING
+                    ) {
+                        val buffered = _partialTranscript.value.trim()
+                        _partialTranscript.value = ""
+                        if (hadPartial && buffered.isNotBlank()) {
+                            handleVoiceUtterance(buffered)
+                        } else {
+                            _voiceStatus.value = TaskVoiceStatus.IDLE
+                            scheduleNextListen(550L)
+                        }
                     }
                 },
             )
@@ -563,6 +684,7 @@ class TasksOverlayService :
     }
 
     private fun handleVoiceUtterance(text: String) {
+        speechEngine.stopListening()
         _lastUserText.value = text
         _voiceStatus.value = TaskVoiceStatus.THINKING
         _voiceError.value = null
@@ -579,6 +701,7 @@ class TasksOverlayService :
     }
 
     private suspend fun speakAndLoop(text: String) {
+        speechEngine.stopListening()
         val prefs = app.preferencesStore.current()
         val langCode = prefs.effectiveExplanationLanguageCode()
         val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
@@ -592,7 +715,10 @@ class TasksOverlayService :
             voiceMode = prefs.ttsVoiceMode,
             kokoroVoiceId = voiceId,
             onStarted = { _voiceStatus.value = TaskVoiceStatus.SPEAKING },
-            onFinished = { scheduleNextListen(350L) },
+            onFinished = {
+                _voiceStatus.value = TaskVoiceStatus.IDLE
+                scheduleNextListen(550L)
+            },
             onError = {
                 // Fall back to system TTS silently once so hands-free loop never breaks
                 if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && _continuousVoiceActive.value) {
@@ -602,11 +728,18 @@ class TasksOverlayService :
                         languageCode = normalizeSpeechLang(langCode),
                         voiceMode = TtsVoiceMode.SYSTEM,
                         kokoroVoiceId = null,
-                        onFinished = { scheduleNextListen(350L) },
-                        onError = { scheduleNextListen(550L) },
+                        onFinished = {
+                            _voiceStatus.value = TaskVoiceStatus.IDLE
+                            scheduleNextListen(550L)
+                        },
+                        onError = {
+                            _voiceStatus.value = TaskVoiceStatus.IDLE
+                            scheduleNextListen(650L)
+                        },
                     )
                 } else {
-                    scheduleNextListen(550L)
+                    _voiceStatus.value = TaskVoiceStatus.IDLE
+                    scheduleNextListen(650L)
                 }
             },
         )
@@ -818,7 +951,7 @@ private fun OverlayDockBar(
                 testTag = "overlay_dock_chat",
             )
             DockIconButton(
-                icon = Icons.Default.Draw,
+                icon = Icons.Default.Dashboard,
                 description = "Lousa",
                 selected = activeMode == OverlayPanelMode.BOARD,
                 highlightColor = ChispaSpark,

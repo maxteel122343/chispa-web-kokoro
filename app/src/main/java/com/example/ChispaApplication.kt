@@ -37,6 +37,7 @@ class ChispaApplication : Application() {
         supabaseClient = SupabaseRestClient()
         speechEngine = VoiceSpeechEngine(this)
         tasksRepository = com.example.data.repository.TasksRepository(
+            context = this,
             db = database,
             preferencesStore = preferencesStore,
             apiClient = apiClient,

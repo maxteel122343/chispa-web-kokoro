@@ -50,6 +50,10 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Floating voice assistant, whiteboard, and task manager overlay activated by the user." />
         </service>
+
+        <receiver
+            android:name=".lousa.data.TaskAlarmReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

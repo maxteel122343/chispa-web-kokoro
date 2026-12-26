@@ -1257,6 +1257,9 @@ class ChispaApiClient(
         currentTasks: List<com.example.data.local.TaskItemEntity>,
         history: List<ChatHistoryTurn> = emptyList(),
         responseLanguageName: String = "Português (BR)",
+        taskMetadata: Map<String, com.example.lousa.model.FurnitureTaskState> = emptyMap(),
+        dailyMode: com.example.lousa.model.DailyModeSettings? = null,
+        sermonMode: com.example.lousa.model.SermonModeSettings? = null,
     ): com.example.data.model.TaskAssistantResult = withContext(Dispatchers.IO) {
         val cleanInput = userText.trim()
         if (cleanInput.isEmpty()) {
@@ -1267,44 +1270,86 @@ class ChispaApiClient(
             )
         }
 
+        val nowMs = System.currentTimeMillis()
         val tasksBlock = if (currentTasks.isEmpty()) {
             "(Nenhuma tarefa salva ainda.)"
         } else {
             currentTasks.take(40).joinToString("\n") { t ->
+                val meta = taskMetadata[t.id]
                 val status = if (t.isCompleted) "CONCLUIDA" else "PENDENTE"
-                "- id=${t.id} | status=$status | prioridade=${t.priority} | titulo=\"${t.title}\"" +
-                    (if (t.notes.isNotBlank()) " | nota=\"${t.notes.take(80)}\"" else "")
+                val runState = when {
+                    meta?.isTimerRunning == true -> "RODANDO(${com.example.lousa.model.formatLousaDuration(meta.currentElapsedMs(nowMs))})"
+                    t.isCompleted -> "PARADA"
+                    meta != null -> "PARADA(negativo=${com.example.lousa.model.formatNegativeIdleBadge(meta.idleDurationMs(nowMs), meta.negativeProportionalRatio(nowMs))})"
+                    else -> "PARADA"
+                }
+                val reqs = meta?.requirements?.takeIf { it.isNotEmpty() }
+                    ?.joinToString("; ") { r -> (if (r.isChecked) "[x] " else "[ ] ") + r.text }
+                    ?: "nenhum"
+                val desc = meta?.description?.takeIf { it.isNotBlank() } ?: t.notes
+                val avg = meta?.averageDurationMs?.let { com.example.lousa.model.formatLousaDuration(it) } ?: "-"
+                val best = meta?.bestDurationMs?.let { com.example.lousa.model.formatLousaDuration(it) } ?: "-"
+                val count = meta?.completionCount ?: 0
+                val sched = meta?.scheduleType?.name ?: "RELATIVE"
+                val expires = meta?.expiresAtDateIso ?: t.dueDateIso ?: "-"
+                val alarmSummary = meta?.alarm?.let { a ->
+                    val p = mutableListOf<String>()
+                    if (a.dateTimeEnabled) p.add("data=${a.scheduledTimeText.ifBlank { "ON" }}")
+                    if (a.idleEnabled) p.add("ocioso=${a.idleThresholdMinutes}m")
+                    if (p.isEmpty()) "off" else p.joinToString(",")
+                } ?: "off"
+                "- id=${t.id} | status=$status | timer=$runState | prioridade=${t.priority} | agendamento=$sched | expira=$expires | alarme=$alarmSummary | titulo=\"${t.title}\"" +
+                    (if (t.dueDateIso != null) " | data=${t.dueDateIso}" else "") +
+                    (if (desc.isNotBlank()) " | desc=\"${desc.take(100)}\"" else "") +
+                    " | requisitos=[$reqs] | conclusoes=${count}x | media=$avg | recorde=$best"
             }
         }
 
+        val dailySummary = dailyMode?.let { d ->
+            "Modo Diário: enabled=${d.enabled}, tasksPerDay=${d.tasksPerDay}, allowFixedOnOtherDays=${d.allowFixedOnOtherDays}, idleAlarmEnabled=${d.idleAlarmEnabled}, idleAlarmMinutes=${d.idleAlarmMinutes}, canais=(som=${d.idlePlaySound}, voz=${d.idleVoiceAi}, notif=${d.idleNotifyPhone})"
+        } ?: "Modo Diário: indisponível"
+        val sermonSummary = sermonMode?.let { s ->
+            "Modo Sermão: enabled=${s.enabled}, checkSchedule=${s.checkSchedule}, checkOnePending=${s.checkOnePending}, listTop5Pending=${s.listTop5Pending}, giveSermon=${s.giveSermon}"
+        } ?: "Modo Sermão: indisponível"
+
         val systemPrompt = listOf(
             "You are Chispa, a friendly, sharp, natural voice & chat AI companion.",
-            "The user can talk to you FREELY about ANY topic (life, news, ideas, studies, humor, advice, questions, feelings, everyday chat) AND can also ask you to manage their tasks or whiteboard notes.",
-            "Always reply naturally, directly, and conversationally in $responseLanguageName so it sounds great spoken aloud (1-3 clear sentences, NO markdown, NO asterisks, NO emojis). Never answer with a generic menu of what you can do unless the user asks what you can do.",
-            "Current user tasks (only reference or modify them when relevant to what the user said):",
+            "The user can talk to you FREELY about ANY topic AND can manage their tasks, Lousa board, Daily Mode, Alarms, and Sermon Mode.",
+            "Always reply naturally, directly, and conversationally in $responseLanguageName so it sounds great spoken aloud (1-4 clear sentences, NO markdown, NO asterisks, NO emojis). Never answer with a generic menu unless asked.",
+            "Current settings:",
+            dailySummary,
+            sermonSummary,
+            "Current user tasks with FULL metadata:",
             tasksBlock,
             "When possible, output ONLY a valid JSON object (no code fences, no extra prose) with this exact schema:",
-            "{\"reply\":\"natural conversational reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|list|add_note|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"noteText\":null}]}",
-            "Rules:",
-            "- If the user is just chatting, asking a question, or discussing any topic unrelated to tasks, answer freely and naturally in 'reply' with \"actions\": [].",
-            "- For 'create': set title (clean, short). Optional notes, priority (LOW/MEDIUM/HIGH), dueDateIso (YYYY-MM-DD).",
-            "- For 'complete', 'uncomplete', 'delete', 'update': match taskId from the list above whenever possible; also fill title as backup.",
-            "- For 'update': set newTitle and/or notes and/or priority.",
-            "- For 'list': return empty or list action and read the matching tasks concisely in reply.",
-            "- For 'add_note': put the concise note text in noteText to pin it onto the Lousa whiteboard.",
-            "- You can return multiple actions in one turn if the user asks for several things.",
+            "{\"reply\":\"natural conversational reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"expiresAtDateIso\":null,\"scheduleType\":\"fixed|relative\",\"noteText\":null,\"enabled\":null,\"count\":null,\"allowFixedOnOtherDays\":null,\"alarmTime\":null,\"alarmDate\":null,\"idleMinutes\":null,\"playSound\":null,\"voiceAi\":null,\"notifyPhone\":null,\"checkSchedule\":null,\"checkOnePending\":null,\"listTop5Pending\":null,\"giveSermon\":null}]}",
+            "IMPORTANT CREATION & MULTI-TURN RULES:",
+            "- SIMPLE MODE ('modo simples' or quick simple request like 'cria tarefa X'): immediately emit action 'create' with mode='simple', clean title, optional priority/dueDateIso/expiresAtDateIso/scheduleType.",
+            "- COMPLETE MODE ('modo completo'): a task needs title + description + requirements (list of concrete steps/rules) + optional dueDateIso/expiresAtDateIso/scheduleType/priority.",
+            "  * If the user asks to create in 'modo completo' WITHOUT providing description/requirements yet, DO NOT create prematurely — ask briefly for description and requirements (and mention they can say 'preenche automaticamente' if they prefer). Return actions: [].",
+            "  * If the user says 'preenche automaticamente', 'completa pra mim', 'escolhe você', or provides the details, emit action 'create' with mode='complete', a clear description, and 2-4 practical requirements in the 'requirements' array!",
+            "- DAILY MODE / ALARMS / SERMON COMMANDS:",
+            "  * 'daily_mode': activate/deactivate Daily Mode (enabled=true/false, optional count, allowFixedOnOtherDays, idleMinutes, playSound, voiceAi, notifyPhone).",
+            "  * 'set_daily_count': change tasks per day (count=1..20).",
+            "  * 'configure_alarm': configure date/time or idle alarm. Omit taskId/title to configure the Daily Mode idle alarm; include taskId/title to configure a specific task's alarm (enabled, alarmDate YYYY-MM-DD, alarmTime HH:mm, idleMinutes, playSound, voiceAi, notifyPhone).",
+            "  * 'configure_sermon': toggle Sermon Mode or its options (enabled, checkSchedule, checkOnePending, listTop5Pending, giveSermon).",
+            "- MID-FLOW CONSULTATION: If the user is in the middle of creating a task and asks about another task, ANSWER with exact details (status, description, requirements, completion count, average time, best time/record, negative idle timer, expiration date, scheduleType, alarm) AND remind them we can continue creating the new task whenever ready.",
+            "- For 'complete', 'uncomplete', 'delete', 'update', 'start', 'stop', 'reset', 'inspect': match taskId from the list above whenever possible; also fill title as backup.",
+            "- For 'start': starts the task timer on the Lousa and guides the user through its requirements, asking if each requirement is already done.",
+            "- If the user is just chatting about any non-task topic, answer freely and naturally in 'reply' with \"actions\": [].",
+            "- You can return multiple actions in one turn if asked for several things.",
         ).joinToString("\n")
 
         val messages = buildList {
             add(ChatHistoryTurn("system", systemPrompt))
-            history.takeLast(10).forEach { add(ChatHistoryTurn(it.role, it.content.take(360))) }
+            history.takeLast(14).forEach { add(ChatHistoryTurn(it.role, it.content.take(420))) }
             add(ChatHistoryTurn("user", cleanInput))
         }
 
         val raw = callQwen(
             messages = messages,
-            temperature = 0.65,
-            maxTokens = 600,
+            temperature = 0.62,
+            maxTokens = 750,
         )
 
         if (!raw.isNullOrBlank()) {
@@ -1354,7 +1399,7 @@ class ChispaApiClient(
             }
         }
 
-        buildLocalTaskFallback(cleanInput, currentTasks)
+        buildLocalTaskFallback(cleanInput, currentTasks, taskMetadata)
     }
 
     private fun parseTaskAssistantResponse(raw: String): com.example.data.model.TaskAssistantResult? {
@@ -1376,15 +1421,36 @@ class ChispaApiClient(
                 val ao = elem as? JsonObject ?: return@mapNotNull null
                 val type = ao["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
                 if (type.isEmpty() || type == "none") return@mapNotNull null
+                val reqsList = (ao["requirements"] as? JsonArray)?.mapNotNull { elem ->
+                    elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                }
                 com.example.data.model.TaskAssistantAction(
                     type = type,
                     taskId = ao["taskId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
                     title = ao["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
                     newTitle = ao["newTitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
                     notes = ao["notes"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    description = ao["description"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    requirements = reqsList,
+                    mode = ao["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" },
                     priority = ao["priority"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
                     dueDateIso = ao["dueDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    expiresAtDateIso = ao["expiresAtDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    scheduleType = ao["scheduleType"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" },
                     noteText = ao["noteText"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    enabled = ao["enabled"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    count = ao["count"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+                    allowFixedOnOtherDays = ao["allowFixedOnOtherDays"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    alarmTime = ao["alarmTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    alarmDate = ao["alarmDate"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    idleMinutes = ao["idleMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+                    playSound = ao["playSound"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    voiceAi = ao["voiceAi"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    notifyPhone = ao["notifyPhone"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    checkSchedule = ao["checkSchedule"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    checkOnePending = ao["checkOnePending"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    listTop5Pending = ao["listTop5Pending"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    giveSermon = ao["giveSermon"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
                 )
             }.orEmpty()
             if (reply.isEmpty() && actions.isEmpty()) return@runCatching null
@@ -1418,13 +1484,117 @@ class ChispaApiClient(
     private fun buildLocalTaskFallback(
         input: String,
         tasks: List<com.example.data.local.TaskItemEntity>,
+        taskMetadata: Map<String, com.example.lousa.model.FurnitureTaskState> = emptyMap(),
     ): com.example.data.model.TaskAssistantResult {
         val lower = input.lowercase().trim()
+
+        // --- Fallback local para Modo Diário, quantidade/dia, Alarmes e Modo Sermão ---
+        val numMatch = Regex("""(\d+)""").find(lower)
+        val parsedNum = numMatch?.groupValues?.get(1)?.toIntOrNull()
+        val wantsOff = lower.contains("desativ") || lower.contains("deslig") || lower.contains("off") || lower.contains("parar")
+        val wantsOn = lower.contains("ativ") || lower.contains("lig") || lower.contains("on") || lower.contains("habilit")
+
+        if (lower.contains("modo diário") || lower.contains("modo diario")) {
+            val enabled = when {
+                wantsOff -> false
+                wantsOn -> true
+                else -> null
+            }
+            val count = if (lower.contains("por dia") || lower.contains("diária") || lower.contains("diaria")) {
+                parsedNum?.coerceIn(1, 20)
+            } else {
+                null
+            }
+            if (enabled != null || count != null) {
+                val msg = buildString {
+                    append("Modo Diário ")
+                    if (enabled == true) append("ativado") else if (enabled == false) append("desativado") else append("atualizado")
+                    if (count != null) append(" com $count tarefa(s) por dia")
+                    append(".")
+                }
+                return com.example.data.model.TaskAssistantResult(
+                    reply = msg,
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(
+                            type = "daily_mode",
+                            enabled = enabled,
+                            count = count,
+                        ),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
+
+        if ((lower.contains("por dia") || lower.contains("tasks por dia") || lower.contains("tarefas por dia")) && parsedNum != null) {
+            val c = parsedNum.coerceIn(1, 20)
+            return com.example.data.model.TaskAssistantResult(
+                reply = "Pronto, ajustei o Modo Diário para $c tarefa(s) por dia.",
+                actions = listOf(com.example.data.model.TaskAssistantAction(type = "set_daily_count", count = c)),
+                usedFallback = true,
+            )
+        }
+
+        if (lower.contains("modo sermão") || lower.contains("modo sermao") || lower.contains("dar sermão") || lower.contains("dar sermao")) {
+            val isGiveSermonOnly = (lower.contains("dar sermão") || lower.contains("dar sermao")) &&
+                !lower.contains("modo sermão") && !lower.contains("modo sermao")
+            val enabledFlag = when {
+                wantsOff -> false
+                wantsOn -> true
+                else -> true
+            }
+            return com.example.data.model.TaskAssistantResult(
+                reply = if (isGiveSermonOnly) {
+                    if (enabledFlag) "Toggle Dar sermão ativado." else "Toggle Dar sermão desativado."
+                } else {
+                    if (enabledFlag) "Modo Sermão ativado para o alarme ocioso." else "Modo Sermão desativado."
+                },
+                actions = listOf(
+                    com.example.data.model.TaskAssistantAction(
+                        type = "configure_sermon",
+                        enabled = if (isGiveSermonOnly) true else enabledFlag,
+                        giveSermon = if (isGiveSermonOnly || lower.contains("dar sermão") || lower.contains("dar sermao")) enabledFlag else null,
+                    ),
+                ),
+                usedFallback = true,
+            )
+        }
+
+        if (lower.contains("alarme") && (lower.contains("ocioso") || lower.contains("minuto") || lower.contains("hora") || wantsOff || wantsOn)) {
+            val mins = when {
+                lower.contains("hora") && parsedNum != null -> (parsedNum * 60).coerceIn(1, 720)
+                parsedNum != null -> parsedNum.coerceIn(1, 720)
+                else -> null
+            }
+            val enabledFlag = if (wantsOff) false else true
+            return com.example.data.model.TaskAssistantResult(
+                reply = if (!enabledFlag) {
+                    "Alarme de tempo ocioso desativado."
+                } else if (mins != null) {
+                    "Alarme de tempo ocioso configurado para $mins minutos."
+                } else {
+                    "Alarme de tempo ocioso ativado."
+                },
+                actions = listOf(
+                    com.example.data.model.TaskAssistantAction(
+                        type = "configure_alarm",
+                        enabled = enabledFlag,
+                        idleMinutes = mins,
+                    ),
+                ),
+                usedFallback = true,
+            )
+        }
+
         val addPrefixes = listOf(
             "cria uma tarefa ", "criar tarefa ", "adiciona uma tarefa ", "adicionar tarefa ",
             "adicionar ", "cria ", "criar ", "nova tarefa ", "add task ", "create task ",
             "lembrete ", "lembrar de ", "anota ", "anotar ",
         )
+        val startPrefixes = listOf("inicia ", "iniciar ", "começa ", "comeca ", "comecar ", "começar ", "start ")
+        val stopPrefixes = listOf("para ", "parar ", "pausa ", "pausar ", "stop ")
+        val resetPrefixes = listOf("reinicia ", "reiniciar ", "reseta ", "resetar ", "reset ")
+        val inspectPrefixes = listOf("consulta ", "consultar ", "detalhes ", "como está ", "como esta ", "info ")
         val notePrefixes = listOf(
             "lousa ", "na lousa ", "escreve na lousa ", "nota na lousa ", "post-it ",
         )
@@ -1436,6 +1606,76 @@ class ChispaApiClient(
             "apaga ", "apagar ", "exclui ", "excluir ", "remove ", "remover ", "deleta ", "deletar ",
             "delete ", "remove task ",
         )
+
+        startPrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val query = input.substring(prefix.length)
+                .replace(Regex("^(a |o )?(tarefa|task)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val match = tasks.firstOrNull { it.title.contains(query, ignoreCase = true) }
+            if (match != null) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Iniciando \"${match.title}\" agora.",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "start", taskId = match.id, title = match.title),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
+
+        stopPrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val query = input.substring(prefix.length)
+                .replace(Regex("^(a |o )?(tarefa|task)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val match = tasks.firstOrNull { it.title.contains(query, ignoreCase = true) }
+            if (match != null) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Pausei a tarefa \"${match.title}\".",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "stop", taskId = match.id, title = match.title),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
+
+        resetPrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val query = input.substring(prefix.length)
+                .replace(Regex("^(a |o )?(tarefa|task)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val match = tasks.firstOrNull { it.title.contains(query, ignoreCase = true) }
+            if (match != null) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Reiniciei a tarefa \"${match.title}\".",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "reset", taskId = match.id, title = match.title),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
+
+        inspectPrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val query = input.substring(prefix.length)
+                .replace(Regex("^(a |o |da |do )?(tarefa|task)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val match = tasks.firstOrNull { it.title.contains(query, ignoreCase = true) }
+            if (match != null) {
+                val meta = taskMetadata[match.id]
+                val status = if (match.isCompleted) "concluída" else "pendente"
+                val count = meta?.completionCount ?: 0
+                val avg = meta?.averageDurationMs?.let { com.example.lousa.model.formatLousaDuration(it) } ?: "sem registro"
+                val best = meta?.bestDurationMs?.let { com.example.lousa.model.formatLousaDuration(it) } ?: "sem registro"
+                val reqCount = meta?.requirements?.size ?: 0
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "\"${match.title}\" está $status, concluída $count vez(es), tempo médio $avg, recorde $best e $reqCount requisito(s).",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "inspect", taskId = match.id, title = match.title),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
 
         notePrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
             val content = input.substring(prefix.length).trim().trim(':', '-', ' ')
@@ -1545,5 +1785,173 @@ class ChispaApiClient(
             actions = emptyList(),
             usedFallback = true,
         )
+    }
+
+    /**
+     * Quando o usuário inicia uma tarefa na Lousa, a IA orienta sobre os requisitos
+     * e pergunta se cada requisito já foi cumprido.
+     */
+    suspend fun requestTaskStartGuidance(
+        title: String,
+        description: String,
+        requirements: List<String>,
+        responseLanguageName: String = "Português (BR)",
+    ): String = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim().ifEmpty { "Tarefa" }
+        val cleanDesc = description.trim()
+        val cleanReqs = requirements.map { it.trim() }.filter { it.isNotEmpty() }
+
+        val reqBlock = if (cleanReqs.isEmpty()) {
+            "(Nenhum requisito específico cadastrado ainda.)"
+        } else {
+            cleanReqs.mapIndexed { idx, r -> "${idx + 1}. $r" }.joinToString("\n")
+        }
+
+        val systemPrompt = listOf(
+            "You are Chispa, a supportive and practical task coach speaking in $responseLanguageName.",
+            "The user just started the task below on their Lousa board.",
+            "Briefly guide them on how to tackle it and EXPLICITLY ask whether they have already fulfilled each listed requirement so they can check it off.",
+            "If no requirements are listed, suggest 2 quick practical first steps and ask if they are ready to start.",
+            "Keep it concise, natural, and warm (2-4 short sentences). NO markdown, NO asterisks, NO bullet symbols, NO emojis.",
+        ).joinToString("\n")
+
+        val userPrompt = buildString {
+            append("Tarefa iniciada: ").append(cleanTitle).append('\n')
+            if (cleanDesc.isNotEmpty()) append("Descrição: ").append(cleanDesc).append('\n')
+            append("Requisitos:\n").append(reqBlock)
+        }
+
+        val raw = callQwen(
+            messages = listOf(
+                ChatHistoryTurn("system", systemPrompt),
+                ChatHistoryTurn("user", userPrompt),
+            ),
+            temperature = 0.6,
+            maxTokens = 280,
+        )
+        if (!raw.isNullOrBlank()) {
+            val cleaned = stripMarkdownForSpeech(raw).trim()
+            if (cleaned.isNotEmpty()) return@withContext cleaned
+        }
+
+        // Fallback local direto e útil listando os requisitos reais da tarefa
+        if (cleanReqs.isEmpty()) {
+            if (cleanDesc.isNotEmpty()) {
+                "Tarefa \"$cleanTitle\" iniciada. Lembrete: $cleanDesc. Pronto para dar o primeiro passo?"
+            } else {
+                "Tarefa \"$cleanTitle\" iniciada. Adicione regras ou requisitos em Config se quiser um checklist guiado. Pronto para começar?"
+            }
+        } else {
+            val questions = cleanReqs.joinToString(" ") { req ->
+                "Você já cumpriu: $req?"
+            }
+            "Tarefa \"$cleanTitle\" iniciada! Vamos checar seus requisitos: $questions Marque cada item conforme concluir."
+        }
+    }
+
+    /**
+     * Gera o sermão motivacional realista do Modo Sermão explicando a importância
+     * da tarefa e as consequências de deixá-la parada.
+     */
+    suspend fun requestTaskSermonMessage(
+        taskTitle: String,
+        taskDescription: String,
+        idleMinutes: Long,
+        agendaSummary: String,
+        responseLanguageName: String = "Português (BR)",
+    ): String = withContext(Dispatchers.IO) {
+        val cleanTitle = taskTitle.trim().ifEmpty { "sua tarefa prioritária" }
+        val systemPrompt = listOf(
+            "You are Chispa in 'Modo Sermão', a firm, caring, no-excuses accountability coach speaking in $responseLanguageName.",
+            "Give a short, punchy, realistic sermon (2-4 spoken sentences) explaining:",
+            "1) Why the task \"$cleanTitle\" matters right now.",
+            "2) What practical consequences happen if the user keeps procrastinating after $idleMinutes minutes idle.",
+            "3) End with a direct call to action to start immediately.",
+            "NO markdown, NO asterisks, NO bullet points, NO emojis. Sound direct and human when spoken aloud.",
+        ).joinToString("\n")
+        val userPrompt = buildString {
+            append("Tarefa: ").append(cleanTitle).append('\n')
+            if (taskDescription.isNotBlank()) append("Detalhes: ").append(taskDescription).append('\n')
+            append("Tempo parada: ").append(idleMinutes).append(" minutos\n")
+            if (agendaSummary.isNotBlank()) append("Contexto: ").append(agendaSummary)
+        }
+        val raw = callQwen(
+            messages = listOf(
+                ChatHistoryTurn("system", systemPrompt),
+                ChatHistoryTurn("user", userPrompt),
+            ),
+            temperature = 0.72,
+            maxTokens = 240,
+        )
+        if (!raw.isNullOrBlank()) {
+            val cleaned = stripMarkdownForSpeech(raw).trim()
+            if (cleaned.isNotEmpty()) return@withContext cleaned
+        }
+        "Escuta bem: \"$cleanTitle\" está parada há $idleMinutes minutos. Essa tarefa importa para manter sua consistência e sua paz mental; se continuar adiando, o peso só aumenta e compromete o resto do seu dia. Para agora o que está te distraindo e dá o primeiro passo!"
+    }
+
+    /**
+     * Modo Backtime enxuto: recebe ESTRITAMENTE 1 dado pré-selecionado,
+     * o tom escolhido e (somente se existir <=10 min) 1 sugestão curta.
+     * Baixo consumo de tokens (maxTokens = 110) e resposta rápida.
+     */
+    suspend fun requestTaskBacktimeReply(
+        singleFact: String,
+        tone: com.example.lousa.model.BacktimeTone,
+        shortTaskTitle: String?,
+        userActivity: String,
+        responseLanguageName: String = "Português (BR)",
+    ): String = withContext(Dispatchers.IO) {
+        val toneRule = when (tone) {
+            com.example.lousa.model.BacktimeTone.DIRETO ->
+                "Tom Direto: cite o dado e a consequência de forma objetiva."
+            com.example.lousa.model.BacktimeTone.COBRANCA ->
+                "Tom Cobrança: tom firme; pode ser ríspido se o tempo parado for alto."
+            com.example.lousa.model.BacktimeTone.RECUPERACAO_MEMORIA ->
+                "Tom Recuperação de memória: cite o dado claramente para o usuário lembrar do que está fora do eixo."
+            com.example.lousa.model.BacktimeTone.MANUTENCAO ->
+                "Tom Manutenção: se estiver indo bem, lembre de não perder o pique, de forma curta."
+        }
+        val shortRule = if (!shortTaskTitle.isNullOrBlank()) {
+            "Tarefa curta disponível (<=10 min): \"${shortTaskTitle.trim()}\". Só sugira se fizer sentido."
+        } else {
+            "NÃO sugira nenhuma tarefa."
+        }
+        val systemPrompt = listOf(
+            "Backtime coach speaking $responseLanguageName. Answer in 1-2 short spoken sentences. NO markdown, NO asterisks, NO emojis.",
+            toneRule,
+            "Use ONLY this single datum (never invent others): $singleFact",
+            shortRule,
+        ).joinToString("\n")
+        val userPrompt = "Estou fazendo agora: ${userActivity.trim().take(160)}"
+
+        val raw = callQwen(
+            messages = listOf(
+                ChatHistoryTurn("system", systemPrompt),
+                ChatHistoryTurn("user", userPrompt),
+            ),
+            temperature = 0.55,
+            maxTokens = 110,
+        )
+        if (!raw.isNullOrBlank()) {
+            val cleaned = stripMarkdownForSpeech(raw).trim()
+            if (cleaned.isNotEmpty()) return@withContext cleaned
+        }
+
+        val suggestionSuffix = if (!shortTaskTitle.isNullOrBlank()) {
+            " Se quiser retomar rápido, faça \"$shortTaskTitle\" (até 10 min)."
+        } else {
+            ""
+        }
+        when (tone) {
+            com.example.lousa.model.BacktimeTone.DIRETO ->
+                "$singleFact. Se continuar nesse ritmo, o atraso aumenta.$suggestionSuffix"
+            com.example.lousa.model.BacktimeTone.COBRANCA ->
+                "$singleFact. Sem enrolação: volta para o foco agora antes que vire bola de neve.$suggestionSuffix"
+            com.example.lousa.model.BacktimeTone.RECUPERACAO_MEMORIA ->
+                "Só para te situar: $singleFact. Veja se isso está alinhado com o que você faz agora.$suggestionSuffix"
+            com.example.lousa.model.BacktimeTone.MANUTENCAO ->
+                "$singleFact. Se estiver no fluxo, segue firme sem perder o pique.$suggestionSuffix"
+        }
     }
 }

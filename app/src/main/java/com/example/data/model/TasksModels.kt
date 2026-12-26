@@ -70,14 +70,33 @@ enum class TaskVoiceStatus {
 
 @Serializable
 data class TaskAssistantAction(
-    val type: String, // create, complete, uncomplete, delete, update, list, add_note, none
+    val type: String, // create, complete, uncomplete, delete, update, start, stop, reset, inspect, list, add_note, daily_mode, set_daily_count, configure_alarm, configure_sermon, none
     val taskId: String? = null,
     val title: String? = null,
     val newTitle: String? = null,
     val notes: String? = null,
+    val description: String? = null,
+    val requirements: List<String>? = null,
+    val mode: String? = null, // "simple" | "complete"
     val priority: String? = null,
     val dueDateIso: String? = null,
+    val expiresAtDateIso: String? = null,
+    val scheduleType: String? = null, // "fixed" | "relative"
     val noteText: String? = null,
+    // Daily mode / Alarm / Sermon commands
+    val enabled: Boolean? = null,
+    val count: Int? = null,
+    val allowFixedOnOtherDays: Boolean? = null,
+    val alarmTime: String? = null, // "HH:mm"
+    val alarmDate: String? = null, // "YYYY-MM-DD"
+    val idleMinutes: Int? = null,
+    val playSound: Boolean? = null,
+    val voiceAi: Boolean? = null,
+    val notifyPhone: Boolean? = null,
+    val checkSchedule: Boolean? = null,
+    val checkOnePending: Boolean? = null,
+    val listTop5Pending: Boolean? = null,
+    val giveSermon: Boolean? = null,
 )
 
 data class TaskAssistantResult(

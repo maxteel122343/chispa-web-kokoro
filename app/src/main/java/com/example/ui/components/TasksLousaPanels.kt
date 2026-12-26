@@ -37,18 +37,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.StickyNote2
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Today
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -92,6 +99,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import com.example.data.local.TaskItemEntity
 import com.example.data.model.LousaBoardPayload
 import com.example.data.model.LousaPoint
@@ -99,7 +107,18 @@ import com.example.data.model.LousaStroke
 import com.example.data.model.TaskChatMessage
 import com.example.data.model.TaskPriority
 import com.example.data.model.TaskVoiceStatus
+import com.example.lousa.data.BacktimePendingSession
+import com.example.lousa.data.TaskAlarmBanner
+import com.example.lousa.model.BacktimeSettings
+import com.example.lousa.model.DailyModeSettings
+import com.example.lousa.model.FurnitureTaskState
+import com.example.lousa.model.SermonModeSettings
+import com.example.lousa.model.TaskScheduleType
+import com.example.lousa.model.formatLousaDuration
+import com.example.lousa.model.formatShortNegativeIdle
+import com.example.lousa.model.todayIsoDate
 import com.example.ui.theme.ChispaAmber
+import com.example.ui.theme.ChispaAmberDark
 import com.example.ui.theme.ChispaAmberSoft
 import com.example.ui.theme.ChispaAmberText
 import com.example.ui.theme.ChispaBorder
@@ -132,6 +151,7 @@ fun TaskContinuousVoicePanel(
     onToggleContinuous: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onStopVoice: () -> Unit,
+    onSubmitNow: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val infinite = rememberInfiniteTransition(label = "task_voice_pulse")
@@ -158,7 +178,7 @@ fun TaskContinuousVoicePanel(
     )
     val statusLabel = when {
         !micPermissionGranted -> "Permissão de microfone necessária"
-        voiceStatus == TaskVoiceStatus.LISTENING -> "Ouvindo você… fale livremente"
+        voiceStatus == TaskVoiceStatus.LISTENING -> "Ouvindo… fale no seu ritmo (pausas ok)"
         voiceStatus == TaskVoiceStatus.THINKING -> "Processando sua tarefa…"
         voiceStatus == TaskVoiceStatus.SPEAKING -> "Respondendo…"
         continuousActive -> "Aguardando próxima fala…"
@@ -274,7 +294,7 @@ fun TaskContinuousVoicePanel(
                     text = "“$partialTranscript”",
                     style = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFFFD8BD)),
                     textAlign = TextAlign.Center,
-                    maxLines = 2,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                 )
             } else if (lastUserText.isNotBlank()) {
@@ -282,7 +302,7 @@ fun TaskContinuousVoicePanel(
                     text = "Você: $lastUserText",
                     style = MaterialTheme.typography.labelMedium.copy(color = Color(0xFF94A3B8)),
                     textAlign = TextAlign.Center,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -296,7 +316,7 @@ fun TaskContinuousVoicePanel(
                         text = lastReply,
                         style = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
                         textAlign = TextAlign.Center,
-                        maxLines = 3,
+                        maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
@@ -338,6 +358,23 @@ fun TaskContinuousVoicePanel(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(if (continuousActive) "Encerrar voz" else "Iniciar conversa")
+                    }
+                    if (onSubmitNow != null && voiceStatus == TaskVoiceStatus.LISTENING && partialTranscript.isNotBlank()) {
+                        Button(
+                            onClick = onSubmitNow,
+                            colors = ButtonDefaults.buttonColors(containerColor = ChispaSuccess),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("task_voice_send_now_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Enviar fala agora",
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Enviar")
+                        }
                     }
                     if (voiceStatus == TaskVoiceStatus.SPEAKING || voiceStatus == TaskVoiceStatus.LISTENING) {
                         OutlinedButton(
@@ -526,267 +563,9 @@ fun TaskChatPanel(
     }
 }
 
-@Composable
-fun LousaWhiteboardPanel(
-    board: LousaBoardPayload,
-    onAddStroke: (LousaStroke) -> Unit,
-    onUndoStroke: () -> Unit,
-    onClearStrokes: () -> Unit,
-    onAddStickyNote: (String) -> Unit,
-    onRemoveStickyNote: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = listOf(
-        0xFF18181BL, // ink
-        0xFFFF6A1AL, // chispa orange
-        0xFF1D4ED8L, // blue
-        0xFF15803DL, // green
-        0xFFDC2626L, // red
-    )
-    var selectedColor by remember { mutableLongStateOf(palette.first()) }
-    var isEraser by remember { mutableStateOf(false) }
-    var noteDraft by remember { mutableStateOf("") }
-    var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
-    val activePoints = remember { mutableStateListOf<LousaPoint>() }
-    var strokeWidth by remember { mutableFloatStateOf(7f) }
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(ChispaCream)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // Drawing toolbar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            palette.forEach { colorArgb ->
-                val selected = !isEraser && selectedColor == colorArgb
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(Color(colorArgb))
-                        .border(
-                            width = if (selected) 3.dp else 1.dp,
-                            color = if (selected) ChispaSpark else ChispaBorder,
-                            shape = CircleShape,
-                        )
-                        .clickable {
-                            selectedColor = colorArgb
-                            isEraser = false
-                        },
-                ) {}
-            }
-            FilterChip(
-                selected = isEraser,
-                onClick = { isEraser = !isEraser },
-                label = { Text("Borracha") },
-                modifier = Modifier.heightIn(min = 48.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = ChispaSparkSoft,
-                    selectedLabelColor = ChispaSparkDark,
-                ),
-            )
-            IconButton(
-                onClick = onUndoStroke,
-                enabled = board.strokes.isNotEmpty(),
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Desfazer traço")
-            }
-            IconButton(
-                onClick = onClearStrokes,
-                enabled = board.strokes.isNotEmpty(),
-            ) {
-                Icon(Icons.Default.DeleteOutline, contentDescription = "Limpar desenho", tint = ChispaDanger)
-            }
-        }
-
-        // Drawing canvas
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFFFFFDF8),
-            border = BorderStroke(1.dp, ChispaBorder),
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .onSizeChanged { canvasSize = it },
-        ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(selectedColor, isEraser, strokeWidth, canvasSize) {
-                            detectDragGestures(
-                                onDragStart = { offset ->
-                                    activePoints.clear()
-                                    val w = canvasSize.width.coerceAtLeast(1).toFloat()
-                                    val h = canvasSize.height.coerceAtLeast(1).toFloat()
-                                    activePoints.add(LousaPoint(offset.x / w, offset.y / h))
-                                },
-                                onDrag = { change, _ ->
-                                    change.consume()
-                                    val w = canvasSize.width.coerceAtLeast(1).toFloat()
-                                    val h = canvasSize.height.coerceAtLeast(1).toFloat()
-                                    activePoints.add(LousaPoint(change.position.x / w, change.position.y / h))
-                                },
-                                onDragEnd = {
-                                    if (activePoints.isNotEmpty()) {
-                                        onAddStroke(
-                                            LousaStroke(
-                                                colorArgb = if (isEraser) 0xFFFFFDF8L else selectedColor,
-                                                strokeWidth = if (isEraser) 24f else strokeWidth,
-                                                isEraser = isEraser,
-                                                points = activePoints.toList(),
-                                            ),
-                                        )
-                                        activePoints.clear()
-                                    }
-                                },
-                                onDragCancel = { activePoints.clear() },
-                            )
-                        },
-                ) {
-                    val allStrokes = board.strokes + if (activePoints.isNotEmpty()) {
-                        listOf(
-                            LousaStroke(
-                                colorArgb = if (isEraser) 0xFFFFFDF8L else selectedColor,
-                                strokeWidth = if (isEraser) 24f else strokeWidth,
-                                isEraser = isEraser,
-                                points = activePoints.toList(),
-                            ),
-                        )
-                    } else {
-                        emptyList()
-                    }
-                    allStrokes.forEach { stroke ->
-                        val pts = stroke.points
-                        if (pts.size == 1) {
-                            drawCircle(
-                                color = Color(stroke.colorArgb),
-                                radius = stroke.strokeWidth / 2f,
-                                center = Offset(pts[0].x * size.width, pts[0].y * size.height),
-                            )
-                        } else if (pts.size > 1) {
-                            val path = Path().apply {
-                                moveTo(pts[0].x * size.width, pts[0].y * size.height)
-                                for (i in 1 until pts.size) {
-                                    lineTo(pts[i].x * size.width, pts[i].y * size.height)
-                                }
-                            }
-                            drawPath(
-                                path = path,
-                                color = Color(stroke.colorArgb),
-                                style = Stroke(
-                                    width = stroke.strokeWidth,
-                                    cap = StrokeCap.Round,
-                                    join = StrokeJoin.Round,
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (board.strokes.isEmpty() && activePoints.isEmpty()) {
-                    Text(
-                        text = "Desenhe livremente aqui com o dedo",
-                        style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted),
-                        modifier = Modifier.align(Alignment.Center),
-                    )
-                }
-            }
-        }
-
-        // Sticky notes strip
-        if (board.notes.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                board.notes.forEach { note ->
-                    Surface(
-                        color = Color(note.colorArgb),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ChispaBorder),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
-                        ) {
-                            Icon(
-                                Icons.Default.StickyNote2,
-                                contentDescription = null,
-                                tint = ChispaAmberText,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = note.text,
-                                style = MaterialTheme.typography.labelMedium.copy(color = ChispaInk),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            IconButton(onClick = { onRemoveStickyNote(note.id) }) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = "Remover nota",
-                                    tint = ChispaInkSecondary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Add sticky note bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = noteDraft,
-                onValueChange = { noteDraft = it },
-                placeholder = { Text("Colar nota rápida na lousa…") },
-                singleLine = true,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("lousa_note_input"),
-                shape = RoundedCornerShape(12.dp),
-            )
-            Button(
-                onClick = {
-                    val trimmed = noteDraft.trim()
-                    if (trimmed.isNotEmpty()) {
-                        onAddStickyNote(trimmed)
-                        noteDraft = ""
-                    }
-                },
-                enabled = noteDraft.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .heightIn(min = 50.dp)
-                    .testTag("lousa_add_note_button"),
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "Adicionar nota na lousa")
-            }
-        }
-    }
-}
-
 private enum class TaskFilter(val label: String) {
     OPEN("Pendentes"),
+    DAILY("Modo Diário"),
     DONE("Concluídas"),
     ALL("Todas"),
 }
@@ -799,279 +578,684 @@ fun TasksListPanel(
     onToggleCompleted: (TaskItemEntity) -> Unit,
     onDeleteTask: (String) -> Unit,
     modifier: Modifier = Modifier,
+    taskMetadataById: Map<String, FurnitureTaskState> = emptyMap(),
+    onCreateTaskRich: ((TaskEditorPayload) -> Unit)? = null,
+    onUpdateTaskRich: ((String, TaskEditorPayload) -> Unit)? = null,
+    onToggleRequirement: ((String, String) -> Unit)? = null,
+    dailyMode: DailyModeSettings = DailyModeSettings(),
+    sermonMode: SermonModeSettings = SermonModeSettings(),
+    dailyTaskIds: Set<String> = emptySet(),
+    alarmBanner: TaskAlarmBanner? = null,
+    onSaveDailyMode: ((DailyModeSettings) -> Unit)? = null,
+    onSaveSermonMode: ((SermonModeSettings) -> Unit)? = null,
+    onTestAlarmOrSermon: ((DailyModeSettings, SermonModeSettings) -> Unit)? = null,
+    onDismissAlarmBanner: (() -> Unit)? = null,
+    backtime: BacktimeSettings = BacktimeSettings(),
+    backtimeSession: BacktimePendingSession? = null,
+    onSaveBacktime: ((BacktimeSettings) -> Unit)? = null,
+    onTestBacktime: ((BacktimeSettings) -> Unit)? = null,
+    onSubmitBacktimeAnswer: ((String) -> Unit)? = null,
+    onDismissBacktime: (() -> Unit)? = null,
 ) {
-    var filter by remember { mutableStateOf(TaskFilter.OPEN) }
+    var filter by remember { mutableStateOf(if (dailyMode.enabled) TaskFilter.DAILY else TaskFilter.OPEN) }
     var quickTitle by remember { mutableStateOf("") }
     var editingTask by remember { mutableStateOf<TaskItemEntity?>(null) }
+    var showCreateComplex by remember { mutableStateOf(false) }
+    var showDailySermonOverlay by remember { mutableStateOf(false) }
+    val expandedTaskIds = remember { mutableStateListOf<String>() }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    val filteredTasks = remember(tasks, filter) {
+    LaunchedEffect(tasks.isNotEmpty(), expandedTaskIds.size, editingTask != null) {
+        while (tasks.isNotEmpty() || expandedTaskIds.isNotEmpty() || editingTask != null) {
+            nowMs = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    val todayIso = remember(nowMs / 60_000L) { todayIsoDate(nowMs) }
+    val dailyMatchedTasks = remember(tasks, taskMetadataById, dailyTaskIds, dailyMode, todayIso) {
+        if (dailyTaskIds.isNotEmpty()) {
+            tasks.filter { it.id in dailyTaskIds }
+        } else {
+            val fixedToday = tasks.filter { t ->
+                val meta = taskMetadataById[t.id]
+                !t.isCompleted && meta?.scheduleType == TaskScheduleType.FIXED && t.dueDateIso == todayIso
+            }
+            val others = tasks.filter { t ->
+                if (t.isCompleted || fixedToday.any { it.id == t.id }) return@filter false
+                val meta = taskMetadataById[t.id]
+                val isFixed = meta?.scheduleType == TaskScheduleType.FIXED
+                if (isFixed && !dailyMode.allowFixedOnOtherDays) {
+                    t.dueDateIso.isNullOrBlank() || t.dueDateIso == todayIso
+                } else {
+                    true
+                }
+            }
+            (fixedToday + others).take(dailyMode.tasksPerDay.coerceIn(1, 20))
+        }
+    }
+
+    val filteredTasks = remember(tasks, filter, dailyMatchedTasks) {
         when (filter) {
             TaskFilter.OPEN -> tasks.filter { !it.isCompleted }
+            TaskFilter.DAILY -> dailyMatchedTasks
             TaskFilter.DONE -> tasks.filter { it.isCompleted }
             TaskFilter.ALL -> tasks
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(ChispaCream)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .background(ChispaCream),
     ) {
-        // Quick create
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(
-                value = quickTitle,
-                onValueChange = { quickTitle = it },
-                placeholder = { Text("Nova tarefa…") },
-                singleLine = true,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("task_quick_input"),
-                shape = RoundedCornerShape(12.dp),
-            )
-            Button(
-                onClick = {
-                    val trimmed = quickTitle.trim()
-                    if (trimmed.isNotEmpty()) {
-                        onCreateTask(trimmed, "", TaskPriority.MEDIUM)
-                        quickTitle = ""
+            // Banner de Alarme / Modo Sermão ativo
+            if (alarmBanner != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (alarmBanner.isSermon) Color(0xFFFFEFEA) else ChispaAmberSoft,
+                    border = BorderStroke(1.dp, if (alarmBanner.isSermon) ChispaDanger.copy(alpha = 0.6f) else ChispaAmber),
+                    modifier = Modifier.fillMaxWidth().testTag("task_alarm_banner"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (alarmBanner.isSermon) Icons.Default.Campaign else Icons.Default.Alarm,
+                            contentDescription = null,
+                            tint = if (alarmBanner.isSermon) ChispaDanger else ChispaAmberDark,
+                            modifier = Modifier.size(18.dp).padding(top = 2.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = alarmBanner.title,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (alarmBanner.isSermon) ChispaDanger else ChispaAmberText,
+                                ),
+                            )
+                            Text(
+                                text = alarmBanner.message,
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
+                            )
+                        }
+                        IconButton(
+                            onClick = { onDismissAlarmBanner?.invoke() },
+                            modifier = Modifier.testTag("task_alarm_banner_dismiss"),
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Dispensar aviso", tint = ChispaInkSecondary, modifier = Modifier.size(16.dp))
+                        }
                     }
-                },
-                enabled = quickTitle.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .heightIn(min = 50.dp)
-                    .testTag("task_add_button"),
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "Criar tarefa")
-            }
-        }
-
-        // Filter row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TaskFilter.entries.forEach { f ->
-                val count = when (f) {
-                    TaskFilter.OPEN -> tasks.count { !it.isCompleted }
-                    TaskFilter.DONE -> tasks.count { it.isCompleted }
-                    TaskFilter.ALL -> tasks.size
                 }
-                FilterChip(
-                    selected = filter == f,
-                    onClick = { filter = f },
-                    label = { Text("${f.label} ($count)") },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = ChispaSparkSoft,
-                        selectedLabelColor = ChispaSparkDark,
-                    ),
-                )
             }
-        }
 
-        if (filteredTasks.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = when (filter) {
-                        TaskFilter.OPEN -> "Nenhuma tarefa pendente. Crie acima ou fale no microfone."
-                        TaskFilter.DONE -> "Nenhuma tarefa concluída ainda."
-                        TaskFilter.ALL -> "Sua lista está vazia."
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
-                    textAlign = TextAlign.Center,
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 8.dp),
-            ) {
-                items(filteredTasks, key = { it.id }) { task ->
-                    val priority = TaskPriority.fromName(task.priority)
-                    val badgeBg = when (priority) {
-                        TaskPriority.HIGH -> ChispaDangerSoft
-                        TaskPriority.MEDIUM -> ChispaAmberSoft
-                        TaskPriority.LOW -> ChispaSuccessSoft
-                    }
-                    val badgeInk = when (priority) {
-                        TaskPriority.HIGH -> ChispaDanger
-                        TaskPriority.MEDIUM -> ChispaAmberText
-                        TaskPriority.LOW -> ChispaSuccess
-                    }
-                    Surface(
-                        color = ChispaSurface,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, ChispaBorder),
-                        modifier = Modifier.fillMaxWidth(),
+            // Card enxuto do Modo Backtime (pergunta curta + resposta + retorno com 1 único dado)
+            if (backtimeSession != null) {
+                var backtimeInput by remember(backtimeSession.id) { mutableStateOf("") }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ChispaSparkSoft.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, ChispaSpark.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().testTag("backtime_session_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TinyMetaPill(
+                                    text = "BACKTIME · ${backtimeSession.tone.label.uppercase()}",
+                                    bg = ChispaSpark,
+                                    ink = Color.White,
+                                )
+                                TinyMetaPill(
+                                    text = backtimeSession.datumType.label,
+                                    bg = ChispaSurface,
+                                    ink = ChispaSparkDark,
+                                )
+                            }
                             IconButton(
-                                onClick = { onToggleCompleted(task) },
-                                modifier = Modifier.testTag("task_toggle_${task.id}"),
+                                onClick = { onDismissBacktime?.invoke() },
+                                modifier = Modifier.testTag("backtime_session_dismiss"),
                             ) {
-                                Icon(
-                                    imageVector = if (task.isCompleted) {
-                                        Icons.Default.CheckCircle
-                                    } else {
-                                        Icons.Default.RadioButtonUnchecked
+                                Icon(Icons.Default.Close, contentDescription = "Fechar Backtime", tint = ChispaInkSecondary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        Text(
+                            text = backtimeSession.question,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = ChispaInk,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                        )
+                        if (backtimeSession.replyText != null) {
+                            Text(
+                                text = backtimeSession.replyText,
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
+                            )
+                        } else if (backtimeSession.isReplying) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ChispaSparkDark)
+                                Text("Respondendo…", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary))
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = backtimeInput,
+                                    onValueChange = { backtimeInput = it },
+                                    placeholder = { Text("Ex.: revisando e-mails…") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f).testTag("backtime_answer_input"),
+                                )
+                                Button(
+                                    onClick = {
+                                        val clean = backtimeInput.trim()
+                                        if (clean.isNotEmpty()) {
+                                            backtimeInput = ""
+                                            onSubmitBacktimeAnswer?.invoke(clean)
+                                        }
                                     },
-                                    contentDescription = if (task.isCompleted) "Reabrir tarefa" else "Concluir tarefa",
-                                    tint = if (task.isCompleted) ChispaSuccess else ChispaInkMuted,
-                                )
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { editingTask = task }
-                                    .padding(vertical = 4.dp),
-                            ) {
-                                Text(
-                                    text = task.title,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium,
-                                        textDecoration = if (task.isCompleted) TextDecoration.LineThrough else TextDecoration.None,
-                                        color = if (task.isCompleted) ChispaInkMuted else ChispaInk,
-                                    ),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (task.notes.isNotBlank()) {
-                                    Text(
-                                        text = task.notes,
-                                        style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary),
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Surface(color = badgeBg, shape = RoundedCornerShape(6.dp)) {
-                                    Text(
-                                        text = priority.label,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            color = badgeInk,
-                                            fontFamily = MonoFontFamily,
-                                            fontSize = 10.sp,
-                                        ),
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
+                                    enabled = backtimeInput.isNotBlank(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("backtime_answer_send"),
+                                ) {
+                                    Text("Enviar", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
-                            IconButton(onClick = { editingTask = task }) {
-                                Icon(
-                                    Icons.Default.Edit,
-                                    contentDescription = "Editar tarefa",
-                                    tint = ChispaInfo,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            IconButton(onClick = { onDeleteTask(task.id) }) {
-                                Icon(
-                                    Icons.Default.DeleteOutline,
-                                    contentDescription = "Excluir tarefa",
-                                    tint = ChispaDanger,
-                                    modifier = Modifier.size(20.dp),
-                                )
+                        }
+                    }
+                }
+            }
+
+            // Barra compacta de Modo Diário · Alarmes · Modo Sermão · Backtime
+            Surface(
+                onClick = { showDailySermonOverlay = true },
+                shape = RoundedCornerShape(12.dp),
+                color = if (dailyMode.enabled || sermonMode.enabled || backtime.enabled) ChispaSparkSoft.copy(alpha = 0.65f) else ChispaSurface,
+                border = BorderStroke(
+                    1.dp,
+                    if (sermonMode.enabled) ChispaDanger.copy(alpha = 0.45f)
+                    else if (dailyMode.enabled || backtime.enabled) ChispaSpark.copy(alpha = 0.55f)
+                    else ChispaBorder,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("open_daily_alarm_sermon_button"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Today,
+                        contentDescription = null,
+                        tint = if (dailyMode.enabled || backtime.enabled) ChispaSparkDark else ChispaInkSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = if (dailyMode.enabled) "Diário: ${dailyMode.tasksPerDay}/dia" else "Diário · Sermão · Backtime",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = if (dailyMode.enabled) ChispaSparkDark else ChispaInk,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            maxLines = 1,
+                        )
+                        if (backtime.enabled) {
+                            TinyMetaPill(
+                                text = "Backtime ${backtime.intervalHours}h",
+                                bg = ChispaSparkSoft,
+                                ink = ChispaSparkDark,
+                            )
+                        }
+                        if (dailyMode.idleAlarmEnabled) {
+                            TinyMetaPill(
+                                text = "Ocioso ${dailyMode.idleAlarmMinutes}m",
+                                bg = ChispaAmberSoft,
+                                ink = ChispaAmberText,
+                            )
+                        }
+                        if (sermonMode.enabled) {
+                            TinyMetaPill(
+                                text = if (sermonMode.giveSermon) "Sermão ON" else "Cobrança ON",
+                                bg = ChispaDangerSoft,
+                                ink = ChispaDanger,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "Configurar Modo Diário, Sermão e Backtime",
+                        tint = ChispaSparkDark,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            // Quick create (modo simples padrão + botão expandir para modo completo)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedTextField(
+                    value = quickTitle,
+                    onValueChange = { quickTitle = it },
+                    placeholder = { Text("Nova tarefa…") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("task_quick_input"),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                IconButton(
+                    onClick = { showCreateComplex = true },
+                    modifier = Modifier.testTag("task_create_expand_button"),
+                ) {
+                    Icon(
+                        Icons.Default.ExpandMore,
+                        contentDescription = "Criar tarefa no modo completo",
+                        tint = ChispaSparkDark,
+                    )
+                }
+                Button(
+                    onClick = {
+                        val trimmed = quickTitle.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onCreateTask(trimmed, "", TaskPriority.MEDIUM)
+                            quickTitle = ""
+                        }
+                    },
+                    enabled = quickTitle.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .heightIn(min = 50.dp)
+                        .testTag("task_add_button"),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Criar tarefa")
+                }
+            }
+
+            // Filter row (inclui aba "Modo Diário")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TaskFilter.entries.forEach { f ->
+                    val count = when (f) {
+                        TaskFilter.OPEN -> tasks.count { !it.isCompleted }
+                        TaskFilter.DAILY -> dailyMatchedTasks.size
+                        TaskFilter.DONE -> tasks.count { it.isCompleted }
+                        TaskFilter.ALL -> tasks.size
+                    }
+                    FilterChip(
+                        selected = filter == f,
+                        onClick = { filter = f },
+                        label = { Text("${f.label} ($count)") },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("task_filter_${f.name.lowercase()}"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ChispaSparkSoft,
+                            selectedLabelColor = ChispaSparkDark,
+                        ),
+                    )
+                }
+            }
+
+            if (filteredTasks.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = when (filter) {
+                            TaskFilter.OPEN -> "Nenhuma tarefa pendente. Crie acima ou fale no microfone."
+                            TaskFilter.DAILY -> "Nenhuma tarefa selecionada para hoje. Ative o Modo Diário ou crie uma tarefa."
+                            TaskFilter.DONE -> "Nenhuma tarefa concluída ainda."
+                            TaskFilter.ALL -> "Sua lista está vazia."
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(bottom = 8.dp),
+                ) {
+                    items(filteredTasks, key = { it.id }) { task ->
+                        val priority = TaskPriority.fromName(task.priority)
+                        val meta = taskMetadataById[task.id]
+                        val isExpanded = task.id in expandedTaskIds
+                        val badgeBg = when (priority) {
+                            TaskPriority.HIGH -> ChispaDangerSoft
+                            TaskPriority.MEDIUM -> ChispaAmberSoft
+                            TaskPriority.LOW -> ChispaSuccessSoft
+                        }
+                        val badgeInk = when (priority) {
+                            TaskPriority.HIGH -> ChispaDanger
+                            TaskPriority.MEDIUM -> ChispaAmberText
+                            TaskPriority.LOW -> ChispaSuccess
+                        }
+                        val completionCount = meta?.completionCount ?: 0
+                        val avgLabel = meta?.averageDurationMs?.let { formatLousaDuration(it) } ?: "—"
+                        val bestLabel = meta?.bestDurationMs?.let { formatLousaDuration(it) } ?: "—"
+                        val idleMs = meta?.idleDurationMs(nowMs)
+                            ?: if (task.isCompleted) 0L else (nowMs - task.createdAtMs).coerceAtLeast(0L)
+                        val idleLabel = when {
+                            task.isCompleted -> "0s"
+                            meta?.isTimerRunning == true -> formatLousaDuration(meta.currentElapsedMs(nowMs))
+                            else -> formatShortNegativeIdle(idleMs)
+                        }
+                        val expiresLabel = meta?.expiresAtDateIso?.takeIf { it.isNotBlank() }
+                            ?: task.dueDateIso?.takeIf { it.isNotBlank() }
+                            ?: "Sem data"
+                        val scheduleType = meta?.scheduleType ?: TaskScheduleType.RELATIVE
+                        val hasAlarm = meta?.alarm?.let { it.dateTimeEnabled || it.idleEnabled } == true
+
+                        Surface(
+                            color = ChispaSurface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ChispaBorder),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    IconButton(
+                                        onClick = { onToggleCompleted(task) },
+                                        modifier = Modifier.testTag("task_toggle_${task.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (task.isCompleted) {
+                                                Icons.Default.CheckCircle
+                                            } else {
+                                                Icons.Default.RadioButtonUnchecked
+                                            },
+                                            contentDescription = if (task.isCompleted) "Reabrir tarefa" else "Concluir tarefa",
+                                            tint = if (task.isCompleted) ChispaSuccess else ChispaInkMuted,
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable {
+                                                if (isExpanded) expandedTaskIds.remove(task.id) else expandedTaskIds.add(task.id)
+                                            }
+                                            .padding(vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = task.title,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.Medium,
+                                                textDecoration = if (task.isCompleted) TextDecoration.LineThrough else TextDecoration.None,
+                                                color = if (task.isCompleted) ChispaInkMuted else ChispaInk,
+                                            ),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        // Chips obrigatórios em TODA task (prioridade + fixo/relativo + alarme + 5 métricas)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            TinyMetaPill(text = priority.label, bg = badgeBg, ink = badgeInk)
+                                            TinyMetaPill(
+                                                text = scheduleType.shortLabel,
+                                                bg = if (scheduleType == TaskScheduleType.FIXED) ChispaAmberSoft else ChispaCream,
+                                                ink = if (scheduleType == TaskScheduleType.FIXED) ChispaAmberText else ChispaInkSecondary,
+                                            )
+                                            if (hasAlarm) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Alarm,
+                                                    contentDescription = "Alarme ativo",
+                                                    tint = ChispaAmberDark,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                            }
+                                            TinyMetaPill(text = "${completionCount}×", bg = ChispaCream, ink = ChispaInk)
+                                            TinyMetaPill(text = "Méd:$avgLabel", bg = ChispaCream, ink = ChispaInkSecondary)
+                                            TinyMetaPill(text = "Rec:$bestLabel", bg = ChispaCream, ink = ChispaInkSecondary)
+                                            TinyMetaPill(
+                                                text = if (meta?.isTimerRunning == true) "▶$idleLabel" else idleLabel,
+                                                bg = when {
+                                                    task.isCompleted -> ChispaCream
+                                                    meta?.isTimerRunning == true -> ChispaSuccessSoft
+                                                    else -> ChispaDangerSoft
+                                                },
+                                                ink = when {
+                                                    task.isCompleted -> ChispaInkMuted
+                                                    meta?.isTimerRunning == true -> ChispaSuccess
+                                                    else -> ChispaDanger
+                                                },
+                                            )
+                                            TinyMetaPill(text = "Exp:$expiresLabel", bg = ChispaCream, ink = ChispaInkMuted)
+                                        }
+                                    }
+                                    // Expandir / recolher ("Ver mais") na visualização da task
+                                    IconButton(
+                                        onClick = {
+                                            if (isExpanded) expandedTaskIds.remove(task.id) else expandedTaskIds.add(task.id)
+                                        },
+                                        modifier = Modifier.testTag("task_expand_${task.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                            contentDescription = if (isExpanded) "Ocultar detalhes" else "Ver mais detalhes",
+                                            tint = ChispaSparkDark,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { editingTask = task },
+                                        modifier = Modifier.testTag("task_edit_${task.id}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Edit,
+                                            contentDescription = "Editar tarefa",
+                                            tint = ChispaInfo,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteTask(task.id) },
+                                        modifier = Modifier.testTag("task_delete_${task.id}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Excluir tarefa",
+                                            tint = ChispaDanger,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+
+                                // Seção expandida ("Ver mais") da tarefa
+                                if (isExpanded) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        val desc = meta?.description?.ifBlank { task.notes } ?: task.notes
+                                        if (desc.isNotBlank()) {
+                                            Text(
+                                                text = desc,
+                                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                                            )
+                                        }
+                                        if (!task.dueDateIso.isNullOrBlank()) {
+                                            Text(
+                                                text = "Data agendada: ${task.dueDateIso} · ${scheduleType.label}",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = ChispaInkMuted,
+                                                    fontFamily = MonoFontFamily,
+                                                ),
+                                            )
+                                        }
+                                        if (meta != null && meta.requirements.isNotEmpty()) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = "Requisitos:",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = ChispaInk,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    ),
+                                                )
+                                                meta.requirements.forEach { req ->
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .heightIn(min = 48.dp)
+                                                            .clickable { onToggleRequirement?.invoke(task.id, req.id) },
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Checkbox(
+                                                            checked = req.isChecked,
+                                                            onCheckedChange = { onToggleRequirement?.invoke(task.id, req.id) },
+                                                            colors = CheckboxDefaults.colors(checkedColor = ChispaSuccess),
+                                                        )
+                                                        Text(
+                                                            text = req.text,
+                                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                                color = if (req.isChecked) ChispaInkMuted else ChispaInk,
+                                                                textDecoration = if (req.isChecked) TextDecoration.LineThrough else TextDecoration.None,
+                                                            ),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (meta != null) {
+                                            TaskMetricsSummaryCard(metadata = meta, nowMs = nowMs)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    editingTask?.let { task ->
-        TaskEditDialog(
-            task = task,
-            onDismiss = { editingTask = null },
-            onSave = { title, notes, priority ->
-                onUpdateTask(task.id, title, notes, priority)
+        // Modal in-box (NUNCA usa AlertDialog nativo — corrige crash no overlay!)
+        TaskEditorInBoxOverlay(
+            visible = showCreateComplex || editingTask != null,
+            editingTask = editingTask,
+            metadata = editingTask?.let { taskMetadataById[it.id] },
+            nowMs = nowMs,
+            initialTitle = if (editingTask == null) quickTitle else "",
+            initialExpanded = showCreateComplex && editingTask == null,
+            onDismiss = {
                 editingTask = null
+                showCreateComplex = false
             },
+            onSave = { payload ->
+                val target = editingTask
+                if (target != null) {
+                    if (onUpdateTaskRich != null) {
+                        onUpdateTaskRich(target.id, payload)
+                    } else {
+                        onUpdateTask(target.id, payload.title, payload.description, payload.priority)
+                    }
+                    editingTask = null
+                } else {
+                    if (onCreateTaskRich != null) {
+                        onCreateTaskRich(payload)
+                    } else {
+                        onCreateTask(payload.title, payload.description, payload.priority)
+                    }
+                    quickTitle = ""
+                    showCreateComplex = false
+                }
+            },
+        )
+
+        // Modal in-box Modo Diário · Sermão · Backtime
+        TaskDailyAlarmSermonOverlay(
+            visible = showDailySermonOverlay,
+            dailyMode = dailyMode,
+            sermonMode = sermonMode,
+            onDismiss = { showDailySermonOverlay = false },
+            onSave = { nextDaily, nextSermon ->
+                onSaveDailyMode?.invoke(nextDaily)
+                onSaveSermonMode?.invoke(nextSermon)
+                if (nextDaily.enabled) filter = TaskFilter.DAILY
+            },
+            onTestNow = { nextDaily, nextSermon ->
+                onTestAlarmOrSermon?.invoke(nextDaily, nextSermon)
+            },
+            backtime = backtime,
+            onSaveBacktime = onSaveBacktime,
+            onTestBacktime = onTestBacktime,
         )
     }
 }
 
 @Composable
-private fun TaskEditDialog(
-    task: TaskItemEntity,
-    onDismiss: () -> Unit,
-    onSave: (String, String, TaskPriority) -> Unit,
+private fun TinyMetaPill(
+    text: String,
+    bg: Color,
+    ink: Color,
 ) {
-    var title by remember(task.id) { mutableStateOf(task.title) }
-    var notes by remember(task.id) { mutableStateOf(task.notes) }
-    var priority by remember(task.id) { mutableStateOf(TaskPriority.fromName(task.priority)) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = ChispaSurface,
-        title = { Text("Editar tarefa", style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Título") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("Notas") },
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TaskPriority.entries.forEach { p ->
-                        FilterChip(
-                            selected = priority == p,
-                            onClick = { priority = p },
-                            label = { Text(p.label) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = ChispaSparkSoft,
-                                selectedLabelColor = ChispaSparkDark,
-                            ),
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (title.isNotBlank()) onSave(title.trim(), notes.trim(), priority)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text("Salvar")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("Cancelar", color = ChispaInkSecondary)
-            }
-        },
-    )
+    Surface(color = bg, shape = RoundedCornerShape(6.dp)) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = ink,
+                fontFamily = MonoFontFamily,
+                fontSize = 9.5.sp,
+            ),
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+        )
+    }
 }
+

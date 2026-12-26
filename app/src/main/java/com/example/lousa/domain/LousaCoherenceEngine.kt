@@ -3,9 +3,13 @@ package com.example.lousa.domain
 import com.example.lousa.model.BoardFurnitureUiState
 import com.example.lousa.model.CoherenceLink
 import com.example.lousa.model.CoherenceStrictness
+import com.example.lousa.model.CoherentZone
+import com.example.lousa.model.FurnitureCoherenceResult
+import com.example.lousa.model.FurnitureTaskState
 import com.example.lousa.model.FurnitureType
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.random.Random
 
@@ -357,5 +361,135 @@ object LousaCoherenceEngine {
         val col = (nx * gridCols).toInt().coerceIn(0, gridCols - 1)
         val row = (ny * gridRows).toInt().coerceIn(0, gridRows - 1)
         return clearedCells[row * gridCols + col]
+    }
+
+    /**
+     * Sugere um móvel coerente com o título da tarefa (ou distribui pelos kits canônicos).
+     */
+    fun suggestFurnitureType(title: String, index: Int): FurnitureType {
+        val lower = title.lowercase()
+        return when {
+            "sofá" in lower || "sofa" in lower || "sala" in lower || "descans" in lower -> FurnitureType.SOFA
+            "tv" in lower || "telev" in lower || "filme" in lower || "vídeo" in lower || "video" in lower -> FurnitureType.TV
+            "mesa" in lower || "jantar" in lower || "almoç" in lower || "reuni" in lower -> FurnitureType.TABLE
+            "cadeir" in lower || "sentar" in lower -> FurnitureType.CHAIR
+            "geladeir" in lower || "compra" in lower || "mercado" in lower || "cozinh" in lower -> FurnitureType.FRIDGE
+            "fogão" in lower || "fogao" in lower || "cozinhar" in lower || "comida" in lower -> FurnitureType.STOVE
+            "cama" in lower || "dorm" in lower || "quarto" in lower || "arrumar" in lower -> FurnitureType.BED
+            "criado" in lower || "abajur" in lower || "acord" in lower -> FurnitureType.NIGHTSTAND
+            "estud" in lower || "trabalh" in lower || "pc" in lower || "escriv" in lower || "relat" in lower -> FurnitureType.DESK
+            "luz" in lower || "lâmp" in lower || "lamp" in lower || "ler" in lower || "leitur" in lower -> FurnitureType.LAMP
+            else -> canonicalKits[index.coerceAtLeast(0) % canonicalKits.size]
+        }
+    }
+
+    /**
+     * Avalia combinações espaciais coerentes APENAS para destacar áreas visualmente na Lousa.
+     * Nunca altera o estado de conclusão (isCompleted) — a conclusão é exclusiva do botão V
+     * ou do toggle "Dois cliques conclui".
+     */
+    fun evaluateFurnitureZones(
+        items: List<FurnitureTaskState>,
+        strictness: CoherenceStrictness = CoherenceStrictness.MODERATE,
+    ): FurnitureCoherenceResult {
+        val projected = items.map { item ->
+            BoardFurnitureUiState(
+                boardTaskId = item.taskId,
+                boardId = "furniture_lousa_v1",
+                taskId = item.taskId,
+                title = item.title,
+                notes = item.description,
+                priority = com.example.lousa.model.LousaTaskPriority.MEDIUM,
+                furnitureType = item.furnitureType,
+                colorHex = item.furnitureType.colorHex,
+                posX = item.posX,
+                posY = item.posY,
+                revealRatio = item.revealRatio,
+                isRevealed = item.isRevealed,
+                isCoherent = false,
+                coherenceHint = "",
+                isCompleted = item.isCompleted,
+            )
+        }
+        val eval = evaluateBoard(projected, strictness)
+        val coherentIds = eval.furniture.filter { it.isCoherent }.map { it.boardTaskId }.toSet()
+        val hintsById = eval.furniture.associate { it.boardTaskId to it.coherenceHint }
+        val byId = items.associateBy { it.taskId }
+
+        val zones = mutableListOf<CoherentZone>()
+        val groupedIds = mutableSetOf<String>()
+
+        // 1) Agrupa pares/grupos conectados por links satisfeitos (ex.: Sofá + TV, Cadeira + Mesa, Cama + Criado)
+        val satisfiedLinks = eval.links.filter { it.isSatisfied }
+        val adj = mutableMapOf<String, MutableSet<String>>()
+        for (link in satisfiedLinks) {
+            if (link.fromBoardTaskId in coherentIds && link.toBoardTaskId in coherentIds) {
+                adj.getOrPut(link.fromBoardTaskId) { mutableSetOf() }.add(link.toBoardTaskId)
+                adj.getOrPut(link.toBoardTaskId) { mutableSetOf() }.add(link.fromBoardTaskId)
+            }
+        }
+        val visited = mutableSetOf<String>()
+        for (startId in adj.keys) {
+            if (startId in visited) continue
+            val component = mutableListOf<String>()
+            val queue = ArrayDeque<String>()
+            queue.add(startId)
+            visited.add(startId)
+            while (queue.isNotEmpty()) {
+                val curr = queue.removeFirst()
+                component.add(curr)
+                for (nb in adj[curr].orEmpty()) {
+                    if (visited.add(nb)) queue.add(nb)
+                }
+            }
+            if (component.size >= 2) {
+                val members = component.mapNotNull { byId[it] }
+                val minX = members.minOf { it.posX }
+                val maxX = members.maxOf { it.posX }
+                val minY = members.minOf { it.posY }
+                val maxY = members.maxOf { it.posY }
+                val label = members
+                    .map { it.furnitureType.label }
+                    .distinct()
+                    .take(3)
+                    .joinToString(" + ")
+                zones.add(
+                    CoherentZone(
+                        id = "group_${component.sorted().joinToString("_")}",
+                        label = label,
+                        memberTaskIds = component,
+                        centerX = (minX + maxX) / 2f,
+                        centerY = (minY + maxY) / 2f,
+                        radiusX = max(0.14f, (maxX - minX) / 2f + 0.11f),
+                        radiusY = max(0.13f, (maxY - minY) / 2f + 0.10f),
+                    ),
+                )
+                groupedIds.addAll(component)
+            }
+        }
+
+        // 2) Peças coerentes isoladas (ex.: Geladeira no canto, Mesa central, Cama na parede)
+        for (item in items) {
+            if (item.taskId in coherentIds && item.taskId !in groupedIds && item.isRevealed) {
+                zones.add(
+                    CoherentZone(
+                        id = "solo_${item.taskId}",
+                        label = item.furnitureType.label,
+                        memberTaskIds = listOf(item.taskId),
+                        centerX = item.posX,
+                        centerY = item.posY,
+                        radiusX = 0.13f,
+                        radiusY = 0.11f,
+                    ),
+                )
+            }
+        }
+
+        return FurnitureCoherenceResult(
+            coherentTaskIds = coherentIds,
+            hintsByTaskId = hintsById,
+            links = eval.links,
+            zones = zones,
+        )
     }
 }
