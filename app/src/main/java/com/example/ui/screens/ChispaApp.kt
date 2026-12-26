@@ -282,6 +282,7 @@ fun ChispaApp(
                         onLaunchSituation = viewModel::launchSituation,
                         onOpenGrammar = { viewModel.navigateTo(AppRoute.GRAMMAR) },
                         onOpenReader = { viewModel.navigateTo(AppRoute.READER) },
+                        onOpenTasksBoard = { viewModel.navigateTo(AppRoute.TASKS_BOARD) },
                     )
                     AppRoute.READER -> ReaderScreen(
                         activeLanguage = activeLanguage,
@@ -422,6 +423,10 @@ fun ChispaApp(
                         onSyncCloud = viewModel::syncWithCloud,
                         onOpenAdmin = { viewModel.navigateTo(AppRoute.ADMIN) },
                         onRevealAdminIcon = viewModel::revealAdminIconInSettings,
+                        onOpenTasksBoard = { viewModel.navigateTo(AppRoute.TASKS_BOARD) },
+                    )
+                    AppRoute.TASKS_BOARD -> TasksBoardScreen(
+                        onBack = viewModel::navigateBack,
                     )
                     AppRoute.ADMIN -> AdminPanelScreen(
                         config = preferences.adminFilterConfig,

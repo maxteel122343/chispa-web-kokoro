@@ -535,6 +535,7 @@ enum class AppRoute {
     AUTH,
     ADMIN,
     READER,
+    TASKS_BOARD,
 }
 
 

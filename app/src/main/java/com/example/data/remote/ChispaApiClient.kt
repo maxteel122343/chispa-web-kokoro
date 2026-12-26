@@ -1251,4 +1251,299 @@ class ChispaApiClient(
             translatedText = translatedText,
         )
     }
+
+    suspend fun requestTaskBoardAssistant(
+        userText: String,
+        currentTasks: List<com.example.data.local.TaskItemEntity>,
+        history: List<ChatHistoryTurn> = emptyList(),
+        responseLanguageName: String = "Português (BR)",
+    ): com.example.data.model.TaskAssistantResult = withContext(Dispatchers.IO) {
+        val cleanInput = userText.trim()
+        if (cleanInput.isEmpty()) {
+            return@withContext com.example.data.model.TaskAssistantResult(
+                reply = "Pode falar comigo sobre qualquer assunto ou pedir para gerenciar suas tarefas.",
+                actions = emptyList(),
+                usedFallback = true,
+            )
+        }
+
+        val tasksBlock = if (currentTasks.isEmpty()) {
+            "(Nenhuma tarefa salva ainda.)"
+        } else {
+            currentTasks.take(40).joinToString("\n") { t ->
+                val status = if (t.isCompleted) "CONCLUIDA" else "PENDENTE"
+                "- id=${t.id} | status=$status | prioridade=${t.priority} | titulo=\"${t.title}\"" +
+                    (if (t.notes.isNotBlank()) " | nota=\"${t.notes.take(80)}\"" else "")
+            }
+        }
+
+        val systemPrompt = listOf(
+            "You are Chispa, a friendly, sharp, natural voice & chat AI companion.",
+            "The user can talk to you FREELY about ANY topic (life, news, ideas, studies, humor, advice, questions, feelings, everyday chat) AND can also ask you to manage their tasks or whiteboard notes.",
+            "Always reply naturally, directly, and conversationally in $responseLanguageName so it sounds great spoken aloud (1-3 clear sentences, NO markdown, NO asterisks, NO emojis). Never answer with a generic menu of what you can do unless the user asks what you can do.",
+            "Current user tasks (only reference or modify them when relevant to what the user said):",
+            tasksBlock,
+            "When possible, output ONLY a valid JSON object (no code fences, no extra prose) with this exact schema:",
+            "{\"reply\":\"natural conversational reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|list|add_note|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"noteText\":null}]}",
+            "Rules:",
+            "- If the user is just chatting, asking a question, or discussing any topic unrelated to tasks, answer freely and naturally in 'reply' with \"actions\": [].",
+            "- For 'create': set title (clean, short). Optional notes, priority (LOW/MEDIUM/HIGH), dueDateIso (YYYY-MM-DD).",
+            "- For 'complete', 'uncomplete', 'delete', 'update': match taskId from the list above whenever possible; also fill title as backup.",
+            "- For 'update': set newTitle and/or notes and/or priority.",
+            "- For 'list': return empty or list action and read the matching tasks concisely in reply.",
+            "- For 'add_note': put the concise note text in noteText to pin it onto the Lousa whiteboard.",
+            "- You can return multiple actions in one turn if the user asks for several things.",
+        ).joinToString("\n")
+
+        val messages = buildList {
+            add(ChatHistoryTurn("system", systemPrompt))
+            history.takeLast(10).forEach { add(ChatHistoryTurn(it.role, it.content.take(360))) }
+            add(ChatHistoryTurn("user", cleanInput))
+        }
+
+        val raw = callQwen(
+            messages = messages,
+            temperature = 0.65,
+            maxTokens = 600,
+        )
+
+        if (!raw.isNullOrBlank()) {
+            val parsed = parseTaskAssistantResponse(raw)
+            if (parsed != null) {
+                return@withContext parsed
+            }
+            // If the model answered in natural plain text instead of strict JSON, speak it directly!
+            val cleanPlain = stripMarkdownForSpeech(raw)
+                .replace(Regex("```(?:json)?", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (cleanPlain.isNotEmpty() && !cleanPlain.startsWith("{")) {
+                return@withContext com.example.data.model.TaskAssistantResult(
+                    reply = cleanPlain,
+                    actions = emptyList(),
+                    usedFallback = false,
+                )
+            }
+        }
+
+        // If structured JSON failed on a non-empty key, retry once as pure free conversation (no JSON)
+        if (isLiveAiEnabled()) {
+            val freeMessages = buildList {
+                add(
+                    ChatHistoryTurn(
+                        "system",
+                        "You are Chispa, a helpful, warm, sharp conversational AI speaking in $responseLanguageName. Answer the user's message directly and naturally about ANY topic in 1-3 concise spoken sentences. NO markdown, NO asterisks, NO emojis, NO JSON.",
+                    ),
+                )
+                history.takeLast(10).forEach { add(ChatHistoryTurn(it.role, it.content.take(360))) }
+                add(ChatHistoryTurn("user", cleanInput))
+            }
+            val freeRaw = callQwen(
+                messages = freeMessages,
+                temperature = 0.72,
+                maxTokens = 320,
+            )
+            if (!freeRaw.isNullOrBlank()) {
+                val cleanFree = stripMarkdownForSpeech(freeRaw).trim()
+                if (cleanFree.isNotEmpty()) {
+                    return@withContext com.example.data.model.TaskAssistantResult(
+                        reply = cleanFree,
+                        actions = emptyList(),
+                        usedFallback = false,
+                    )
+                }
+            }
+        }
+
+        buildLocalTaskFallback(cleanInput, currentTasks)
+    }
+
+    private fun parseTaskAssistantResponse(raw: String): com.example.data.model.TaskAssistantResult? {
+        val cleaned = raw
+            .removePrefix("```json")
+            .removePrefix("```JSON")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val strictParsed = runCatching {
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            val candidate = if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned
+            val obj = json.parseToJsonElement(candidate).jsonObject
+            val reply = obj["reply"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                .replace("*", "")
+            val actionsArr = obj["actions"] as? JsonArray
+            val actions = actionsArr?.mapNotNull { elem ->
+                val ao = elem as? JsonObject ?: return@mapNotNull null
+                val type = ao["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                if (type.isEmpty() || type == "none") return@mapNotNull null
+                com.example.data.model.TaskAssistantAction(
+                    type = type,
+                    taskId = ao["taskId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    title = ao["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    newTitle = ao["newTitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    notes = ao["notes"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    priority = ao["priority"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    dueDateIso = ao["dueDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    noteText = ao["noteText"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                )
+            }.orEmpty()
+            if (reply.isEmpty() && actions.isEmpty()) return@runCatching null
+            com.example.data.model.TaskAssistantResult(
+                reply = reply.ifEmpty { "Pronto!" },
+                actions = actions,
+                usedFallback = false,
+            )
+        }.getOrNull()
+        if (strictParsed != null) return strictParsed
+
+        // Salvage "reply" from slightly malformed JSON before falling back
+        val replyMatch = Regex("\"reply\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").find(cleaned)
+        if (replyMatch != null) {
+            val extracted = replyMatch.groupValues[1]
+                .replace("\\\"", "\"")
+                .replace("\\n", " ")
+                .replace("\\\\", "\\")
+                .trim()
+            if (extracted.isNotEmpty()) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = stripMarkdownForSpeech(extracted),
+                    actions = emptyList(),
+                    usedFallback = false,
+                )
+            }
+        }
+        return null
+    }
+
+    private fun buildLocalTaskFallback(
+        input: String,
+        tasks: List<com.example.data.local.TaskItemEntity>,
+    ): com.example.data.model.TaskAssistantResult {
+        val lower = input.lowercase().trim()
+        val addPrefixes = listOf(
+            "cria uma tarefa ", "criar tarefa ", "adiciona uma tarefa ", "adicionar tarefa ",
+            "adicionar ", "cria ", "criar ", "nova tarefa ", "add task ", "create task ",
+            "lembrete ", "lembrar de ", "anota ", "anotar ",
+        )
+        val notePrefixes = listOf(
+            "lousa ", "na lousa ", "escreve na lousa ", "nota na lousa ", "post-it ",
+        )
+        val completePrefixes = listOf(
+            "conclui ", "concluir ", "marcar como concluída ", "marcar concluída ", "marcar como concluida ",
+            "finaliza ", "finalizar ", "feita ", "done ", "complete ", "finish ",
+        )
+        val deletePrefixes = listOf(
+            "apaga ", "apagar ", "exclui ", "excluir ", "remove ", "remover ", "deleta ", "deletar ",
+            "delete ", "remove task ",
+        )
+
+        notePrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val content = input.substring(prefix.length).trim().trim(':', '-', ' ')
+            if (content.isNotEmpty()) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Anotei na lousa: $content.",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "add_note", noteText = content),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
+
+        deletePrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val query = input.substring(prefix.length)
+                .replace(Regex("^(a |o )?(tarefa|task)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val match = tasks.firstOrNull { it.title.contains(query, ignoreCase = true) }
+            if (match != null) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Tarefa \"${match.title}\" excluída.",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "delete", taskId = match.id, title = match.title),
+                    ),
+                    usedFallback = true,
+                )
+            }
+            return com.example.data.model.TaskAssistantResult(
+                reply = "Não encontrei nenhuma tarefa parecida com \"$query\" para excluir.",
+                actions = emptyList(),
+                usedFallback = true,
+            )
+        }
+
+        completePrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val query = input.substring(prefix.length)
+                .replace(Regex("^(a |o )?(tarefa|task)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val match = tasks.firstOrNull { !it.isCompleted && it.title.contains(query, ignoreCase = true) }
+                ?: tasks.firstOrNull { it.title.contains(query, ignoreCase = true) }
+            if (match != null) {
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Boa! Marquei \"${match.title}\" como concluída.",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(type = "complete", taskId = match.id, title = match.title),
+                    ),
+                    usedFallback = true,
+                )
+            }
+            return com.example.data.model.TaskAssistantResult(
+                reply = "Não encontrei a tarefa \"$query\" para concluir.",
+                actions = emptyList(),
+                usedFallback = true,
+            )
+        }
+
+        addPrefixes.firstOrNull { lower.startsWith(it) }?.let { prefix ->
+            val title = input.substring(prefix.length)
+                .replace(Regex("^(de |para |pra )+", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .trim(':', '-', ' ')
+                .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+            if (title.isNotEmpty()) {
+                val priority = when {
+                    lower.contains("urgente") || lower.contains("alta prioridade") -> "HIGH"
+                    lower.contains("baixa prioridade") -> "LOW"
+                    else -> "MEDIUM"
+                }
+                return com.example.data.model.TaskAssistantResult(
+                    reply = "Criei a tarefa \"$title\".",
+                    actions = listOf(
+                        com.example.data.model.TaskAssistantAction(
+                            type = "create",
+                            title = title,
+                            priority = priority,
+                        ),
+                    ),
+                    usedFallback = true,
+                )
+            }
+        }
+
+        if (lower.contains("quais") || lower.contains("lista") || lower.contains("minhas tarefas") ||
+            lower.contains("o que tenho") || lower.contains("pendentes") || lower.contains("my tasks")
+        ) {
+            val open = tasks.filter { !it.isCompleted }
+            val reply = if (open.isEmpty()) {
+                "Você não tem tarefas pendentes agora."
+            } else {
+                "Você tem ${open.size} pendente(s): " + open.take(5).joinToString(", ") { it.title } + "."
+            }
+            return com.example.data.model.TaskAssistantResult(
+                reply = reply,
+                actions = listOf(com.example.data.model.TaskAssistantAction(type = "list")),
+                usedFallback = true,
+            )
+        }
+
+        val diagnostic = if (!isLiveAiEnabled()) {
+            "A conversa livre com a IA está offline porque a chave QWEN_API_KEY não está configurada. Configure a chave nos Secrets para conversar sobre qualquer assunto."
+        } else {
+            "Não consegui alcançar a IA agora para responder livremente. Verifique sua conexão e tente novamente em instantes."
+        }
+        return com.example.data.model.TaskAssistantResult(
+            reply = diagnostic,
+            actions = emptyList(),
+            usedFallback = true,
+        )
+    }
 }

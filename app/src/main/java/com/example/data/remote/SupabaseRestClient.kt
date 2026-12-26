@@ -496,6 +496,219 @@ class SupabaseRestClient(
         }
     }
 
+    // =========================================================================
+    // Tasks & Lousa (Supabase sync — awaits user SQL table creation)
+    // =========================================================================
+
+    suspend fun upsertUserTasks(
+        accessToken: String,
+        userId: String,
+        tasks: List<com.example.data.local.TaskItemEntity>,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        val active = tasks.filter { !it.isDeleted }
+        if (active.isEmpty()) return@withContext Result.success(0)
+        runCatching {
+            val payload = buildJsonArray {
+                active.forEach { task ->
+                    add(
+                        buildJsonObject {
+                            put("id", task.id)
+                            put("user_id", userId)
+                            put("title", task.title)
+                            put("notes", task.notes)
+                            put("is_completed", task.isCompleted)
+                            put("priority", task.priority)
+                            if (task.dueDateIso != null) put("due_date_iso", task.dueDateIso)
+                            put("sort_order", task.sortOrder)
+                            put("created_at_epoch_ms", task.createdAtMs)
+                            put("updated_at_epoch_ms", task.updatedAtMs)
+                        },
+                    )
+                }
+            }
+            val req = Request.Builder()
+                .url("${supabaseUrl()}/rest/v1/user_tasks?on_conflict=id")
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Prefer", "resolution=merge-duplicates")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    throw IllegalStateException(formatTaskTableError(resp.code, raw, "user_tasks", "salvar tarefas"))
+                }
+                active.size
+            }
+        }
+    }
+
+    suspend fun fetchUserTasks(
+        accessToken: String,
+        userId: String,
+    ): Result<List<com.example.data.local.TaskItemEntity>> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        runCatching {
+            val encodedUser = URLEncoder.encode(userId, Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url(
+                    "${supabaseUrl()}/rest/v1/user_tasks" +
+                        "?select=id,title,notes,is_completed,priority,due_date_iso,sort_order,created_at_epoch_ms,updated_at_epoch_ms" +
+                        "&user_id=eq.$encodedUser&order=updated_at_epoch_ms.desc",
+                )
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(formatTaskTableError(resp.code, raw, "user_tasks", "buscar tarefas"))
+                }
+                val rows = json.parseToJsonElement(raw).jsonArray
+                rows.mapNotNull { elem ->
+                    val obj = elem.jsonObject
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val now = System.currentTimeMillis()
+                    val isDone = obj["is_completed"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
+                    com.example.data.local.TaskItemEntity(
+                        id = id,
+                        title = title,
+                        notes = obj["notes"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        isCompleted = isDone,
+                        priority = obj["priority"]?.jsonPrimitive?.contentOrNull ?: "MEDIUM",
+                        dueDateIso = obj["due_date_iso"]?.jsonPrimitive?.contentOrNull,
+                        sortOrder = obj["sort_order"]?.jsonPrimitive?.intOrNull ?: 0,
+                        pendingSync = false,
+                        isDeleted = false,
+                        createdAtMs = obj["created_at_epoch_ms"]?.jsonPrimitive?.longOrNull ?: now,
+                        updatedAtMs = obj["updated_at_epoch_ms"]?.jsonPrimitive?.longOrNull ?: now,
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun deleteUserTaskRemote(
+        accessToken: String,
+        userId: String,
+        taskId: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        runCatching {
+            val encodedUser = URLEncoder.encode(userId, Charsets.UTF_8.name())
+            val encodedId = URLEncoder.encode(taskId, Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url("${supabaseUrl()}/rest/v1/user_tasks?user_id=eq.$encodedUser&id=eq.$encodedId")
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .delete()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    throw IllegalStateException(formatTaskTableError(resp.code, raw, "user_tasks", "excluir tarefa"))
+                }
+                Unit
+            }
+        }
+    }
+
+    suspend fun upsertTaskBoard(
+        accessToken: String,
+        userId: String,
+        board: com.example.data.local.BoardStateEntity,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        runCatching {
+            val payload = buildJsonObject {
+                put("user_id", userId)
+                put("board_key", board.boardKey)
+                put("title", board.title)
+                put("payload_json", board.payloadJson)
+                put("updated_at_epoch_ms", board.updatedAtMs)
+            }
+            val req = Request.Builder()
+                .url("${supabaseUrl()}/rest/v1/task_boards?on_conflict=user_id,board_key")
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Prefer", "resolution=merge-duplicates")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    throw IllegalStateException(formatTaskTableError(resp.code, raw, "task_boards", "salvar lousa"))
+                }
+                Unit
+            }
+        }
+    }
+
+    suspend fun fetchTaskBoard(
+        accessToken: String,
+        userId: String,
+        boardKey: String = "default",
+    ): Result<com.example.data.local.BoardStateEntity?> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        }
+        runCatching {
+            val encodedUser = URLEncoder.encode(userId, Charsets.UTF_8.name())
+            val encodedKey = URLEncoder.encode(boardKey, Charsets.UTF_8.name())
+            val req = Request.Builder()
+                .url(
+                    "${supabaseUrl()}/rest/v1/task_boards" +
+                        "?select=board_key,title,payload_json,updated_at_epoch_ms" +
+                        "&user_id=eq.$encodedUser&board_key=eq.$encodedKey&limit=1",
+                )
+                .addHeader("apikey", supabaseAnonKey())
+                .addHeader("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException(formatTaskTableError(resp.code, raw, "task_boards", "buscar lousa"))
+                }
+                val row = json.parseToJsonElement(raw).jsonArray.firstOrNull()?.jsonObject
+                    ?: return@use null
+                com.example.data.local.BoardStateEntity(
+                    boardKey = row["board_key"]?.jsonPrimitive?.contentOrNull ?: boardKey,
+                    title = row["title"]?.jsonPrimitive?.contentOrNull ?: "Lousa Chispa",
+                    payloadJson = row["payload_json"]?.jsonPrimitive?.contentOrNull
+                        ?: "{\"strokes\":[],\"notes\":[]}",
+                    pendingSync = false,
+                    updatedAtMs = row["updated_at_epoch_ms"]?.jsonPrimitive?.longOrNull
+                        ?: System.currentTimeMillis(),
+                )
+            }
+        }
+    }
+
+    private fun formatTaskTableError(code: Int, raw: String, table: String, action: String): String {
+        val missingTable = code == 404 ||
+            raw.contains("PGRST205", ignoreCase = true) ||
+            raw.contains("does not exist", ignoreCase = true)
+        return if (missingTable) {
+            "Tabela $table ainda não existe no Supabase. Os dados continuam salvos localmente e serão sincronizados após rodar o SQL."
+        } else {
+            extractError(raw, "Erro HTTP $code ao $action.")
+        }
+    }
+
     private fun postTable(accessToken: String, path: String, body: String, upsert: Boolean): Boolean {
         val builder = Request.Builder()
             .url("${supabaseUrl()}/rest/v1/$path")

@@ -24,6 +24,8 @@ class ChispaApplication : Application() {
         private set
     lateinit var speechEngine: VoiceSpeechEngine
         private set
+    lateinit var tasksRepository: com.example.data.repository.TasksRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -34,6 +36,12 @@ class ChispaApplication : Application() {
         ttsClient = KokoroTtsClient(this)
         supabaseClient = SupabaseRestClient()
         speechEngine = VoiceSpeechEngine(this)
+        tasksRepository = com.example.data.repository.TasksRepository(
+            db = database,
+            preferencesStore = preferencesStore,
+            apiClient = apiClient,
+            supabaseClient = supabaseClient,
+        )
         com.example.data.reader.ReaderDocumentProcessor.cleanupOrphanedTempFiles(this)
     }
 

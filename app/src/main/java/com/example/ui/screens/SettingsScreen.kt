@@ -124,6 +124,7 @@ fun SettingsScreen(
     onSyncCloud: () -> Unit,
     onOpenAdmin: () -> Unit,
     onRevealAdminIcon: () -> Unit,
+    onOpenTasksBoard: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -196,6 +197,34 @@ fun SettingsScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = ChispaInk)
                 }
                 Text("Settings", style = MaterialTheme.typography.headlineSmall.copy(fontFamily = DisplayFontFamily))
+            }
+
+            // Tasks / Lousa floating overlay entry card
+            ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Tasks / Lousa · Overlay", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Overlay flutuante real (microfone contínuo, chat, lousa e tarefas).",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkSecondary),
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    OutlinedButton(
+                        onClick = onOpenTasksBoard,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_open_tasks_board_button"),
+                    ) {
+                        Text("Abrir", color = ChispaInk)
+                    }
+                }
             }
 
             // Optional Supabase Auth & Sync

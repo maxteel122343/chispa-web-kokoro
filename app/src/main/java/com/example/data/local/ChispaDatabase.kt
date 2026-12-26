@@ -21,8 +21,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PhrasebookEntryEntity::class,
         SituationHistoryEntity::class,
         ReaderDocumentHistoryEntity::class,
+        TaskItemEntity::class,
+        BoardStateEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class ChispaDatabase : RoomDatabase() {
@@ -38,6 +40,8 @@ abstract class ChispaDatabase : RoomDatabase() {
     abstract fun phrasebookDao(): PhrasebookDao
     abstract fun situationHistoryDao(): SituationHistoryDao
     abstract fun readerDocumentHistoryDao(): ReaderDocumentHistoryDao
+    abstract fun taskItemDao(): TaskItemDao
+    abstract fun boardStateDao(): BoardStateDao
 
     companion object {
         @Volatile
@@ -71,6 +75,41 @@ abstract class ChispaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `user_tasks` (
+                        `id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `isCompleted` INTEGER NOT NULL,
+                        `priority` TEXT NOT NULL,
+                        `dueDateIso` TEXT,
+                        `sortOrder` INTEGER NOT NULL,
+                        `pendingSync` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `task_boards` (
+                        `boardKey` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `pendingSync` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`boardKey`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun getInstance(context: Context): ChispaDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -78,7 +117,7 @@ abstract class ChispaDatabase : RoomDatabase() {
                     ChispaDatabase::class.java,
                     "chispa_db.sqlite",
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

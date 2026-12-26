@@ -90,6 +90,7 @@ fun StudyScreen(
     onLaunchSituation: (StudySituation) -> Unit,
     onOpenGrammar: () -> Unit,
     onOpenReader: () -> Unit,
+    onOpenTasksBoard: () -> Unit = {},
 ) {
     var selectedCategory by remember { mutableStateOf("all") }
     var showPlacement by remember { mutableStateOf(false) }
@@ -215,6 +216,20 @@ fun StudyScreen(
                     Icon(Icons.Default.MenuBook, contentDescription = null, tint = ChispaSparkDark, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Reader · PDF & Audio", color = ChispaInk)
+                }
+
+                OutlinedButton(
+                    onClick = onOpenTasksBoard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .testTag("open_tasks_board_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, ChispaBorder),
+                ) {
+                    Icon(Icons.Default.Assignment, contentDescription = null, tint = ChispaSparkDark, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Tasks / Lousa · Overlay", color = ChispaInk)
                 }
             }
         }
