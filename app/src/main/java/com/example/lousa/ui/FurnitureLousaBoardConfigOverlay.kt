@@ -22,14 +22,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixNormal
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.HistoryToggleOff
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -73,6 +78,24 @@ private val BoardCfgTeal = Color(0xFF14B8A6)
 private val BoardCfgMint = Color(0xFF34D399)
 private val BoardCfgAmber = Color(0xFFF59E0B)
 
+private val BoardBgColorOptions = listOf(
+    "Branca" to 0xFFFFFFFFL,
+    "Creme" to 0xFFF8FAFCL,
+    "Cinza" to 0xFFE2E8F0L,
+    "Menta" to 0xFFECFDF5L,
+    "Azul" to 0xFF0C1524L,
+    "Escura" to 0xFF0A111DL,
+)
+
+private val MeshColorOptions = listOf(
+    "Preta" to 0xFF04060AL,
+    "Grafite" to 0xFF1E293BL,
+    "Marinho" to 0xFF0B1730L,
+    "Roxa" to 0xFF1E1030L,
+    "Verde" to 0xFF062019L,
+    "Clara" to 0xFFE2E8F0L,
+)
+
 /**
  * Painel de Config da Lousa (in-box, sem Dialog nativo, seguro dentro do overlay):
  * - Tamanho da borracha (P, M, G, GG + slider)
@@ -98,6 +121,8 @@ fun FurnitureLousaBoardConfigOverlay(
         var autoRecoverEnabled by remember(visible, settings) { mutableStateOf(settings.autoRecoverEnabled) }
         var autoRecoverDelayMs by remember(visible, settings) { mutableLongStateOf(settings.autoRecoverDelayMs) }
         var defaultTasksPerBoard by remember(visible, settings) { mutableIntStateOf(settings.defaultTasksPerBoard.coerceIn(0, 10)) }
+        var boardBgColorArgb by remember(visible, settings) { mutableLongStateOf(settings.boardBackgroundColorArgb) }
+        var meshColorArgb by remember(visible, settings) { mutableLongStateOf(settings.meshColorArgb) }
         var confirmDelete by remember(visible) { mutableStateOf(false) }
 
         Box(
@@ -402,6 +427,63 @@ fun FurnitureLousaBoardConfigOverlay(
                         }
                     }
 
+                    // 3b. Cores da Lousa e da Malha
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = BoardCfgCard,
+                        border = BorderStroke(1.dp, BoardCfgBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Palette, contentDescription = null, tint = BoardCfgTeal, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Cores da Lousa", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Cor da lousa (padrão: branca)", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    BoardBgColorOptions.forEach { (label, argb) ->
+                                        ColorSwatchChip(
+                                            label = label,
+                                            color = Color(argb),
+                                            selected = boardBgColorArgb == argb,
+                                            onClick = { boardBgColorArgb = argb },
+                                            testTag = "board_bg_color_${label.lowercase()}",
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = BoardCfgBorder.copy(alpha = 0.6f))
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Cor da malha que tampa (padrão: preta)", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    MeshColorOptions.forEach { (label, argb) ->
+                                        ColorSwatchChip(
+                                            label = label,
+                                            color = Color(argb),
+                                            selected = meshColorArgb == argb,
+                                            onClick = { meshColorArgb = argb },
+                                            testTag = "mesh_color_${label.lowercase()}",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Button(
                         onClick = {
                             onSaveSettings(
@@ -410,6 +492,8 @@ fun FurnitureLousaBoardConfigOverlay(
                                     autoRecoverEnabled = autoRecoverEnabled,
                                     autoRecoverDelayMs = autoRecoverDelayMs,
                                     defaultTasksPerBoard = defaultTasksPerBoard.coerceIn(0, 10),
+                                    boardBackgroundColorArgb = boardBgColorArgb,
+                                    meshColorArgb = meshColorArgb,
                                 ),
                             )
                             onDismiss()
@@ -512,5 +596,54 @@ fun FurnitureLousaBoardConfigOverlay(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ColorSwatchChip(
+    label: String,
+    color: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+    val lum = 0.299f * color.red + 0.587f * color.green + 0.114f * color.blue
+    val checkTint = if (lum > 0.55f) Color(0xFF0F172A) else Color.White
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .testTag(testTag),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(color)
+                .border(
+                    width = if (selected) 2.5.dp else 1.dp,
+                    color = if (selected) BoardCfgTeal else Color(0xFF64748B),
+                    shape = CircleShape,
+                ),
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selecionado",
+                    tint = checkTint,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = if (selected) BoardCfgTeal else Color(0xFFCBD5E1),
+            fontSize = 9.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
     }
 }

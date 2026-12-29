@@ -95,6 +95,8 @@ import com.example.lousa.model.FurnitureTaskState
 import com.example.lousa.model.WORLD_BOARD_SCALE
 import com.example.lousa.model.formatLousaDuration
 import kotlinx.coroutines.delay
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -127,6 +129,8 @@ private enum class BoardGestureMode {
 fun FurnitureLousaPanel(
     store: FurnitureLousaStore,
     onAiGuidanceSpeak: ((String) -> Unit)? = null,
+    isFullscreen: Boolean = false,
+    onToggleFullscreen: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by store.state.collectAsStateWithLifecycle()
@@ -136,6 +140,14 @@ fun FurnitureLousaPanel(
     val board = state.activeBoard
     val items = board?.items.orEmpty()
     val settings = state.settings
+    val boardBgColor = remember(settings.boardBackgroundColorArgb) { Color(settings.boardBackgroundColorArgb) }
+    val meshColor = remember(settings.meshColorArgb) { Color(settings.meshColorArgb) }
+    val isLightBoard = remember(boardBgColor) {
+        (0.299f * boardBgColor.red + 0.587f * boardBgColor.green + 0.114f * boardBgColor.blue) > 0.55f
+    }
+    val isLightMesh = remember(meshColor) {
+        (0.299f * meshColor.red + 0.587f * meshColor.green + 0.114f * meshColor.blue) > 0.55f
+    }
     val visibleIndices = remember(state) { store.visibleBoardIndices(state) }
     val visibleCount = visibleIndices.size.coerceAtLeast(1)
     val boardCount = state.boards.size.coerceAtLeast(1)
@@ -193,8 +205,8 @@ fun FurnitureLousaPanel(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 6.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(horizontal = if (isFullscreen) 2.dp else 6.dp, vertical = if (isFullscreen) 2.dp else 5.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isFullscreen) 4.dp else 5.dp),
         ) {
             // Barra superior compacta: navegação entre lousas + Finalizar/Reabrir + Config da lousa
             Surface(
@@ -335,7 +347,19 @@ fun FurnitureLousaPanel(
                         }
                     }
 
-                    // Ícone Config da Lousa (tamanho borracha + auto-fechar malha)
+                    // Ícone Tela inteira (diretamente ao lado do botão Finalizar / Reabrir)
+                    if (onToggleFullscreen != null) {
+                        CompactToolbarIcon(
+                            icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                            contentDescription = if (isFullscreen) "Sair da tela inteira" else "Lousa em tela inteira",
+                            tint = if (isFullscreen) AmberAccent else Color(0xFF38BDF8),
+                            enabled = true,
+                            onClick = onToggleFullscreen,
+                            testTag = "lousa_fullscreen_button",
+                        )
+                    }
+
+                    // Ícone Config da Lousa (tamanho borracha + auto-fechar malha + cores)
                     CompactToolbarIcon(
                         icon = Icons.Default.Tune,
                         contentDescription = "Configurações da lousa",
@@ -403,9 +427,9 @@ fun FurnitureLousaPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .border(1.dp, if (board?.isCompleted == true) MintAccent.copy(alpha = 0.45f) else SlateBorder, RoundedCornerShape(14.dp))
-                    .background(Color(0xFF0C1524)),
+                    .clip(RoundedCornerShape(if (isFullscreen) 10.dp else 14.dp))
+                    .border(1.dp, if (board?.isCompleted == true) MintAccent.copy(alpha = 0.45f) else SlateBorder, RoundedCornerShape(if (isFullscreen) 10.dp else 14.dp))
+                    .background(boardBgColor),
             ) {
                 val viewW = constraints.maxWidth.coerceAtLeast(1).toFloat()
                 val viewH = constraints.maxHeight.coerceAtLeast(1).toFloat()
@@ -417,24 +441,27 @@ fun FurnitureLousaPanel(
                 val camY = panY * worldH
 
                 // Camada 1: Planta baixa 4x + zonas coerentes destacadas + linhas guia
+                val gridLineColor = if (isLightBoard) Color(0x180F172A) else Color(0x1A2A4365)
+                val outerBorderColor = if (isLightBoard) Color(0x660284C7) else Color(0x6638BDF8)
+                val quadrantColor = if (isLightBoard) Color(0x280284C7) else Color(0x2238BDF8)
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val gridStep = 44f
                     val startX = -(camX % gridStep)
                     var gx = startX
                     while (gx < size.width) {
-                        drawLine(Color(0x1A2A4365), Offset(gx, 0f), Offset(gx, size.height), 1f)
+                        drawLine(gridLineColor, Offset(gx, 0f), Offset(gx, size.height), 1f)
                         gx += gridStep
                     }
                     val startY = -(camY % gridStep)
                     var gy = startY
                     while (gy < size.height) {
-                        drawLine(Color(0x1A2A4365), Offset(0f, gy), Offset(size.width, gy), 1f)
+                        drawLine(gridLineColor, Offset(0f, gy), Offset(size.width, gy), 1f)
                         gy += gridStep
                     }
 
                     // Moldura externa real da planta 4x
                     drawRoundRect(
-                        color = Color(0x6638BDF8),
+                        color = outerBorderColor,
                         topLeft = Offset(10f - camX, 10f - camY),
                         size = Size(worldW - 20f, worldH - 20f),
                         cornerRadius = CornerRadius(28f, 28f),
@@ -443,14 +470,14 @@ fun FurnitureLousaPanel(
 
                     // Divisórias sutis dos 4 quadrantes
                     drawLine(
-                        color = Color(0x2238BDF8),
+                        color = quadrantColor,
                         start = Offset(worldW / 2f - camX, 12f - camY),
                         end = Offset(worldW / 2f - camX, worldH - 12f - camY),
                         strokeWidth = 2f,
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 12f)),
                     )
                     drawLine(
-                        color = Color(0x2238BDF8),
+                        color = quadrantColor,
                         start = Offset(12f - camX, worldH / 2f - camY),
                         end = Offset(worldW - 12f - camX, worldH / 2f - camY),
                         strokeWidth = 2f,
@@ -521,26 +548,27 @@ fun FurnitureLousaPanel(
                     )
                 }
 
-                // Camada 3: Malha preta opaca apagável (móveis CONCLUÍDOS sempre furam a malha para ficarem visíveis!)
+                // Camada 3: Malha opaca apagável (móveis CONCLUÍDOS sempre furam a malha para ficarem visíveis!)
+                val meshWeaveColor = if (isLightMesh) Color(0x180F172A) else Color(0x18FFFFFF)
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen),
                 ) {
-                    drawRect(color = MeshBlack)
+                    drawRect(color = meshColor)
 
-                    // Textura sutil da malha preta trançada ancorada ao mundo 4x
+                    // Textura sutil da malha trançada ancorada ao mundo 4x
                     val step = 18f
                     val ox = -(camX % step)
                     var gx = ox
                     while (gx < size.width) {
-                        drawLine(Color(0x18FFFFFF), Offset(gx, 0f), Offset(gx, size.height), 1f)
+                        drawLine(meshWeaveColor, Offset(gx, 0f), Offset(gx, size.height), 1f)
                         gx += step
                     }
                     val oy = -(camY % step)
                     var gy = oy
                     while (gy < size.height) {
-                        drawLine(Color(0x18FFFFFF), Offset(0f, gy), Offset(size.width, gy), 1f)
+                        drawLine(meshWeaveColor, Offset(0f, gy), Offset(size.width, gy), 1f)
                         gy += step
                     }
 

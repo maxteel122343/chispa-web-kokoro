@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,6 +76,7 @@ import com.example.data.model.TtsVoiceMode
 import com.example.data.remote.KokoroTtsClient
 import com.example.data.speech.VoiceSpeechEngine
 import com.example.overlay.TasksOverlayService
+import com.example.lousa.data.TaskAlarmSermonEngine.SpeakerOwner
 import com.example.lousa.ui.FurnitureLousaPanel
 import com.example.ui.components.ChispaCard
 import com.example.ui.components.TaskChatPanel
@@ -115,6 +117,7 @@ fun TasksBoardScreen(
     val overlayRunning by TasksOverlayService.isRunning.collectAsStateWithLifecycle()
 
     var selectedMode by remember { mutableStateOf(OverlayPanelMode.TASKS) }
+    var isLousaFullscreen by remember { mutableStateOf(false) }
     var canOverlay by remember { mutableStateOf(TasksOverlayService.canDrawOverlays(context)) }
     var hasMic by remember {
         mutableStateOf(
@@ -137,6 +140,7 @@ fun TasksBoardScreen(
         continuousActive = false
         inScreenSpeech.stopListening()
         inScreenTts.stopAll()
+        app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
         voiceStatus = TaskVoiceStatus.IDLE
         audioLevel = 0f
         partialTranscript = ""
@@ -174,7 +178,13 @@ fun TasksBoardScreen(
                         KokoroHelpers.recommendedKokoroVoice(prefs.effectiveExplanationLanguageCode())
                             ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
                     }
+                    if (TasksOverlayService.isRunning.value) {
+                        voiceStatus = TaskVoiceStatus.IDLE
+                        return@launch
+                    }
                     inScreenSpeech.stopListening()
+                    inScreenSpeech.releaseMediaMuteNow()
+                    app.tasksRepository.alarmEngine.claimSpeaker(SpeakerOwner.MAIN_SCREEN)
                     voiceStatus = TaskVoiceStatus.SPEAKING
                     inScreenTts.speak(
                         scope = scope,
@@ -183,13 +193,16 @@ fun TasksBoardScreen(
                         voiceMode = prefs.ttsVoiceMode,
                         kokoroVoiceId = voiceId,
                         onFinished = {
+                            app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
                             voiceStatus = TaskVoiceStatus.IDLE
                             scope.launch {
                                 delay(550L)
                                 if (continuousActive) startInScreenListen()
                             }
                         },
-                        onError = {
+                        onError = { errMsg ->
+                            Log.w("TasksBoardScreen", "Kokoro TTS error in voice loop: $errMsg")
+                            voiceError = "Kokoro falhou — usando voz do sistema. ($errMsg)"
                             if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && continuousActive) {
                                 inScreenTts.speak(
                                     scope = scope,
@@ -204,7 +217,9 @@ fun TasksBoardScreen(
                                             if (continuousActive) startInScreenListen()
                                         }
                                     },
-                                    onError = {
+                                    onError = { sysErr ->
+                                        Log.e("TasksBoardScreen", "System TTS fallback error: $sysErr")
+                                        voiceError = sysErr
                                         voiceStatus = TaskVoiceStatus.IDLE
                                         scope.launch {
                                             delay(650L)
@@ -228,6 +243,7 @@ fun TasksBoardScreen(
                 autoSubmitOnSilence = true,
                 silenceMs = 2800L,
                 patientUtteranceMode = true,
+                muteCueSounds = prefs.muteVoiceCueSounds,
                 onPartial = { p -> partialTranscript = p },
                 onFinal = { finalText ->
                     partialTranscript = ""
@@ -340,6 +356,32 @@ fun TasksBoardScreen(
         if (selectedMode != OverlayPanelMode.VOICE && continuousActive) {
             stopInScreenVoice()
         }
+        if (selectedMode != OverlayPanelMode.BOARD && isLousaFullscreen) {
+            isLousaFullscreen = false
+        }
+    }
+
+    // Para imediatamente a fala da IA quando o usuário clica em "Parar notificação" / "Dispensar"
+    LaunchedEffect(Unit) {
+        app.tasksRepository.alarmEngine.stopSpeechEvents.collect {
+            inScreenTts.stopAll()
+            app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
+            if (voiceStatus == TaskVoiceStatus.SPEAKING) {
+                voiceStatus = TaskVoiceStatus.IDLE
+            }
+        }
+    }
+
+    // Garante voz única: se o overlay assumir a fala, a tela principal silencia na hora
+    LaunchedEffect(Unit) {
+        app.tasksRepository.alarmEngine.stopOtherSpeakerEvents.collect { newOwner ->
+            if (newOwner != SpeakerOwner.MAIN_SCREEN) {
+                inScreenTts.stopAll()
+                if (voiceStatus == TaskVoiceStatus.SPEAKING) {
+                    voiceStatus = TaskVoiceStatus.IDLE
+                }
+            }
+        }
     }
 
     // Fala automaticamente avisos/sermões pela voz da IA quando o overlay não está cuidando disso
@@ -353,13 +395,20 @@ fun TasksBoardScreen(
                         ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
                 }
                 if (continuousActive) inScreenSpeech.stopListening()
+                inScreenSpeech.releaseMediaMuteNow()
+                app.tasksRepository.alarmEngine.claimSpeaker(SpeakerOwner.MAIN_SCREEN)
+                app.tasksRepository.alarmEngine.markSpeechPlaybackStarted()
                 inScreenTts.speak(
                     scope = scope,
                     text = spoken,
                     languageCode = langCode,
                     voiceMode = prefs.ttsVoiceMode,
                     kokoroVoiceId = voiceId,
+                    onStarted = {
+                        app.tasksRepository.alarmEngine.markSpeechPlaybackStarted()
+                    },
                     onFinished = {
+                        app.tasksRepository.alarmEngine.markSpeechPlaybackFinished()
                         if (continuousActive) {
                             scope.launch {
                                 delay(500L)
@@ -367,17 +416,99 @@ fun TasksBoardScreen(
                             }
                         }
                     },
-                    onError = {
-                        if (continuousActive) {
-                            scope.launch {
-                                delay(500L)
-                                if (continuousActive) startInScreenListen()
+                    onError = { errMsg ->
+                        Log.w("TasksBoardScreen", "Kokoro TTS error on alarm/backtime speech: $errMsg")
+                        voiceError = "Kokoro falhou — usando voz do sistema. ($errMsg)"
+                        if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                            inScreenTts.speak(
+                                scope = scope,
+                                text = spoken,
+                                languageCode = langCode,
+                                voiceMode = TtsVoiceMode.SYSTEM,
+                                kokoroVoiceId = null,
+                                onStarted = {
+                                    app.tasksRepository.alarmEngine.markSpeechPlaybackStarted()
+                                },
+                                onFinished = {
+                                    app.tasksRepository.alarmEngine.markSpeechPlaybackFinished()
+                                    if (continuousActive) {
+                                        scope.launch {
+                                            delay(500L)
+                                            if (continuousActive) startInScreenListen()
+                                        }
+                                    }
+                                },
+                                onError = { sysErr ->
+                                    app.tasksRepository.alarmEngine.markSpeechPlaybackFinished()
+                                    Log.e("TasksBoardScreen", "System TTS fallback error on alarm speech: $sysErr")
+                                    if (continuousActive) {
+                                        scope.launch {
+                                            delay(500L)
+                                            if (continuousActive) startInScreenListen()
+                                        }
+                                    }
+                                },
+                            )
+                        } else {
+                            app.tasksRepository.alarmEngine.markSpeechPlaybackFinished()
+                            if (continuousActive) {
+                                scope.launch {
+                                    delay(500L)
+                                    if (continuousActive) startInScreenListen()
+                                }
                             }
                         }
                     },
                 )
             }
         }
+    }
+
+    if (isLousaFullscreen && selectedMode == OverlayPanelMode.BOARD) {
+        BackHandler { isLousaFullscreen = false }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ChispaCream),
+        ) {
+            FurnitureLousaPanel(
+                store = app.tasksRepository.furnitureLousa,
+                isFullscreen = true,
+                onToggleFullscreen = { isLousaFullscreen = false },
+                onAiGuidanceSpeak = { guidance ->
+                    if (continuousActive) {
+                        scope.launch {
+                            val prefs = app.preferencesStore.current()
+                            val langCode = prefs.effectiveExplanationLanguageCode()
+                            val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
+                                KokoroHelpers.recommendedKokoroVoice(langCode)
+                                    ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
+                            }
+                            inScreenTts.speak(
+                                scope = scope,
+                                text = guidance,
+                                languageCode = langCode,
+                                voiceMode = prefs.ttsVoiceMode,
+                                kokoroVoiceId = voiceId,
+                                onError = { errMsg ->
+                                    Log.w("TasksBoardScreen", "Kokoro TTS error on Lousa guidance: $errMsg")
+                                    if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                                        inScreenTts.speak(
+                                            scope = scope,
+                                            text = guidance,
+                                            languageCode = langCode,
+                                            voiceMode = TtsVoiceMode.SYSTEM,
+                                            kokoroVoiceId = null,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        }
+        return
     }
 
     Column(
@@ -599,6 +730,8 @@ fun TasksBoardScreen(
                         )
                         OverlayPanelMode.BOARD -> FurnitureLousaPanel(
                             store = app.tasksRepository.furnitureLousa,
+                            isFullscreen = isLousaFullscreen,
+                            onToggleFullscreen = { isLousaFullscreen = !isLousaFullscreen },
                             onAiGuidanceSpeak = { guidance ->
                                 if (continuousActive) {
                                     scope.launch {
@@ -614,6 +747,18 @@ fun TasksBoardScreen(
                                             languageCode = langCode,
                                             voiceMode = prefs.ttsVoiceMode,
                                             kokoroVoiceId = voiceId,
+                                            onError = { errMsg ->
+                                                Log.w("TasksBoardScreen", "Kokoro TTS error on Lousa guidance: $errMsg")
+                                                if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                                                    inScreenTts.speak(
+                                                        scope = scope,
+                                                        text = guidance,
+                                                        languageCode = langCode,
+                                                        voiceMode = TtsVoiceMode.SYSTEM,
+                                                        kokoroVoiceId = null,
+                                                    )
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -623,6 +768,9 @@ fun TasksBoardScreen(
                             val lousaState by app.tasksRepository.furnitureLousa.state.collectAsStateWithLifecycle()
                             val alarmBanner by app.tasksRepository.alarmEngine.activeBanner.collectAsStateWithLifecycle()
                             val backtimeSession by app.tasksRepository.alarmEngine.backtimeSession.collectAsStateWithLifecycle()
+                            val smartAlarmSession by app.tasksRepository.alarmEngine.smartAlarmSession.collectAsStateWithLifecycle()
+                            val activeCheckSession by app.tasksRepository.alarmEngine.activeCheckSession.collectAsStateWithLifecycle()
+                            val pendingWeekProposal by app.tasksRepository.pendingWeekProposal.collectAsStateWithLifecycle()
                             val metaMap = remember(lousaState) { app.tasksRepository.furnitureLousa.allMetadataByTaskId() }
                             val dailyTaskIdsSet = remember(lousaState.dailyMode.dailyTaskIds) {
                                 lousaState.dailyMode.dailyTaskIds.toSet()
@@ -660,7 +808,30 @@ fun TasksBoardScreen(
                                             updateExpiresAt = true,
                                             scheduleType = payload.scheduleType,
                                             alarm = payload.alarm,
+                                            durationMinutes = payload.durationMinutes,
+                                            startTimeText = payload.startTimeText,
+                                            recurrence = payload.recurrence,
+                                            categoryId = payload.categoryId,
+                                            updateCategory = true,
+                                            subcategoryId = payload.subcategoryId,
+                                            updateSubcategory = true,
+                                            deadlineAtMs = payload.deadlineAtMs,
+                                            deadlineDateIso = payload.deadlineDateIso,
+                                            deadlineTimeText = payload.deadlineTimeText,
+                                            updateDeadline = true,
+                                            linkingEnabled = payload.linkingEnabled,
+                                            links = payload.links,
+                                            parentTaskId = payload.parentTaskId,
+                                            updateParentTask = true,
                                         )
+                                        payload.newSubtaskTitles.forEach { subTitle ->
+                                            app.tasksRepository.createSubtask(
+                                                parentTaskId = created.id,
+                                                title = subTitle,
+                                                categoryId = payload.categoryId,
+                                                subcategoryId = payload.subcategoryId,
+                                            )
+                                        }
                                         app.tasksRepository.rescheduleAlarmForTask(created.id)
                                     }
                                 },
@@ -684,7 +855,30 @@ fun TasksBoardScreen(
                                             updateExpiresAt = true,
                                             scheduleType = payload.scheduleType,
                                             alarm = payload.alarm,
+                                            durationMinutes = payload.durationMinutes,
+                                            startTimeText = payload.startTimeText,
+                                            recurrence = payload.recurrence,
+                                            categoryId = payload.categoryId,
+                                            updateCategory = true,
+                                            subcategoryId = payload.subcategoryId,
+                                            updateSubcategory = true,
+                                            deadlineAtMs = payload.deadlineAtMs,
+                                            deadlineDateIso = payload.deadlineDateIso,
+                                            deadlineTimeText = payload.deadlineTimeText,
+                                            updateDeadline = true,
+                                            linkingEnabled = payload.linkingEnabled,
+                                            links = payload.links,
+                                            parentTaskId = payload.parentTaskId,
+                                            updateParentTask = true,
                                         )
+                                        payload.newSubtaskTitles.forEach { subTitle ->
+                                            app.tasksRepository.createSubtask(
+                                                parentTaskId = id,
+                                                title = subTitle,
+                                                categoryId = payload.categoryId,
+                                                subcategoryId = payload.subcategoryId,
+                                            )
+                                        }
                                         app.tasksRepository.rescheduleAlarmForTask(id)
                                     }
                                 },
@@ -707,6 +901,74 @@ fun TasksBoardScreen(
                                     scope.launch { app.tasksRepository.submitBacktimeAnswer(ans, emitVoice = true) }
                                 },
                                 onDismissBacktime = { app.tasksRepository.alarmEngine.dismissBacktimeSession() },
+                                smartAlarm = lousaState.smartAlarm,
+                                smartAlarmSession = smartAlarmSession,
+                                activeCheckSession = activeCheckSession,
+                                onSaveSmartAlarm = { next -> app.tasksRepository.furnitureLousa.updateSmartAlarmSettings(next) },
+                                onTestSmartAlarm = { cfg -> app.tasksRepository.triggerTestSmartAlarm(cfg) },
+                                onReplySmartAlarm = { ans ->
+                                    scope.launch { app.tasksRepository.submitSmartAlarmReply(ans, emitVoice = true) }
+                                },
+                                onDismissSmartAlarm = { app.tasksRepository.alarmEngine.dismissSmartAlarm() },
+                                onStopNotification = { app.tasksRepository.alarmEngine.stopNotificationOnly() },
+                                onCompleteCheckStep = { app.tasksRepository.completeCurrentCheckStep() },
+                                onDismissCheckSession = { app.tasksRepository.dismissCheckSession() },
+                                onStartTask = { id -> app.tasksRepository.furnitureLousa.startTask(id) {} },
+                                onPauseTask = { id -> app.tasksRepository.furnitureLousa.stopTask(id) },
+                                onMarkCompleted = { id ->
+                                    app.tasksRepository.furnitureLousa.markCompleted(id)
+                                    app.tasksRepository.rescheduleAlarmForTask(id)
+                                },
+                                onMarkNotCompleted = { id ->
+                                    app.tasksRepository.furnitureLousa.markNotCompleted(id)
+                                    app.tasksRepository.rescheduleAlarmForTask(id)
+                                },
+                                onToggleTaskAlarm = { id, dateIso -> app.tasksRepository.toggleTaskAlarm(id, dateIso) },
+                                pendingWeekProposal = pendingWeekProposal,
+                                onConfirmWeekProposal = {
+                                    scope.launch { app.tasksRepository.confirmPendingWeekSchedule() }
+                                },
+                                onDismissWeekProposal = { app.tasksRepository.dismissPendingWeekSchedule() },
+                                categories = lousaState.categories,
+                                subcategories = lousaState.subcategories,
+                                onCreateCategory = { name, color -> app.tasksRepository.furnitureLousa.addCategory(name, color) },
+                                onCreateSubcategory = { catId, name, color -> app.tasksRepository.furnitureLousa.addSubcategory(catId, name, color) },
+                                onDeleteCategory = { catId -> app.tasksRepository.furnitureLousa.deleteCategory(catId) },
+                                onDeleteSubcategory = { subId -> app.tasksRepository.furnitureLousa.deleteSubcategory(subId) },
+                                onCreateSubtask = { parentId, subTitle ->
+                                    scope.launch { app.tasksRepository.createSubtask(parentId, subTitle) }
+                                },
+                                dailyPacks = lousaState.dailyPacks,
+                                activeDailyPackId = lousaState.activeDailyPackId,
+                                onCreateDailyPack = { name, taskIds, days ->
+                                    app.tasksRepository.furnitureLousa.createDailyPack(name, taskIds, days)
+                                },
+                                onUpdateDailyPack = { id, name, taskIds, days ->
+                                    app.tasksRepository.furnitureLousa.updateDailyPack(id, name, taskIds, days)
+                                },
+                                onDeleteDailyPack = { id ->
+                                    app.tasksRepository.furnitureLousa.deleteDailyPack(id)
+                                },
+                                onActivateDailyPack = { id ->
+                                    app.tasksRepository.furnitureLousa.activateDailyPack(id)
+                                },
+                                onDeactivateDailyPackToDefault = {
+                                    app.tasksRepository.furnitureLousa.deactivateDailyPackToDefault()
+                                },
+                                pinnedFilterTab = lousaState.pinnedFilterTab,
+                                taskOrderByTab = lousaState.taskOrderByTab,
+                                onSetPinnedFilterTab = { key ->
+                                    app.tasksRepository.furnitureLousa.setPinnedFilterTab(key)
+                                },
+                                onToggleTaskPinned = { id ->
+                                    app.tasksRepository.furnitureLousa.toggleTaskPinned(id)
+                                },
+                                onAssignTaskCategory = { taskId, catId, subId ->
+                                    app.tasksRepository.furnitureLousa.assignTaskCategory(taskId, catId, subId)
+                                },
+                                onMoveTaskInTabOrder = { tabKey, visibleIds, taskId, dir ->
+                                    app.tasksRepository.furnitureLousa.moveTaskInTabOrder(tabKey, visibleIds, taskId, dir)
+                                },
                             )
                         }
                     }

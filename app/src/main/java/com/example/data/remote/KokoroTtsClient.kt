@@ -2,11 +2,15 @@ package com.example.data.remote
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import com.example.BuildConfig
 import com.example.data.model.KokoroVoice
 import com.example.data.model.TtsVoiceMode
@@ -62,6 +66,10 @@ class KokoroTtsClient(
     private var activeJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
     private var tempAudioFile: File? = null
+    private val audioManager: AudioManager? =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
 
     private var systemTts: TextToSpeech? = null
     @Volatile
@@ -92,6 +100,9 @@ class KokoroTtsClient(
             val pending = pendingSystemSpeech
             pendingSystemSpeech = null
             mainHandler.post { pending?.invoke() }
+        } else {
+            Log.w(TAG, "System TextToSpeech init failed with status=$status")
+            pendingSystemSpeech = null
         }
     }
 
@@ -173,23 +184,27 @@ class KokoroTtsClient(
             .addHeader("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMediaType))
         val apiKey = BuildConfig.KOKORO_TTS_API_KEY.trim()
-        if (apiKey.isNotEmpty() && !apiKey.uppercase().contains("DEFAULT_VALUE")) {
+        val hasApiKey = apiKey.isNotEmpty() && !apiKey.uppercase().contains("DEFAULT_VALUE")
+        if (hasApiKey) {
             reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+        } else {
+            Log.w(TAG, "KOKORO_TTS_API_KEY is empty; endpoint may reject with HTTP 401")
         }
+        val endpoint = speechEndpoint()
         val call = httpClient.newCall(reqBuilder.build())
         activeCalls.add(call)
         try {
             val bytes = call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val errMsg = runCatching {
-                        val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                        obj["error"]?.jsonPrimitive?.contentOrNull
-                    }.getOrNull() ?: "Kokoro TTS returned HTTP ${resp.code}"
+                    val rawBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                    val errMsg = parseKokoroErrorMessage(resp.code, rawBody)
+                    Log.e(TAG, "Kokoro speech HTTP ${resp.code} url=$endpoint voice=$voice hasKey=$hasApiKey msg=$errMsg")
                     throw IllegalStateException(errMsg)
                 }
                 resp.body?.bytes() ?: ByteArray(0)
             }
             if (bytes.size < 100) {
+                Log.e(TAG, "Kokoro returned empty/short audio (${bytes.size} bytes) voice=$voice")
                 throw IllegalStateException("Kokoro TTS returned an empty or invalid audio response")
             }
             return bytes
@@ -237,6 +252,7 @@ class KokoroTtsClient(
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build(),
                     )
+                    player.setVolume(1f, 1f)
                     player.setDataSource(temp.absolutePath)
                     player.setOnPreparedListener { mp ->
                         if (myToken != requestToken.get() || mediaPlayer !== mp) {
@@ -245,9 +261,21 @@ class KokoroTtsClient(
                             return@setOnPreparedListener
                         }
                         runCatching {
+                            requestPlaybackAudioFocus()
+                            val am = audioManager
+                            if (am != null) {
+                                val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                val muted = am.isStreamMute(AudioManager.STREAM_MUSIC)
+                                Log.d(TAG, "Starting Kokoro MP3 playback mode=${am.mode} musicVol=$vol/$maxVol muted=$muted")
+                                if (muted) {
+                                    Log.w(TAG, "STREAM_MUSIC is muted while playing Kokoro audio")
+                                }
+                            }
                             onSegmentReady()
                             mp.start()
                         }.onFailure { err ->
+                            Log.e(TAG, "MediaPlayer start failed", err)
                             releaseSpecificPlayerOnMain(mp, temp)
                             if (!completed.isCompleted) completed.completeExceptionally(err)
                         }
@@ -258,12 +286,13 @@ class KokoroTtsClient(
                             completed.complete(myToken == requestToken.get())
                         }
                     }
-                    player.setOnErrorListener { mp, _, _ ->
+                    player.setOnErrorListener { mp, what, extra ->
+                        Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
                         releaseSpecificPlayerOnMain(mp, temp)
                         if (!completed.isCompleted) {
                             if (myToken == requestToken.get()) {
                                 completed.completeExceptionally(
-                                    IllegalStateException("Falha ao reproduzir o áudio Kokoro-FastAPI."),
+                                    IllegalStateException("Falha ao reproduzir o áudio Kokoro-FastAPI (código $what/$extra)."),
                                 )
                             } else {
                                 completed.complete(false)
@@ -450,6 +479,7 @@ class KokoroTtsClient(
                 nextDeferred?.cancel()
             } catch (e: Exception) {
                 nextDeferred?.cancel()
+                Log.e(TAG, "Kokoro playback error: ${e.message}", e)
                 if (myToken == requestToken.get()) {
                     mainHandler.post {
                         if (myToken == requestToken.get()) {
@@ -558,6 +588,7 @@ class KokoroTtsClient(
         runCatching { mp.release() }
         if (mediaPlayer === mp) {
             mediaPlayer = null
+            abandonPlaybackAudioFocus()
         }
         if (file != null) {
             runCatching { file.delete() }
@@ -565,6 +596,48 @@ class KokoroTtsClient(
                 tempAudioFile = null
             }
         }
+    }
+
+    private fun requestPlaybackAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .build()
+                audioFocusRequest = req
+                val res = am.requestAudioFocus(req)
+                hasAudioFocus = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                val res = am.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                )
+                hasAudioFocus = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        }
+    }
+
+    private fun abandonPlaybackAudioFocus() {
+        if (!hasAudioFocus && audioFocusRequest == null) return
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        }
+        hasAudioFocus = false
     }
 
     private fun releasePlayerOnMain() {
@@ -604,5 +677,29 @@ class KokoroTtsClient(
             runCatching { systemTts?.shutdown() }
             systemTts = null
         }
+    }
+
+    private fun parseKokoroErrorMessage(httpCode: Int, rawBody: String): String {
+        val parsed = runCatching {
+            val obj = json.parseToJsonElement(rawBody).jsonObject
+            val errorPrim = obj["error"]?.let { it as? JsonPrimitive }?.contentOrNull
+            val detailElem = obj["detail"]
+            val detailMsg = when (detailElem) {
+                is JsonObject -> detailElem["message"]?.jsonPrimitive?.contentOrNull
+                    ?: detailElem["error"]?.jsonPrimitive?.contentOrNull
+                is JsonPrimitive -> detailElem.contentOrNull
+                else -> null
+            }
+            detailMsg ?: errorPrim
+        }.getOrNull()?.trim()
+        return when {
+            httpCode == 401 -> "Chave da API Kokoro ausente ou inválida (HTTP 401)."
+            !parsed.isNullOrEmpty() -> "$parsed (HTTP $httpCode)"
+            else -> "Kokoro TTS returned HTTP $httpCode"
+        }
+    }
+
+    companion object {
+        private const val TAG = "KokoroTts"
     }
 }

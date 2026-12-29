@@ -106,6 +106,7 @@ fun SettingsScreen(
     onSetExplanationLanguage: (String) -> Unit,
     onSetRoastIntensity: (RoastIntensity) -> Unit,
     onSetAutoSpeak: (Boolean) -> Unit,
+    onSetMuteVoiceCueSounds: (Boolean) -> Unit = {},
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
     onSetTutorKokoroVoiceId: (String) -> Unit,
@@ -627,6 +628,29 @@ fun SettingsScreen(
                         if (kokoroVoicesError != null) {
                             InlineErrorBanner(message = kokoroVoicesError, onDismiss = onLoadKokoroVoices)
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Mutar sons do áudio de voz",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                "Silencia os bipes de início/fim do microfone (ativado por padrão).",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                            )
+                        }
+                        Switch(
+                            checked = preferences.muteVoiceCueSounds,
+                            onCheckedChange = onSetMuteVoiceCueSounds,
+                            modifier = Modifier.testTag("settings_mute_voice_cue_switch"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
                     }
 
                 }

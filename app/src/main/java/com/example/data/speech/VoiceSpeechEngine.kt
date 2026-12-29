@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
@@ -44,6 +45,14 @@ class VoiceSpeechEngine(private val context: Context) {
     private var smoothedPauseMs: Double = 420.0
     private var partialUpdateCount: Int = 0
     private var adaptiveSilenceMsActive: Long = 1650L
+
+    private val audioManager: AudioManager? =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val mutedStreamsByUs = mutableSetOf<Int>()
+    private var unmuteCueRunnable: Runnable? = null
+    private var unmuteMediaRunnable: Runnable? = null
+    @Volatile
+    private var activeMuteCueSounds: Boolean = true
 
     // Lightweight AudioRecord RMS monitor for live barge-in while speaking
     private val monitorExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -90,12 +99,14 @@ class VoiceSpeechEngine(private val context: Context) {
         autoSubmitOnSilence: Boolean,
         silenceMs: Long = 1650L,
         patientUtteranceMode: Boolean = false,
+        muteCueSounds: Boolean = true,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onLevel: (Float) -> Unit,
         onError: (String, Boolean) -> Unit,
         onEnd: (Boolean) -> Unit,
     ): Boolean {
+        activeMuteCueSounds = muteCueSounds
         if (!isAvailable()) {
             onError("Reconhecimento de voz não disponível neste dispositivo. Use o botão Type.", true)
             return false
@@ -239,6 +250,10 @@ class VoiceSpeechEngine(private val context: Context) {
                 started = true
                 watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
                 watchdogRunnable = null
+                if (activeMuteCueSounds) {
+                    scheduleUnmuteMedia(180L)
+                    scheduleUnmuteSystemCues(320L)
+                }
             }
 
             override fun onBeginningOfSpeech() {
@@ -289,10 +304,18 @@ class VoiceSpeechEngine(private val context: Context) {
 
             override fun onBufferReceived(buffer: ByteArray?) {}
 
-            override fun onEndOfSpeech() {}
+            override fun onEndOfSpeech() {
+                if (activeMuteCueSounds) {
+                    muteSystemCueStreamsBriefly(450L)
+                }
+            }
 
             override fun onError(error: Int) {
                 if (myToken != sessionToken.get() || mySegToken != segmentToken.get()) return
+                releaseMediaMuteNow()
+                if (activeMuteCueSounds) {
+                    muteSystemCueStreamsBriefly(350L)
+                }
                 val fullSoFar = if (patientUtteranceMode) buildFullTranscript() else transcript.trim()
                 val hadPartial = fullSoFar.isNotBlank()
                 destroyRecognizerDeferred()
@@ -362,6 +385,10 @@ class VoiceSpeechEngine(private val context: Context) {
 
             override fun onResults(results: Bundle?) {
                 if (myToken != sessionToken.get() || mySegToken != segmentToken.get()) return
+                releaseMediaMuteNow()
+                if (activeMuteCueSounds) {
+                    muteSystemCueStreamsBriefly(380L)
+                }
                 val best = pickBestHypothesis(results)
                 if (patientUtteranceMode) {
                     val now = System.currentTimeMillis()
@@ -466,9 +493,13 @@ class VoiceSpeechEngine(private val context: Context) {
         })
 
         val intent = createRecognitionIntent(bcp47, patientUtteranceMode)
+        if (activeMuteCueSounds) {
+            muteCueStreamsForStart()
+        }
         runCatching {
             rec.startListening(intent)
         }.onFailure {
+            releaseAllMutedStreamsNow()
             if (patientUtteranceMode && buildFullTranscript().isNotBlank()) {
                 finalizePatientUtterance(myToken)
             } else {
@@ -565,6 +596,9 @@ class VoiceSpeechEngine(private val context: Context) {
                 }
                 val rec = recognizer
                 if (rec != null) {
+                    if (activeMuteCueSounds) {
+                        muteCueStreamsForInterrupt(380L)
+                    }
                     runCatching { rec.stopListening() }
                     val fallbackRunnable = Runnable {
                         if (myToken != sessionToken.get()) return@Runnable
@@ -809,6 +843,11 @@ class VoiceSpeechEngine(private val context: Context) {
         clearTimers()
         clearPatientCallbacks()
         runOnMain {
+            if (activeMuteCueSounds && recognizer != null) {
+                muteCueStreamsForInterrupt(380L)
+            } else {
+                releaseMediaMuteNow()
+            }
             destroyRecognizerNow()
         }
     }
@@ -868,7 +907,9 @@ class VoiceSpeechEngine(private val context: Context) {
                 val bufferSize = maxOf(minBuf, 2048)
                 val record = runCatching {
                     AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        // Use MIC (not VOICE_COMMUNICATION) so Android does not enter call/AEC routing
+                        // and attenuate or reroute MediaPlayer(USAGE_MEDIA) Kokoro playback.
+                        MediaRecorder.AudioSource.MIC,
                         sampleRate,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
@@ -924,10 +965,10 @@ class VoiceSpeechEngine(private val context: Context) {
                             }
 
                             if (bargeInArmed) {
-                                if (level > 0.42f) {
+                                if (level > 0.58f) {
                                     if (bargeAboveSinceMs == 0L) {
                                         bargeAboveSinceMs = now
-                                    } else if (now - bargeAboveSinceMs > 250L) {
+                                    } else if (now - bargeAboveSinceMs > 360L) {
                                         bargeInArmed = false
                                         bargeAboveSinceMs = 0L
                                         mainHandler.post {
@@ -974,8 +1015,121 @@ class VoiceSpeechEngine(private val context: Context) {
         watchdogRunnable = null
     }
 
+    fun releaseMediaMuteNow() {
+        runOnMain {
+            unmuteMediaRunnable?.let { mainHandler.removeCallbacks(it) }
+            unmuteMediaRunnable = null
+            if (mutedStreamsByUs.remove(AudioManager.STREAM_MUSIC)) {
+                runCatching { audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+            }
+        }
+    }
+
+    private fun muteCueStreamsForStart() {
+        val am = audioManager ?: return
+        runOnMain {
+            val streams = listOf(
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.STREAM_MUSIC,
+            )
+            streams.forEach { stream ->
+                val alreadyMuted = runCatching { am.isStreamMute(stream) }.getOrDefault(false)
+                if (!alreadyMuted && stream !in mutedStreamsByUs) {
+                    val ok = runCatching {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    }.isSuccess
+                    if (ok) mutedStreamsByUs.add(stream)
+                }
+            }
+            // Guarantee rapid restore even if onReadyForSpeech never fires
+            scheduleUnmuteMedia(750L)
+            scheduleUnmuteSystemCues(900L)
+        }
+    }
+
+    private fun muteCueStreamsForInterrupt(windowMs: Long) {
+        val am = audioManager ?: return
+        runOnMain {
+            listOf(
+                AudioManager.STREAM_NOTIFICATION,
+                AudioManager.STREAM_SYSTEM,
+                AudioManager.STREAM_MUSIC,
+            ).forEach { stream ->
+                val alreadyMuted = runCatching { am.isStreamMute(stream) }.getOrDefault(false)
+                if (!alreadyMuted && stream !in mutedStreamsByUs) {
+                    val ok = runCatching {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    }.isSuccess
+                    if (ok) mutedStreamsByUs.add(stream)
+                }
+            }
+            scheduleUnmuteMedia(windowMs)
+            scheduleUnmuteSystemCues(windowMs + 80L)
+        }
+    }
+
+    private fun muteSystemCueStreamsBriefly(windowMs: Long) {
+        val am = audioManager ?: return
+        runOnMain {
+            listOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM).forEach { stream ->
+                val alreadyMuted = runCatching { am.isStreamMute(stream) }.getOrDefault(false)
+                if (!alreadyMuted && stream !in mutedStreamsByUs) {
+                    val ok = runCatching {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    }.isSuccess
+                    if (ok) mutedStreamsByUs.add(stream)
+                }
+            }
+            scheduleUnmuteSystemCues(windowMs)
+        }
+    }
+
+    private fun scheduleUnmuteMedia(delayMs: Long) {
+        unmuteMediaRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            unmuteMediaRunnable = null
+            if (mutedStreamsByUs.remove(AudioManager.STREAM_MUSIC)) {
+                runCatching { audioManager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+            }
+        }
+        unmuteMediaRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun scheduleUnmuteSystemCues(delayMs: Long) {
+        unmuteCueRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            unmuteCueRunnable = null
+            val am = audioManager ?: return@Runnable
+            listOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM).forEach { stream ->
+                if (mutedStreamsByUs.remove(stream)) {
+                    runCatching { am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0) }
+                }
+            }
+        }
+        unmuteCueRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun releaseAllMutedStreamsNow() {
+        runOnMain {
+            unmuteMediaRunnable?.let { mainHandler.removeCallbacks(it) }
+            unmuteMediaRunnable = null
+            unmuteCueRunnable?.let { mainHandler.removeCallbacks(it) }
+            unmuteCueRunnable = null
+            val am = audioManager
+            val snapshot = mutedStreamsByUs.toList()
+            mutedStreamsByUs.clear()
+            snapshot.forEach { stream ->
+                runCatching { am?.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0) }
+            }
+        }
+    }
+
     fun destroy() {
         stopBargeInMonitor()
         stopListening()
+        releaseAllMutedStreamsNow()
     }
 }

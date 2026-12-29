@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -143,6 +144,7 @@ fun VoiceHomeScreen(
     onSwitchLanguage: (String) -> Unit,
     onCycleRoast: () -> Unit,
     onToggleConversationMode: (Boolean) -> Unit,
+    onToggleMuteVoiceCueSounds: (Boolean) -> Unit = {},
     onToggleMicLanguage: () -> Unit,
     onStartListening: () -> Unit,
     onFinishListening: () -> Unit,
@@ -371,21 +373,6 @@ fun VoiceHomeScreen(
         val propSizePx = with(density) { propSizeDp.toPx() }
         val woodHomeCenter = Offset(with(density) { 18.dp.toPx() } + propSizePx / 2f, with(density) { 16.dp.toPx() } + propSizePx / 2f)
         val waterHomeCenter = Offset(stageW - with(density) { 18.dp.toPx() } - propSizePx / 2f, with(density) { 16.dp.toPx() } + propSizePx / 2f)
-        // Error banner appears only if an error occurs
-        if (voiceState.errorMessage != null && !dismissedError) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .widthIn(max = 560.dp)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-            ) {
-                InlineErrorBanner(
-                    message = voiceState.errorMessage,
-                    onDismiss = { dismissedError = true },
-                )
-            }
-        }
 
         // Synced correction spotlight above the flame (shows wrong -> suggested, and stays up while repeating)
         val activeReply = voiceState.lastReply
@@ -759,6 +746,22 @@ fun VoiceHomeScreen(
                 }
             }
         }
+
+        // Error banner drawn above all stage layers so TTS/mic errors are always visible
+        if (voiceState.errorMessage != null && !dismissedError) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .widthIn(max = 560.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                InlineErrorBanner(
+                    message = voiceState.errorMessage,
+                    onDismiss = { dismissedError = true },
+                )
+            }
+        }
     }
 
     // All secondary controls, transcript, feedback cards, Type input, Modo Conversa, Settings & Progress
@@ -964,6 +967,46 @@ fun VoiceHomeScreen(
                             checked = preferences.conversationModeEnabled,
                             onCheckedChange = onToggleConversationMode,
                             modifier = Modifier.testTag("conversation_mode_switch"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+                }
+
+                // Mute voice cue/beep sounds toggle (enabled/muted by default)
+                ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                Icons.Default.VolumeOff,
+                                contentDescription = null,
+                                tint = if (preferences.muteVoiceCueSounds) ChispaSpark else ChispaInkSecondary,
+                            )
+                            Column {
+                                Text("Mutar sons do áudio de voz", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = if (preferences.muteVoiceCueSounds) {
+                                        "Bipes de início/fim do microfone silenciados"
+                                    } else {
+                                        "Bipes de início/fim do microfone ativos"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = preferences.muteVoiceCueSounds,
+                            onCheckedChange = onToggleMuteVoiceCueSounds,
+                            modifier = Modifier.testTag("mute_voice_cue_switch"),
                             colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
                         )
                     }

@@ -66,13 +66,22 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.TaskItemEntity
 import com.example.data.model.TaskPriority
 import com.example.lousa.model.FurnitureTaskState
+import com.example.lousa.model.RecurrenceType
 import com.example.lousa.model.TaskAlarmConfig
+import com.example.lousa.model.TaskCategory
+import com.example.lousa.model.TaskLinkRule
+import com.example.lousa.model.TaskRecurrenceRule
 import com.example.lousa.model.TaskRequirement
 import com.example.lousa.model.TaskScheduleType
+import com.example.lousa.model.TaskSubcategory
 import com.example.lousa.model.formatLousaDate
 import com.example.lousa.model.formatLousaDuration
 import com.example.lousa.model.formatNegativeIdleBadge
+import com.example.lousa.model.isoWeekdayShort
+import com.example.lousa.model.normalizeTimeHHmm
+import com.example.lousa.model.parseRecurrencePhrase
 import com.example.lousa.model.parseScheduledEpochMs
+import com.example.lousa.model.todayIsoDate
 import com.example.ui.theme.ChispaBorder
 import com.example.ui.theme.ChispaDanger
 import com.example.ui.theme.ChispaInk
@@ -94,9 +103,21 @@ data class TaskEditorPayload(
     val expiresAtDateIso: String? = null,
     val scheduleType: TaskScheduleType = TaskScheduleType.RELATIVE,
     val alarm: TaskAlarmConfig = TaskAlarmConfig(),
+    val durationMinutes: Int = 0,
+    val startTimeText: String = "",
+    val recurrence: TaskRecurrenceRule = TaskRecurrenceRule(),
     val requirements: List<TaskRequirement>,
     val timerOnClick: Boolean,
     val doubleClickCompletes: Boolean,
+    val categoryId: String? = null,
+    val subcategoryId: String? = null,
+    val deadlineDateIso: String = "",
+    val deadlineTimeText: String = "",
+    val deadlineAtMs: Long? = null,
+    val linkingEnabled: Boolean = false,
+    val links: List<TaskLinkRule> = emptyList(),
+    val parentTaskId: String? = null,
+    val newSubtaskTitles: List<String> = emptyList(),
 )
 
 /**
@@ -114,6 +135,18 @@ fun TaskEditorInBoxOverlay(
     nowMs: Long,
     initialTitle: String = "",
     initialExpanded: Boolean = false,
+    initialDueDateIso: String? = null,
+    initialStartTimeText: String? = null,
+    categories: List<TaskCategory> = emptyList(),
+    subcategories: List<TaskSubcategory> = emptyList(),
+    allTasks: List<TaskItemEntity> = emptyList(),
+    allMetadataById: Map<String, FurnitureTaskState> = emptyMap(),
+    onCreateCategory: ((String, Long) -> TaskCategory)? = null,
+    onCreateSubcategory: ((String, String, Long) -> TaskSubcategory)? = null,
+    onDeleteCategory: ((String) -> Unit)? = null,
+    onDeleteSubcategory: ((String) -> Unit)? = null,
+    onToggleSubtaskCompleted: ((TaskItemEntity) -> Unit)? = null,
+    onDeleteSubtask: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (TaskEditorPayload) -> Unit,
 ) {
@@ -132,14 +165,36 @@ fun TaskEditorInBoxOverlay(
         var description by remember(seedKey, visible) {
             mutableStateOf(metadata?.description?.ifBlank { editingTask?.notes.orEmpty() } ?: editingTask?.notes.orEmpty())
         }
-        var dueDateIso by remember(seedKey, visible) {
-            mutableStateOf(editingTask?.dueDateIso.orEmpty())
+        var dueDateIso by remember(seedKey, visible, initialDueDateIso) {
+            mutableStateOf(editingTask?.dueDateIso ?: initialDueDateIso.orEmpty())
         }
-        var expiresAtDateIso by remember(seedKey, visible) {
-            mutableStateOf(metadata?.expiresAtDateIso ?: editingTask?.dueDateIso.orEmpty())
+        var startTimeText by remember(seedKey, visible, initialStartTimeText) {
+            mutableStateOf(metadata?.effectiveStartTimeText()?.ifBlank { initialStartTimeText.orEmpty() } ?: initialStartTimeText.orEmpty())
+        }
+        var recurrenceType by remember(seedKey, visible) {
+            mutableStateOf(metadata?.recurrence?.type ?: RecurrenceType.NONE)
+        }
+        var recurrenceInterval by remember(seedKey, visible) {
+            mutableStateOf((metadata?.recurrence?.interval ?: 2).coerceAtLeast(1))
+        }
+        val recurrenceDays = remember(seedKey, visible) {
+            mutableStateListOf<Int>().apply {
+                metadata?.recurrence?.daysOfWeek?.filter { it in 1..7 }?.distinct()?.sorted()?.let { addAll(it) }
+            }
+        }
+        var recurrencePhrase by remember(seedKey, visible) {
+            mutableStateOf(metadata?.recurrence?.rawPhrase.orEmpty())
+        }
+        var recurrenceParseFeedback by remember(seedKey, visible) { mutableStateOf<String?>(null) }
+        var expiresAtDateIso by remember(seedKey, visible, initialDueDateIso) {
+            mutableStateOf(metadata?.expiresAtDateIso ?: editingTask?.dueDateIso ?: initialDueDateIso.orEmpty())
         }
         var scheduleType by remember(seedKey, visible) {
             mutableStateOf(metadata?.scheduleType ?: TaskScheduleType.RELATIVE)
+        }
+        var durationMinutesText by remember(seedKey, visible) {
+            val mins = metadata?.durationMinutes ?: 0
+            mutableStateOf(if (mins > 0) mins.toString() else "")
         }
         var alarmDateEnabled by remember(seedKey, visible) {
             mutableStateOf(metadata?.alarm?.dateTimeEnabled ?: false)
@@ -162,6 +217,12 @@ fun TaskEditorInBoxOverlay(
         var alarmNotifyPhone by remember(seedKey, visible) {
             mutableStateOf(metadata?.alarm?.notifyPhone ?: true)
         }
+        var alarmSoundRepeat by remember(seedKey, visible) {
+            mutableStateOf(metadata?.alarm?.soundRepeatMinutes)
+        }
+        var alarmNotifRepeat by remember(seedKey, visible) {
+            mutableStateOf(metadata?.alarm?.notificationRepeatMinutes)
+        }
         var newReqText by remember(seedKey, visible) { mutableStateOf("") }
         val reqDrafts = remember(seedKey, visible) {
             mutableStateListOf<TaskRequirement>().apply {
@@ -173,6 +234,32 @@ fun TaskEditorInBoxOverlay(
         }
         var doubleClickCompletes by remember(seedKey, visible) {
             mutableStateOf(metadata?.doubleClickCompletes ?: false)
+        }
+        var selectedCategoryId by remember(seedKey, visible) {
+            mutableStateOf(metadata?.categoryId)
+        }
+        var selectedSubcategoryId by remember(seedKey, visible) {
+            mutableStateOf(metadata?.subcategoryId)
+        }
+        var deadlineDateIso by remember(seedKey, visible) {
+            mutableStateOf(metadata?.deadlineDateIso.orEmpty())
+        }
+        var deadlineTimeText by remember(seedKey, visible) {
+            mutableStateOf(metadata?.deadlineTimeText.orEmpty())
+        }
+        var linkingEnabled by remember(seedKey, visible) {
+            mutableStateOf(metadata?.linkingEnabled ?: false)
+        }
+        val linkRulesDraft = remember(seedKey, visible) {
+            mutableStateListOf<TaskLinkRule>().apply {
+                metadata?.links?.let { addAll(it) }
+            }
+        }
+        var selectedParentTaskId by remember(seedKey, visible) {
+            mutableStateOf(metadata?.parentTaskId)
+        }
+        val newSubtaskTitles = remember(seedKey, visible) {
+            mutableStateListOf<String>()
         }
         var expanded by remember(seedKey, visible, initialExpanded) {
             mutableStateOf(initialExpanded)
@@ -324,6 +411,242 @@ fun TaskEditorInBoxOverlay(
                             shape = RoundedCornerShape(12.dp),
                         )
 
+                        OutlinedTextField(
+                            value = startTimeText,
+                            onValueChange = { startTimeText = it.take(5) },
+                            label = { Text("Horário de início (HH:MM)") },
+                            placeholder = { Text("Ex.: 09:00") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_editor_start_time_input"),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+
+                        OutlinedTextField(
+                            value = durationMinutesText,
+                            onValueChange = { durationMinutesText = it.filter { ch -> ch.isDigit() }.take(3) },
+                            label = { Text("Duração da tarefa (minutos, opcional)") },
+                            placeholder = { Text("Ex.: 25 (120 = 2 horas)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_editor_duration_input"),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+
+                        CategorySelectionSection(
+                            categories = categories,
+                            subcategories = subcategories,
+                            selectedCategoryId = selectedCategoryId,
+                            selectedSubcategoryId = selectedSubcategoryId,
+                            onSelectCategory = { selectedCategoryId = it },
+                            onSelectSubcategory = { selectedSubcategoryId = it },
+                            onCreateCategory = onCreateCategory,
+                            onCreateSubcategory = onCreateSubcategory,
+                            onDeleteCategory = onDeleteCategory,
+                            onDeleteSubcategory = onDeleteSubcategory,
+                        )
+
+                        DeadlineSection(
+                            deadlineDateIso = deadlineDateIso,
+                            deadlineTimeText = deadlineTimeText,
+                            onDateChange = { deadlineDateIso = it },
+                            onTimeChange = { deadlineTimeText = it },
+                        )
+
+                        TaskLinkingSection(
+                            currentTaskId = editingTask?.id,
+                            linkingEnabled = linkingEnabled,
+                            links = linkRulesDraft.toList(),
+                            availableTasks = allTasks,
+                            onToggleEnabled = { linkingEnabled = it },
+                            onAddRule = { rule -> linkRulesDraft.add(rule) },
+                            onRemoveRule = { ruleId -> linkRulesDraft.removeAll { it.id == ruleId } },
+                        )
+
+                        SubtasksEditorSection(
+                            editingTaskId = editingTask?.id,
+                            allTasks = allTasks,
+                            allMetadataById = allMetadataById,
+                            selectedParentTaskId = selectedParentTaskId,
+                            newSubtaskTitles = newSubtaskTitles.toList(),
+                            onSelectParentTaskId = { selectedParentTaskId = it },
+                            onAddNewSubtaskTitle = { newSubtaskTitles.add(it) },
+                            onRemoveNewSubtaskTitleAt = { idx -> if (idx in newSubtaskTitles.indices) newSubtaskTitles.removeAt(idx) },
+                            onToggleSubtaskCompleted = onToggleSubtaskCompleted,
+                            onDeleteSubtask = onDeleteSubtask,
+                        )
+
+                        // Recorrência / Rotina
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ChispaCream,
+                            border = BorderStroke(1.dp, ChispaBorder),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Recorrência / Rotina",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = ChispaInk,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    RecurrenceType.entries.forEach { rt ->
+                                        FilterChip(
+                                            selected = recurrenceType == rt,
+                                            onClick = {
+                                                recurrenceType = rt
+                                                recurrenceParseFeedback = null
+                                            },
+                                            label = { Text(rt.label, fontSize = 11.sp) },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("recurrence_chip_${rt.name.lowercase()}"),
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFE3F2F6),
+                                                selectedLabelColor = Color(0xFF1F7A8C),
+                                            ),
+                                        )
+                                    }
+                                }
+
+                                if (recurrenceType == RecurrenceType.WEEKDAYS) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        (1..7).forEach { isoDay ->
+                                            val selected = isoDay in recurrenceDays
+                                            FilterChip(
+                                                selected = selected,
+                                                onClick = {
+                                                    if (selected) recurrenceDays.remove(isoDay) else recurrenceDays.add(isoDay)
+                                                },
+                                                label = { Text(isoWeekdayShort(isoDay).replaceFirstChar { it.uppercase() }, fontSize = 11.sp) },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = Color(0xFFE3F2F6),
+                                                    selectedLabelColor = Color(0xFF1F7A8C),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (recurrenceType == RecurrenceType.EVERY_X_DAYS || recurrenceType == RecurrenceType.EVERY_X_HOURS) {
+                                    val unitLabel = if (recurrenceType == RecurrenceType.EVERY_X_DAYS) "dia(s)" else "hora(s)"
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = "Intervalo: a cada $recurrenceInterval $unitLabel",
+                                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            TextButton(
+                                                onClick = { recurrenceInterval = (recurrenceInterval - 1).coerceAtLeast(1) },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) { Text("−", fontWeight = FontWeight.Bold) }
+                                            TextButton(
+                                                onClick = {
+                                                    val max = if (recurrenceType == RecurrenceType.EVERY_X_DAYS) 365 else 24
+                                                    recurrenceInterval = (recurrenceInterval + 1).coerceAtMost(max)
+                                                },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) { Text("+", fontWeight = FontWeight.Bold) }
+                                        }
+                                    }
+                                }
+
+                                // Campo livre para a IA / parser interpretar
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = recurrencePhrase,
+                                        onValueChange = { recurrencePhrase = it },
+                                        label = { Text("Frase livre (rotina)") },
+                                        placeholder = { Text("Ex.: toda segunda e quarta às 9h") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("task_editor_recurrence_phrase_input"),
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val parsed = parseRecurrencePhrase(
+                                                phrase = recurrencePhrase,
+                                                fallbackDateIso = dueDateIso.trim().takeIf { it.isNotEmpty() },
+                                            )
+                                            if (parsed != null) {
+                                                recurrenceType = parsed.type
+                                                recurrenceInterval = parsed.interval.coerceAtLeast(1)
+                                                recurrenceDays.clear()
+                                                recurrenceDays.addAll(parsed.daysOfWeek)
+                                                if (parsed.timeOfDay.isNotEmpty()) {
+                                                    startTimeText = parsed.timeOfDay
+                                                }
+                                                recurrenceParseFeedback = "Entendido: ${parsed.shortLabel()}"
+                                            } else {
+                                                recurrenceParseFeedback = "Não entendi. Ex.: \"toda seg e qua às 9h\" ou \"a cada 10 dias\"."
+                                            }
+                                        },
+                                        enabled = recurrencePhrase.isNotBlank(),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1F7A8C)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("task_editor_recurrence_parse_button"),
+                                    ) {
+                                        Text("Interpretar", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+
+                                val previewRule = TaskRecurrenceRule(
+                                    type = recurrenceType,
+                                    interval = recurrenceInterval.coerceAtLeast(1),
+                                    daysOfWeek = recurrenceDays.toList().distinct().sorted(),
+                                    timeOfDay = normalizeTimeHHmm(startTimeText),
+                                    anchorDateIso = dueDateIso.trim().takeIf { it.matches(Regex("""^\d{4}-\d{2}-\d{2}$""")) }
+                                        ?: metadata?.recurrence?.anchorDateIso?.takeIf { it.isNotBlank() }
+                                        ?: todayIsoDate(),
+                                    rawPhrase = recurrencePhrase.trim(),
+                                )
+                                if (previewRule.isRoutine) {
+                                    Text(
+                                        text = "Selo no card: Rotina · ${previewRule.shortLabel()}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = Color(0xFF1F7A8C),
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    )
+                                }
+                                recurrenceParseFeedback?.let { msg ->
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary),
+                                    )
+                                }
+                            }
+                        }
+
                         // Agendamento Fixo vs Relativo
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
@@ -438,6 +761,26 @@ fun TaskEditorInBoxOverlay(
                                             onClick = { alarmNotifyPhone = !alarmNotifyPhone },
                                             label = { Text("Notificação", fontSize = 11.sp) },
                                             modifier = Modifier.heightIn(min = 48.dp),
+                                        )
+                                    }
+                                    if (alarmDateEnabled) {
+                                        Text("Repetir som:", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            listOf(null to "Padrão", 0 to "1x", 1 to "1m", 5 to "5m", 10 to "10m").forEach { (value, label) ->
+                                                FilterChip(
+                                                    selected = alarmSoundRepeat == value,
+                                                    onClick = { alarmSoundRepeat = value },
+                                                    label = { Text(label, fontSize = 11.sp) },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "Notificação exibe 1 única vez (com botão \"Parar notificação\").",
+                                            style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted),
                                         )
                                     }
                                 }
@@ -594,8 +937,37 @@ fun TaskEditorInBoxOverlay(
                                         playSound = alarmPlaySound,
                                         voiceAi = alarmVoiceAi,
                                         notifyPhone = alarmNotifyPhone,
+                                        soundRepeatMinutes = alarmSoundRepeat,
+                                        notificationRepeatMinutes = 0,
                                         lastDateTimeFiredAtMs = if (parsedMs != metadata?.alarm?.scheduledAtMs) null else metadata?.alarm?.lastDateTimeFiredAtMs,
                                     )
+                                    val durationMins = durationMinutesText.toIntOrNull()?.coerceIn(0, 720) ?: 0
+                                    val cleanStartTime = normalizeTimeHHmm(startTimeText)
+                                    val finalRule = if (recurrenceType == RecurrenceType.NONE) {
+                                        TaskRecurrenceRule()
+                                    } else {
+                                        TaskRecurrenceRule(
+                                            type = recurrenceType,
+                                            interval = recurrenceInterval.coerceAtLeast(1),
+                                            daysOfWeek = recurrenceDays.toList().filter { it in 1..7 }.distinct().sorted(),
+                                            timeOfDay = cleanStartTime,
+                                            anchorDateIso = cleanDue?.takeIf { it.matches(Regex("""^\d{4}-\d{2}-\d{2}$""")) }
+                                                ?: metadata?.recurrence?.anchorDateIso?.takeIf { it.isNotBlank() }
+                                                ?: todayIsoDate(),
+                                            rawPhrase = recurrencePhrase.trim(),
+                                        )
+                                    }
+                                    val cleanDeadlineDate = deadlineDateIso.trim()
+                                    val cleanDeadlineTime = normalizeTimeHHmm(deadlineTimeText)
+                                    val parsedDeadlineMs = when {
+                                        cleanDeadlineDate.isNotEmpty() && cleanDeadlineTime.isNotEmpty() ->
+                                            parseScheduledEpochMs(cleanDeadlineDate, cleanDeadlineTime)
+                                        cleanDeadlineDate.isNotEmpty() ->
+                                            parseScheduledEpochMs(cleanDeadlineDate, "23:59")
+                                        cleanDeadlineTime.isNotEmpty() ->
+                                            parseScheduledEpochMs(cleanDue, cleanDeadlineTime)
+                                        else -> null
+                                    }
                                     onSave(
                                         TaskEditorPayload(
                                             title = cleanTitle,
@@ -605,9 +977,21 @@ fun TaskEditorInBoxOverlay(
                                             expiresAtDateIso = cleanExpires,
                                             scheduleType = scheduleType,
                                             alarm = nextAlarm,
+                                            durationMinutes = durationMins,
+                                            startTimeText = cleanStartTime,
+                                            recurrence = finalRule,
                                             requirements = reqDrafts.toList(),
                                             timerOnClick = timerOnClick,
                                             doubleClickCompletes = doubleClickCompletes,
+                                            categoryId = selectedCategoryId,
+                                            subcategoryId = selectedSubcategoryId,
+                                            deadlineDateIso = cleanDeadlineDate,
+                                            deadlineTimeText = cleanDeadlineTime,
+                                            deadlineAtMs = parsedDeadlineMs,
+                                            linkingEnabled = linkingEnabled,
+                                            links = linkRulesDraft.toList(),
+                                            parentTaskId = selectedParentTaskId,
+                                            newSubtaskTitles = newSubtaskTitles.toList(),
                                         ),
                                     )
                                 }
@@ -682,7 +1066,12 @@ fun TaskMetricsSummaryCard(
                 }
             }
             Text(
-                text = "Duração / expiração: ${metadata.expiresAtDateIso?.takeIf { it.isNotBlank() } ?: "Sem data"} · ${metadata.scheduleType.label}",
+                text = buildString {
+                    if (metadata.effectiveStartTimeText().isNotBlank()) append("Início: ${metadata.effectiveStartTimeText()} · ")
+                    if (metadata.durationMinutes > 0) append("Duração: ${metadata.durationMinutes} min · ")
+                    if (metadata.recurrence.isRoutine) append("Rotina: ${metadata.recurrence.shortLabel()} · ")
+                    append("Expiração: ${metadata.expiresAtDateIso?.takeIf { it.isNotBlank() } ?: "Sem data"} · ${metadata.scheduleType.label}")
+                },
                 style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary, fontWeight = FontWeight.Medium),
             )
             if (metadata.completionDatesMs.isNotEmpty()) {

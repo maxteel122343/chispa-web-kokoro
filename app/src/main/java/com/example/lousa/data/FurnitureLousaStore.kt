@@ -10,7 +10,9 @@ import com.example.lousa.domain.LousaCoherenceEngine
 import com.example.lousa.model.AUTO_RECOVER_FADE_MS
 import com.example.lousa.model.BacktimeSettings
 import com.example.lousa.model.CoherenceStrictness
+import com.example.lousa.model.DAILY_PACK_DAY_MS
 import com.example.lousa.model.DailyModeSettings
+import com.example.lousa.model.DailyPack
 import com.example.lousa.model.FurnitureCoherenceResult
 import com.example.lousa.model.FurnitureLousaSnapshot
 import com.example.lousa.model.FurnitureTaskState
@@ -19,9 +21,17 @@ import com.example.lousa.model.LousaBoardSettings
 import com.example.lousa.model.MeshErasePoint
 import com.example.lousa.model.MultiBoardLousaSnapshot
 import com.example.lousa.model.SermonModeSettings
+import com.example.lousa.model.SmartAlarmSettings
 import com.example.lousa.model.TaskAlarmConfig
+import com.example.lousa.model.TaskCategory
+import com.example.lousa.model.TaskLinkRule
+import com.example.lousa.model.TaskLinkTrigger
 import com.example.lousa.model.TaskRequirement
 import com.example.lousa.model.TaskScheduleType
+import com.example.lousa.model.TaskSubcategory
+import com.example.lousa.model.computeLivePackStats
+import com.example.lousa.model.formatPackStatsLine
+import com.example.lousa.model.isPackExpired
 import com.example.lousa.model.todayIsoDate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +66,8 @@ class FurnitureLousaStore(
     private val preferencesStore: PreferencesStore,
     private val apiClient: ChispaApiClient,
     private val onSyncTaskCompletion: suspend (taskId: String, completed: Boolean) -> Unit,
+    private val onBacktimeSettingsChanged: ((BacktimeSettings) -> Unit)? = null,
+    private val onTaskLinkEvent: ((sourceTaskId: String, sourceTitle: String, trigger: TaskLinkTrigger, nowMs: Long) -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json {
@@ -293,9 +305,9 @@ class FurnitureLousaStore(
                 isCompleted = false, // novas lousas só recebem tarefas pendentes
                 timerOnClick = base?.timerOnClick ?: false,
                 doubleClickCompletes = base?.doubleClickCompletes ?: false,
-                isTimerRunning = false,
-                runningStartedAtMs = null,
-                accumulatedElapsedMs = 0L,
+                isTimerRunning = base?.isTimerRunning ?: false,
+                runningStartedAtMs = if (base?.isTimerRunning == true) base.runningStartedAtMs else null,
+                accumulatedElapsedMs = base?.accumulatedElapsedMs ?: 0L,
                 lastStoppedAtMs = base?.lastStoppedAtMs ?: task.createdAtMs,
                 completionCount = base?.completionCount ?: 0,
                 completionDatesMs = base?.completionDatesMs.orEmpty(),
@@ -623,7 +635,7 @@ class FurnitureLousaStore(
                 items = itemsAfterCover,
             )
         }
-        showBanner("Malha preta restaurada. Concluídos continuam visíveis.")
+        showBanner("Malha restaurada. Concluídos continuam visíveis.")
     }
 
     fun revealAllCurrentBoard() {
@@ -713,12 +725,14 @@ class FurnitureLousaStore(
                 completionDatesMs = (item.completionDatesMs + nowMs).takeLast(30),
                 executionDurationsMs = newDurations,
                 bestDurationMs = newBest,
+                durationAlertFiredForStartMs = null,
             )
         }
         if (targetTitle.isNotEmpty()) {
             showBanner("Concluída: $targetTitle")
         }
         scope.launch { onSyncTaskCompletion(taskId, true) }
+        onTaskLinkEvent?.invoke(taskId, targetTitle, TaskLinkTrigger.ON_COMPLETE, nowMs)
     }
 
     fun markNotCompleted(taskId: String, nowMs: Long = System.currentTimeMillis()) {
@@ -741,16 +755,34 @@ class FurnitureLousaStore(
         onGuidanceReady: ((String) -> Unit)? = null,
     ) {
         val now = System.currentTimeMillis()
-        val target = _state.value.activeBoard?.items?.firstOrNull { it.taskId == taskId } ?: return
+        val current = _state.value
+        val target = resolveOrCreateTaskState(current, taskId) ?: return
+        val nextStartMs = if (target.isTimerRunning && target.runningStartedAtMs != null) {
+            target.runningStartedAtMs
+        } else {
+            now
+        }
         updateItemAndCache(taskId, persistNow = true) { item ->
+            val startAt = if (item.isTimerRunning && item.runningStartedAtMs != null) {
+                item.runningStartedAtMs
+            } else {
+                now
+            }
             item.copy(
                 isCompleted = false,
                 isTimerRunning = true,
-                runningStartedAtMs = item.runningStartedAtMs ?: now,
+                runningStartedAtMs = startAt,
+                lastStartedAtMs = now,
+                durationAlertFiredForStartMs = if (!item.isTimerRunning) null else item.durationAlertFiredForStartMs,
                 aiGuidanceLoading = true,
             )
         }
-        updateActiveBoard(persistNow = false) { it.copy(activeGuidanceTaskId = taskId) }
+        val isOnActiveBoard = current.activeBoard?.items?.any { it.taskId == taskId } == true
+        if (isOnActiveBoard) {
+            updateActiveBoard(persistNow = false) { it.copy(activeGuidanceTaskId = taskId) }
+        }
+        showBanner("Tarefa iniciada: ${target.title}")
+        onTaskLinkEvent?.invoke(taskId, target.title, TaskLinkTrigger.ON_START, nextStartMs)
 
         scope.launch {
             if (target.isCompleted) {
@@ -775,8 +807,12 @@ class FurnitureLousaStore(
     }
 
     fun stopTask(taskId: String, nowMs: Long = System.currentTimeMillis()) {
+        var pausedTitle = ""
+        var savedElapsed = 0L
         updateItemAndCache(taskId, persistNow = true) { item ->
             val totalSoFar = item.currentElapsedMs(nowMs)
+            pausedTitle = item.title
+            savedElapsed = totalSoFar
             item.copy(
                 isTimerRunning = false,
                 runningStartedAtMs = null,
@@ -784,7 +820,11 @@ class FurnitureLousaStore(
                 lastStoppedAtMs = nowMs,
             )
         }
-        showBanner("Tarefa pausada.")
+        val elapsedTxt = com.example.lousa.model.formatLousaDuration(savedElapsed)
+        showBanner(
+            if (pausedTitle.isNotBlank()) "Tarefa pausada ($elapsedTxt): $pausedTitle"
+            else "Tarefa pausada ($elapsedTxt).",
+        )
     }
 
     fun resetTask(taskId: String, nowMs: Long = System.currentTimeMillis()) {
@@ -796,6 +836,7 @@ class FurnitureLousaStore(
                 accumulatedElapsedMs = 0L,
                 lastStoppedAtMs = nowMs,
                 requirements = item.requirements.map { it.copy(isChecked = false) },
+                durationAlertFiredForStartMs = null,
                 aiGuidanceText = null,
                 aiGuidanceLoading = false,
             )
@@ -860,10 +901,9 @@ class FurnitureLousaStore(
             ?: current.taskMetadataCache[taskId]
     }
 
-    fun allMetadataByTaskId(): Map<String, FurnitureTaskState> {
-        val current = _state.value
-        val merged = current.taskMetadataCache.toMutableMap()
-        current.activeBoard?.items?.forEach { merged[it.taskId] = it }
+    fun allMetadataByTaskId(snapshot: MultiBoardLousaSnapshot = _state.value): Map<String, FurnitureTaskState> {
+        val merged = snapshot.taskMetadataCache.toMutableMap()
+        snapshot.activeBoard?.items?.forEach { merged[it.taskId] = it }
         return merged
     }
 
@@ -882,6 +922,21 @@ class FurnitureLousaStore(
         updateExpiresAt: Boolean = false,
         scheduleType: TaskScheduleType? = null,
         alarm: TaskAlarmConfig? = null,
+        durationMinutes: Int? = null,
+        startTimeText: String? = null,
+        recurrence: com.example.lousa.model.TaskRecurrenceRule? = null,
+        categoryId: String? = null,
+        updateCategory: Boolean = false,
+        subcategoryId: String? = null,
+        updateSubcategory: Boolean = false,
+        deadlineAtMs: Long? = null,
+        deadlineDateIso: String? = null,
+        deadlineTimeText: String? = null,
+        updateDeadline: Boolean = false,
+        linkingEnabled: Boolean? = null,
+        links: List<TaskLinkRule>? = null,
+        parentTaskId: String? = null,
+        updateParentTask: Boolean = false,
     ) {
         val current = _state.value
         val existing = current.activeBoard?.items?.firstOrNull { it.taskId == taskId }
@@ -891,6 +946,8 @@ class FurnitureLousaStore(
             title = title,
             furnitureType = LousaCoherenceEngine.suggestFurnitureType(title, current.taskMetadataCache.size),
         )
+        val cleanStartTime = startTimeText?.let { com.example.lousa.model.normalizeTimeHHmm(it) }
+        val cleanLinks = links?.filter { it.targetTaskId.isNotBlank() && it.targetTaskId != taskId }
         val updated = base.copy(
             title = title.ifBlank { base.title },
             description = description?.trim() ?: base.description,
@@ -898,8 +955,19 @@ class FurnitureLousaStore(
             timerOnClick = timerOnClick ?: base.timerOnClick,
             doubleClickCompletes = doubleClickCompletes ?: base.doubleClickCompletes,
             expiresAtDateIso = if (updateExpiresAt) expiresAtDateIso?.trim()?.takeIf { it.isNotEmpty() } else base.expiresAtDateIso,
+            durationMinutes = durationMinutes?.coerceIn(0, 720) ?: base.durationMinutes,
             scheduleType = scheduleType ?: base.scheduleType,
+            startTimeText = cleanStartTime ?: base.startTimeText,
+            recurrence = recurrence ?: base.recurrence,
             alarm = alarm ?: base.alarm,
+            categoryId = if (updateCategory) categoryId?.trim()?.takeIf { it.isNotEmpty() } else base.categoryId,
+            subcategoryId = if (updateSubcategory) subcategoryId?.trim()?.takeIf { it.isNotEmpty() } else base.subcategoryId,
+            deadlineAtMs = if (updateDeadline) deadlineAtMs else base.deadlineAtMs,
+            deadlineDateIso = if (updateDeadline) deadlineDateIso?.trim().orEmpty() else base.deadlineDateIso,
+            deadlineTimeText = if (updateDeadline) com.example.lousa.model.normalizeTimeHHmm(deadlineTimeText) else base.deadlineTimeText,
+            linkingEnabled = linkingEnabled ?: base.linkingEnabled,
+            links = cleanLinks ?: base.links,
+            parentTaskId = if (updateParentTask) parentTaskId?.takeIf { it.isNotBlank() && it != taskId } else base.parentTaskId,
         )
         val nextCache = current.taskMetadataCache.toMutableMap().apply { put(taskId, updated) }
         val nextBoards = current.boards.map { page ->
@@ -913,8 +981,19 @@ class FurnitureLousaStore(
                             timerOnClick = updated.timerOnClick,
                             doubleClickCompletes = updated.doubleClickCompletes,
                             expiresAtDateIso = updated.expiresAtDateIso,
+                            durationMinutes = updated.durationMinutes,
                             scheduleType = updated.scheduleType,
+                            startTimeText = updated.startTimeText,
+                            recurrence = updated.recurrence,
                             alarm = updated.alarm,
+                            categoryId = updated.categoryId,
+                            subcategoryId = updated.subcategoryId,
+                            deadlineAtMs = updated.deadlineAtMs,
+                            deadlineDateIso = updated.deadlineDateIso,
+                            deadlineTimeText = updated.deadlineTimeText,
+                            linkingEnabled = updated.linkingEnabled,
+                            links = updated.links,
+                            parentTaskId = updated.parentTaskId,
                         )
                     } else {
                         item
@@ -923,6 +1002,255 @@ class FurnitureLousaStore(
             )
         }
         publish(current.copy(boards = nextBoards, taskMetadataCache = nextCache), persistNow = true)
+    }
+
+    // ------------------------------------------------------------------
+    // Categorias, Subcategorias e Linkagem entre tarefas
+    // ------------------------------------------------------------------
+
+    fun addCategory(name: String, colorArgb: Long): TaskCategory {
+        val clean = name.trim().ifEmpty { "Geral" }
+        val category = TaskCategory(
+            id = UUID.randomUUID().toString(),
+            name = clean,
+            colorArgb = colorArgb,
+        )
+        val current = _state.value
+        publish(current.copy(categories = current.categories + category), persistNow = true)
+        showBanner("Categoria criada: $clean")
+        return category
+    }
+
+    fun updateCategory(id: String, name: String, colorArgb: Long) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val current = _state.value
+        val next = current.categories.map {
+            if (it.id == id) it.copy(name = clean, colorArgb = colorArgb) else it
+        }
+        publish(current.copy(categories = next), persistNow = true)
+    }
+
+    fun deleteCategory(id: String) {
+        val current = _state.value
+        val removedSubIds = current.subcategories.filter { it.categoryId == id }.map { it.id }.toSet()
+        val nextCats = current.categories.filterNot { it.id == id }
+        val nextSubs = current.subcategories.filterNot { it.categoryId == id }
+        val nextCache = current.taskMetadataCache.mapValues { (_, item) ->
+            val clearCat = item.categoryId == id
+            val clearSub = item.subcategoryId in removedSubIds
+            if (clearCat || clearSub) {
+                item.copy(
+                    categoryId = if (clearCat) null else item.categoryId,
+                    subcategoryId = if (clearSub) null else item.subcategoryId,
+                )
+            } else {
+                item
+            }
+        }
+        val nextBoards = current.boards.map { page ->
+            page.copy(
+                items = page.items.map { item ->
+                    val clearCat = item.categoryId == id
+                    val clearSub = item.subcategoryId in removedSubIds
+                    if (clearCat || clearSub) {
+                        item.copy(
+                            categoryId = if (clearCat) null else item.categoryId,
+                            subcategoryId = if (clearSub) null else item.subcategoryId,
+                        )
+                    } else {
+                        item
+                    }
+                },
+            )
+        }
+        val nextPinnedTab = if (current.pinnedFilterTab == "CAT:$id") null else current.pinnedFilterTab
+        val nextOrders = current.taskOrderByTab - "CAT:$id"
+        publish(
+            current.copy(
+                categories = nextCats,
+                subcategories = nextSubs,
+                pinnedFilterTab = nextPinnedTab,
+                taskOrderByTab = nextOrders,
+                taskMetadataCache = nextCache,
+                boards = nextBoards,
+            ),
+            persistNow = true,
+        )
+        showBanner("Categoria removida.")
+    }
+
+    fun addSubcategory(categoryId: String, name: String, colorArgb: Long): TaskSubcategory {
+        val clean = name.trim().ifEmpty { "Subcategoria" }
+        val sub = TaskSubcategory(
+            id = UUID.randomUUID().toString(),
+            categoryId = categoryId,
+            name = clean,
+            colorArgb = colorArgb,
+        )
+        val current = _state.value
+        publish(current.copy(subcategories = current.subcategories + sub), persistNow = true)
+        showBanner("Subcategoria criada: $clean")
+        return sub
+    }
+
+    fun deleteSubcategory(id: String) {
+        val current = _state.value
+        val nextSubs = current.subcategories.filterNot { it.id == id }
+        val nextCache = current.taskMetadataCache.mapValues { (_, item) ->
+            if (item.subcategoryId == id) item.copy(subcategoryId = null) else item
+        }
+        val nextBoards = current.boards.map { page ->
+            page.copy(
+                items = page.items.map { item ->
+                    if (item.subcategoryId == id) item.copy(subcategoryId = null) else item
+                },
+            )
+        }
+        publish(current.copy(subcategories = nextSubs, taskMetadataCache = nextCache, boards = nextBoards), persistNow = true)
+    }
+
+    fun toggleTaskPinned(taskId: String) {
+        var nowPinned = false
+        var title = ""
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            nowPinned = !item.isPinned
+            title = item.title
+            item.copy(isPinned = nowPinned)
+        }
+        showBanner(
+            when {
+                title.isBlank() -> if (nowPinned) "Tarefa fixada no topo." else "Tarefa desafixada."
+                nowPinned -> "Fixada no topo: $title"
+                else -> "Desafixada: $title"
+            },
+        )
+    }
+
+    fun assignTaskCategory(
+        taskId: String,
+        categoryId: String?,
+        subcategoryId: String?,
+    ) {
+        val current = _state.value
+        val cleanCatId = categoryId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanSubId = if (cleanCatId != null) {
+            subcategoryId?.trim()?.takeIf { subId ->
+                subId.isNotEmpty() && current.subcategories.any { it.id == subId && it.categoryId == cleanCatId }
+            }
+        } else {
+            null
+        }
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(
+                categoryId = cleanCatId,
+                subcategoryId = cleanSubId,
+            )
+        }
+        val catName = cleanCatId?.let { id -> current.categories.firstOrNull { it.id == id }?.name }
+        val subName = cleanSubId?.let { id -> current.subcategories.firstOrNull { it.id == id }?.name }
+        val label = when {
+            catName == null -> "Sem categoria"
+            subName != null -> "$catName / $subName"
+            else -> catName
+        }
+        showBanner("Movida para: $label")
+    }
+
+    fun setPinnedFilterTab(tabKey: String?) {
+        val current = _state.value
+        val clean = tabKey?.trim()?.takeIf { it.isNotEmpty() }
+        val next = if (clean != null && current.pinnedFilterTab == clean) null else clean
+        publish(current.copy(pinnedFilterTab = next), persistNow = true)
+        val label = when {
+            next == null -> "Aba fixa removida."
+            next == "OPEN" -> "Aba fixada: Pendentes"
+            next == "DAILY" -> "Aba fixada: Modo Diário"
+            next == "DONE" -> "Aba fixada: Concluídas"
+            next == "ALL" -> "Aba fixada: Todas"
+            next.startsWith("CAT:") -> {
+                val catName = current.categories.firstOrNull { it.id == next.removePrefix("CAT:") }?.name ?: "Categoria"
+                "Aba fixada: $catName"
+            }
+            else -> "Aba padrão atualizada."
+        }
+        showBanner(label)
+    }
+
+    fun moveTaskInTabOrder(
+        tabKey: String,
+        visibleTaskIds: List<String>,
+        taskId: String,
+        direction: Int,
+    ) {
+        val cleanKey = tabKey.trim().ifEmpty { "OPEN" }
+        val idx = visibleTaskIds.indexOf(taskId)
+        if (idx < 0) return
+        val targetIdx = idx + direction
+        if (targetIdx !in visibleTaskIds.indices) return
+        val current = _state.value
+        val metaMap = allMetadataByTaskId(current)
+        val sourcePinned = metaMap[taskId]?.isPinned == true
+        val neighborId = visibleTaskIds[targetIdx]
+        val neighborPinned = metaMap[neighborId]?.isPinned == true
+        if (sourcePinned != neighborPinned) return
+
+        val mutable = visibleTaskIds.toMutableList()
+        val moved = mutable.removeAt(idx)
+        mutable.add(targetIdx, moved)
+
+        // Preserva IDs que podem estar ocultos pelo filtro (ex.: concluídas quando em Categoria+Pendentes)
+        val existingOrder = current.taskOrderByTab[cleanKey].orEmpty()
+        val hiddenIds = existingOrder.filter { it !in mutable }
+        val mergedOrder = (mutable + hiddenIds).distinct()
+
+        val nextOrders = current.taskOrderByTab.toMutableMap().apply {
+            put(cleanKey, mergedOrder)
+        }
+        publish(current.copy(taskOrderByTab = nextOrders), persistNow = true)
+    }
+
+    fun markLinkRuleFired(sourceTaskId: String, ruleId: String, firedAtMs: Long) {
+        updateItemAndCache(sourceTaskId, persistNow = true) { item ->
+            item.copy(
+                links = item.links.map { rule ->
+                    if (rule.id == ruleId) rule.copy(lastFiredAtMs = firedAtMs) else rule
+                },
+            )
+        }
+    }
+
+    fun setLastTriggeredBy(taskId: String, sourceTitle: String?) {
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(lastTriggeredByTitle = sourceTitle)
+        }
+    }
+
+    fun toggleTaskAlarm(taskId: String, dateIso: String?) {
+        val currentMeta = getMetadataForTask(taskId)
+        val curAlarm = currentMeta?.alarm ?: TaskAlarmConfig()
+        val timeText = currentMeta?.effectiveStartTimeText().orEmpty().ifBlank { "09:00" }
+        val enableNext = !curAlarm.dateTimeEnabled
+        val nextMs = if (enableNext) com.example.lousa.model.parseScheduledEpochMs(dateIso, timeText) else curAlarm.scheduledAtMs
+        val nextAlarm = curAlarm.copy(
+            dateTimeEnabled = enableNext,
+            scheduledTimeText = if (enableNext) timeText else curAlarm.scheduledTimeText,
+            scheduledAtMs = if (enableNext) nextMs else curAlarm.scheduledAtMs,
+            lastDateTimeFiredAtMs = if (enableNext) null else curAlarm.lastDateTimeFiredAtMs,
+        )
+        applyRichTaskDetails(
+            taskId = taskId,
+            title = currentMeta?.title.orEmpty(),
+            description = null,
+            requirements = null,
+            alarm = nextAlarm,
+        )
+    }
+
+    fun markDurationAlertFired(taskId: String, startedAtMs: Long) {
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(durationAlertFiredForStartMs = startedAtMs)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -936,7 +1264,12 @@ class FurnitureLousaStore(
         )
         if (clamped.enabled) {
             refreshDailyBoard(clamped)
-            showBanner("Modo Diário ativo: ${clamped.tasksPerDay} task(s)/dia.")
+            val activePack = _state.value.activeDailyPack
+            if (activePack != null) {
+                showBanner("Modo Diário ativo · Pack \"${activePack.name}\".")
+            } else {
+                showBanner("Modo Diário Padrão ativo: ${clamped.tasksPerDay} task(s)/dia.")
+            }
         } else {
             val current = _state.value
             publish(current.copy(dailyMode = clamped), persistNow = true)
@@ -949,25 +1282,31 @@ class FurnitureLousaStore(
         val today = todayIsoDate()
         val metaCache = current.taskMetadataCache.toMutableMap()
         val targetCount = settings.tasksPerDay.coerceIn(1, 20)
+        val activePack = current.activeDailyPack
 
-        // 1) Tarefas FIXAS agendadas exatamente para hoje têm prioridade máxima
-        val pending = latestTasks.filter { !it.isCompleted && !it.isDeleted }
-        val fixedToday = pending.filter { task ->
-            val meta = metaCache[task.id]
-            meta?.scheduleType == TaskScheduleType.FIXED && task.dueDateIso == today
-        }
-        // 2) Demais pendentes (de lousas existentes ou soltas), respeitando allowFixedOnOtherDays
-        val otherEligible = pending.filter { task ->
-            if (fixedToday.any { it.id == task.id }) return@filter false
-            val meta = metaCache[task.id]
-            val isFixed = meta?.scheduleType == TaskScheduleType.FIXED
-            if (isFixed && !settings.allowFixedOnOtherDays) {
-                task.dueDateIso.isNullOrBlank() || task.dueDateIso == today
-            } else {
-                true
+        val selected = if (activePack != null) {
+            // Quando um Pack está ativo, entrega APENAS as tarefas desse Pack durante o período
+            val packIdSet = activePack.taskIds.toSet()
+            latestTasks.filter { !it.isDeleted && it.id in packIdSet }
+        } else {
+            // Modo Diário Padrão — comportamento original preservado integralmente
+            val pending = latestTasks.filter { !it.isCompleted && !it.isDeleted }
+            val fixedToday = pending.filter { task ->
+                val meta = metaCache[task.id]
+                meta?.scheduleType == TaskScheduleType.FIXED && task.dueDateIso == today
             }
+            val otherEligible = pending.filter { task ->
+                if (fixedToday.any { it.id == task.id }) return@filter false
+                val meta = metaCache[task.id]
+                val isFixed = meta?.scheduleType == TaskScheduleType.FIXED
+                if (isFixed && !settings.allowFixedOnOtherDays) {
+                    task.dueDateIso.isNullOrBlank() || task.dueDateIso == today
+                } else {
+                    true
+                }
+            }
+            (fixedToday + otherEligible).take(targetCount)
         }
-        val selected = (fixedToday + otherEligible).take(targetCount)
         val dailyIds = selected.map { it.id }
 
         val existingDailyIdx = current.boards.indexOfFirst { it.isDailyBoard && it.dailyDateIso == today }
@@ -979,6 +1318,12 @@ class FurnitureLousaStore(
                     isCompleted = orig.isCompleted,
                     isRevealed = orig.isCompleted,
                     revealRatio = if (orig.isCompleted) 1f else 0f,
+                    isTimerRunning = orig.isTimerRunning,
+                    runningStartedAtMs = if (orig.isTimerRunning) orig.runningStartedAtMs else null,
+                    accumulatedElapsedMs = orig.accumulatedElapsedMs,
+                    lastStartedAtMs = orig.lastStartedAtMs,
+                    lastStoppedAtMs = orig.lastStoppedAtMs,
+                    durationAlertFiredForStartMs = orig.durationAlertFiredForStartMs,
                     scheduleType = orig.scheduleType,
                     expiresAtDateIso = orig.expiresAtDateIso,
                     alarm = orig.alarm,
@@ -1030,6 +1375,174 @@ class FurnitureLousaStore(
         publish(nextState, persistNow = true)
     }
 
+    // ------------------------------------------------------------------
+    // Packs personalizados do Modo Diário
+    // ------------------------------------------------------------------
+
+    fun createDailyPack(
+        name: String,
+        taskIds: List<String>,
+        durationDays: Int,
+    ): DailyPack {
+        val cleanName = name.trim().ifEmpty { "Pack ${_state.value.dailyPacks.size + 1}" }
+        val cleanDays = durationDays.coerceIn(1, 365)
+        val cleanIds = taskIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val pack = DailyPack(
+            id = UUID.randomUUID().toString(),
+            name = cleanName,
+            taskIds = cleanIds,
+            durationDays = cleanDays,
+            createdAtMs = System.currentTimeMillis(),
+        )
+        val current = _state.value
+        publish(current.copy(dailyPacks = current.dailyPacks + pack), persistNow = true)
+        showBanner("Pack \"$cleanName\" salvo (${cleanIds.size} tarefas · ${cleanDays}d).")
+        return pack
+    }
+
+    fun updateDailyPack(
+        id: String,
+        name: String,
+        taskIds: List<String>,
+        durationDays: Int,
+    ) {
+        val current = _state.value
+        val existing = current.dailyPacks.firstOrNull { it.id == id } ?: return
+        val cleanName = name.trim().ifEmpty { existing.name }
+        val cleanDays = durationDays.coerceIn(1, 365)
+        val cleanIds = taskIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val isActive = current.activeDailyPackId == id
+        val nextEndsAt = if (isActive && existing.startedAtMs != null) {
+            existing.startedAtMs + cleanDays * DAILY_PACK_DAY_MS
+        } else {
+            existing.endsAtMs
+        }
+        val updated = existing.copy(
+            name = cleanName,
+            taskIds = cleanIds,
+            durationDays = cleanDays,
+            endsAtMs = nextEndsAt,
+            lastFinishedAtMs = if (isActive && nextEndsAt != null && System.currentTimeMillis() < nextEndsAt) null else existing.lastFinishedAtMs,
+        )
+        val updatedList = current.dailyPacks.map { if (it.id == id) updated else it }
+        publish(current.copy(dailyPacks = updatedList), persistNow = true)
+        if (isActive) {
+            refreshDailyBoard(_state.value.dailyMode)
+        }
+        showBanner("Pack \"$cleanName\" atualizado (${cleanIds.size} tarefas · ${cleanDays}d).")
+    }
+
+    fun deleteDailyPack(id: String) {
+        val current = _state.value
+        val target = current.dailyPacks.firstOrNull { it.id == id } ?: return
+        val wasActive = current.activeDailyPackId == id
+        val updatedList = current.dailyPacks.filterNot { it.id == id }
+        val nextActiveId = if (wasActive) null else current.activeDailyPackId
+        publish(
+            current.copy(
+                dailyPacks = updatedList,
+                activeDailyPackId = nextActiveId,
+            ),
+            persistNow = true,
+        )
+        if (wasActive && _state.value.dailyMode.enabled) {
+            refreshDailyBoard(_state.value.dailyMode)
+        }
+        showBanner(
+            if (wasActive) "Pack \"${target.name}\" excluído. Voltando ao Modo Diário Padrão."
+            else "Pack \"${target.name}\" excluído.",
+        )
+    }
+
+    fun activateDailyPack(
+        id: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val current = _state.value
+        val target = current.dailyPacks.firstOrNull { it.id == id } ?: return
+        val existingIds = latestTasks.filter { !it.isDeleted }.map { it.id }.toSet()
+        val completedIds = latestTasks.filter { !it.isDeleted && it.isCompleted }.map { it.id }.toSet()
+        val prevActiveId = current.activeDailyPackId
+
+        val updatedList = current.dailyPacks.map { pack ->
+            when {
+                pack.id == id -> pack.copy(
+                    startedAtMs = nowMs,
+                    endsAtMs = nowMs + pack.durationDays.coerceIn(1, 365) * DAILY_PACK_DAY_MS,
+                    lastFinishedAtMs = null,
+                    lastStats = null,
+                )
+                pack.id == prevActiveId -> {
+                    val snap = computeLivePackStats(pack, existingIds, completedIds)
+                    pack.copy(
+                        lastFinishedAtMs = nowMs,
+                        lastStats = snap,
+                    )
+                }
+                else -> pack
+            }
+        }
+        val nextDaily = current.dailyMode.copy(enabled = true)
+        publish(
+            current.copy(
+                dailyPacks = updatedList,
+                activeDailyPackId = id,
+                dailyMode = nextDaily,
+            ),
+            persistNow = true,
+        )
+        refreshDailyBoard(nextDaily)
+        showBanner("Pack \"${target.name}\" ativado (${target.durationDays} dia(s)).")
+    }
+
+    fun deactivateDailyPackToDefault(nowMs: Long = System.currentTimeMillis()) {
+        val current = _state.value
+        val activePack = current.activeDailyPack ?: run {
+            showBanner("Você já está no Modo Diário Padrão.")
+            return
+        }
+        val existingIds = latestTasks.filter { !it.isDeleted }.map { it.id }.toSet()
+        val completedIds = latestTasks.filter { !it.isDeleted && it.isCompleted }.map { it.id }.toSet()
+        val stats = computeLivePackStats(activePack, existingIds, completedIds)
+        val updatedList = current.dailyPacks.map { pack ->
+            if (pack.id == activePack.id) {
+                pack.copy(lastFinishedAtMs = nowMs, lastStats = stats)
+            } else {
+                pack
+            }
+        }
+        publish(
+            current.copy(
+                dailyPacks = updatedList,
+                activeDailyPackId = null,
+            ),
+            persistNow = true,
+        )
+        if (_state.value.dailyMode.enabled) {
+            refreshDailyBoard(_state.value.dailyMode)
+        }
+        showBanner("Voltou ao Modo Diário Padrão. \"${activePack.name}\": ${formatPackStatsLine(stats)}.")
+    }
+
+    fun checkActiveDailyPackExpiration(nowMs: Long = System.currentTimeMillis()) {
+        val current = _state.value
+        val activePack = current.activeDailyPack ?: return
+        if (!isPackExpired(activePack, nowMs)) return
+        if (activePack.lastFinishedAtMs != null && activePack.lastStats != null) return
+        val existingIds = latestTasks.filter { !it.isDeleted }.map { it.id }.toSet()
+        val completedIds = latestTasks.filter { !it.isDeleted && it.isCompleted }.map { it.id }.toSet()
+        val stats = computeLivePackStats(activePack, existingIds, completedIds)
+        val updatedList = current.dailyPacks.map { pack ->
+            if (pack.id == activePack.id) {
+                pack.copy(lastFinishedAtMs = nowMs, lastStats = stats)
+            } else {
+                pack
+            }
+        }
+        publish(current.copy(dailyPacks = updatedList), persistNow = true)
+        showBanner("Pack \"${activePack.name}\" concluído! ${formatPackStatsLine(stats)}.")
+    }
+
     fun updateSermonMode(settings: SermonModeSettings) {
         val current = _state.value
         publish(current.copy(sermonMode = settings), persistNow = true)
@@ -1064,19 +1577,29 @@ class FurnitureLousaStore(
     fun updateBacktimeSettings(settings: BacktimeSettings) {
         val current = _state.value
         val wasEnabled = current.backtime.enabled
+        val newInterval = settings.intervalHours.coerceIn(1, 24)
+        val intervalChanged = newInterval != current.backtime.intervalHours
         val now = System.currentTimeMillis()
         val clamped = settings.copy(
-            intervalHours = settings.intervalHours.coerceIn(1, 24),
+            intervalHours = newInterval,
             lastFiredAtMs = when {
                 !settings.enabled -> settings.lastFiredAtMs
-                !wasEnabled || settings.lastFiredAtMs == null -> now
+                !wasEnabled || intervalChanged || settings.lastFiredAtMs == null -> now
                 else -> settings.lastFiredAtMs
             },
         )
         publish(current.copy(backtime = clamped), persistNow = true)
+        onBacktimeSettingsChanged?.invoke(clamped)
+        val nextLabel = clamped.nextTriggerAtMs(now)?.let {
+            com.example.lousa.model.formatClockTimeOrDate(it, now)
+        }
         showBanner(
             if (clamped.enabled) {
-                "Backtime ativo: a cada ${clamped.intervalHours}h · ${clamped.tone.label}."
+                if (nextLabel != null) {
+                    "Backtime ativo: a cada ${clamped.intervalHours}h · Próx. $nextLabel · ${clamped.tone.label}."
+                } else {
+                    "Backtime ativo: a cada ${clamped.intervalHours}h · ${clamped.tone.label}."
+                }
             } else {
                 "Modo Backtime desativado."
             },
@@ -1085,15 +1608,29 @@ class FurnitureLousaStore(
 
     fun markBacktimeFired(firedAtMs: Long, nextRotationIndex: Int) {
         val current = _state.value
+        val updated = current.backtime.copy(
+            lastFiredAtMs = firedAtMs,
+            rotationIndex = nextRotationIndex,
+        )
         publish(
-            current.copy(
-                backtime = current.backtime.copy(
-                    lastFiredAtMs = firedAtMs,
-                    rotationIndex = nextRotationIndex,
-                ),
-            ),
+            current.copy(backtime = updated),
             persistNow = true,
         )
+        onBacktimeSettingsChanged?.invoke(updated)
+    }
+
+    fun updateSmartAlarmSettings(settings: SmartAlarmSettings) {
+        val current = _state.value
+        val clamped = settings.copy(
+            soundRepeatMinutes = settings.soundRepeatMinutes.coerceIn(0, 120),
+            notificationRepeatMinutes = 0, // notificação sempre exibe 1 única vez
+            voiceCallIntervalSeconds = settings.voiceCallIntervalSeconds.coerceIn(10, 180),
+            checkDefaultSteps = settings.checkDefaultSteps.coerceIn(2, 10),
+        )
+        publish(current.copy(smartAlarm = clamped), persistNow = true)
+        val soundTxt = if (clamped.soundRepeatMinutes == 0) "1x" else "${clamped.soundRepeatMinutes}m"
+        val checkTxt = if (clamped.checkModeEnabled) "Check ${clamped.checkDefaultSteps}p" else "Check OFF"
+        showBanner("Alarme Inteligente salvo: Som $soundTxt · Notif 1x · Voz ${clamped.voiceCallIntervalSeconds}s · $checkTxt.")
     }
 
     fun clearBanner() {
@@ -1117,6 +1654,34 @@ class FurnitureLousaStore(
         publish(current.copy(boards = updatedBoards), persistNow, schedulePersist)
     }
 
+    private fun resolveOrCreateTaskState(
+        current: MultiBoardLousaSnapshot,
+        taskId: String,
+    ): FurnitureTaskState? {
+        current.activeBoard?.items?.firstOrNull { it.taskId == taskId }?.let { return it }
+        current.boards.forEach { page ->
+            page.items.firstOrNull { it.taskId == taskId }?.let { return it }
+        }
+        current.taskMetadataCache[taskId]?.let { return it }
+        return buildFallbackTaskState(current, taskId)
+    }
+
+    private fun buildFallbackTaskState(
+        current: MultiBoardLousaSnapshot,
+        taskId: String,
+    ): FurnitureTaskState? {
+        val task = latestTasks.firstOrNull { it.id == taskId } ?: return null
+        return FurnitureTaskState(
+            taskId = task.id,
+            title = task.title,
+            description = task.notes,
+            furnitureType = LousaCoherenceEngine.suggestFurnitureType(task.title, current.taskMetadataCache.size),
+            isCompleted = task.isCompleted,
+            lastStoppedAtMs = task.createdAtMs,
+            expiresAtDateIso = task.dueDateIso,
+        )
+    }
+
     private fun updateItemAndCache(
         taskId: String,
         persistNow: Boolean,
@@ -1124,27 +1689,42 @@ class FurnitureLousaStore(
     ) {
         val current = _state.value
         val metaCache = current.taskMetadataCache.toMutableMap()
+        var updatedInCurrentBoard = false
+        var updatedInAnyBoard = false
         val updatedBoards = current.boards.mapIndexed { idx, page ->
             val updatedItems = page.items.map { item ->
                 if (item.taskId == taskId) {
+                    updatedInAnyBoard = true
                     val transformed = transform(item)
                     if (idx == current.currentBoardIndex) {
+                        updatedInCurrentBoard = true
                         metaCache[taskId] = transformed
                         transformed
                     } else {
                         // Propaga apenas metadados/status, preservando posição/revelação da outra lousa
-                        transformed.copy(
+                        val propagated = transformed.copy(
                             posX = item.posX,
                             posY = item.posY,
                             revealRatio = if (transformed.isCompleted) 1f else item.revealRatio,
                             isRevealed = transformed.isCompleted || item.isRevealed,
                         )
+                        if (!updatedInCurrentBoard) {
+                            metaCache[taskId] = propagated
+                        }
+                        propagated
                     }
                 } else {
                     item
                 }
             }
             page.copy(items = updatedItems)
+        }
+        // Também atualiza quando a tarefa existe apenas no cache ou ainda só em latestTasks
+        if (!updatedInAnyBoard) {
+            val cached = metaCache[taskId] ?: buildFallbackTaskState(current, taskId)
+            if (cached != null) {
+                metaCache[taskId] = transform(cached)
+            }
         }
         publish(
             current.copy(boards = updatedBoards, taskMetadataCache = metaCache),

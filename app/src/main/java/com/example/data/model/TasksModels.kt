@@ -89,6 +89,8 @@ data class TaskAssistantAction(
     val allowFixedOnOtherDays: Boolean? = null,
     val alarmTime: String? = null, // "HH:mm"
     val alarmDate: String? = null, // "YYYY-MM-DD"
+    val alarmInMinutes: Int? = null, // alarme relativo: daqui a N minutos
+    val durationMinutes: Int? = null, // duração da tarefa em minutos
     val idleMinutes: Int? = null,
     val playSound: Boolean? = null,
     val voiceAi: Boolean? = null,
@@ -97,6 +99,16 @@ data class TaskAssistantAction(
     val checkOnePending: Boolean? = null,
     val listTop5Pending: Boolean? = null,
     val giveSermon: Boolean? = null,
+    // Calendar & Recurrence fields
+    val startTime: String? = null, // "HH:mm"
+    val recurrenceType: String? = null, // none|daily|weekdays|every_x_days|every_x_hours|monthly|yearly
+    val recurrenceInterval: Int? = null,
+    val recurrenceDays: List<Int>? = null, // ISO: 1=Seg .. 7=Dom
+    val recurrencePhrase: String? = null,
+    // Daily Packs fields
+    val packName: String? = null,
+    val packDurationDays: Int? = null,
+    val packTaskTitles: List<String>? = null,
 )
 
 data class TaskAssistantResult(

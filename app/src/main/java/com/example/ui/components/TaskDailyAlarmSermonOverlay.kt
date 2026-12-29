@@ -62,11 +62,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.local.TaskItemEntity
 import com.example.lousa.model.BacktimeAlertChannel
 import com.example.lousa.model.BacktimeSettings
 import com.example.lousa.model.BacktimeTone
+import com.example.lousa.model.CheckModeChannel
 import com.example.lousa.model.DailyModeSettings
+import com.example.lousa.model.DailyPack
 import com.example.lousa.model.SermonModeSettings
+import com.example.lousa.model.SmartAlarmSettings
+import com.example.lousa.model.formatClockTimeOrDate
 import com.example.ui.theme.ChispaAmber
 import com.example.ui.theme.ChispaAmberDark
 import com.example.ui.theme.ChispaBorder
@@ -97,6 +102,17 @@ fun TaskDailyAlarmSermonOverlay(
     backtime: BacktimeSettings = BacktimeSettings(),
     onSaveBacktime: ((BacktimeSettings) -> Unit)? = null,
     onTestBacktime: ((BacktimeSettings) -> Unit)? = null,
+    smartAlarm: SmartAlarmSettings = SmartAlarmSettings(),
+    onSaveSmartAlarm: ((SmartAlarmSettings) -> Unit)? = null,
+    onTestSmartAlarm: ((SmartAlarmSettings) -> Unit)? = null,
+    tasks: List<TaskItemEntity> = emptyList(),
+    dailyPacks: List<DailyPack> = emptyList(),
+    activeDailyPackId: String? = null,
+    onCreatePack: ((name: String, taskIds: List<String>, durationDays: Int) -> Unit)? = null,
+    onUpdatePack: ((id: String, name: String, taskIds: List<String>, durationDays: Int) -> Unit)? = null,
+    onDeletePack: ((id: String) -> Unit)? = null,
+    onActivatePack: ((id: String) -> Unit)? = null,
+    onDeactivatePackToDefault: (() -> Unit)? = null,
 ) {
     AnimatedVisibility(visible = visible, enter = fadeIn(), exit = fadeOut()) {
         var dailyEnabled by remember(visible, dailyMode) { mutableStateOf(dailyMode.enabled) }
@@ -118,6 +134,14 @@ fun TaskDailyAlarmSermonOverlay(
         var backtimeInterval by remember(visible, backtime) { mutableIntStateOf(backtime.intervalHours.coerceIn(1, 24)) }
         var backtimeTone by remember(visible, backtime) { mutableStateOf(backtime.tone) }
         var backtimeChannel by remember(visible, backtime) { mutableStateOf(backtime.alertChannel) }
+
+        var soundRepeatMin by remember(visible, smartAlarm) { mutableIntStateOf(smartAlarm.soundRepeatMinutes.coerceIn(0, 120)) }
+        var notifRepeatMin by remember(visible, smartAlarm) { mutableIntStateOf(smartAlarm.notificationRepeatMinutes.coerceIn(0, 120)) }
+        var voiceIntervalSec by remember(visible, smartAlarm) { mutableIntStateOf(smartAlarm.voiceCallIntervalSeconds.coerceIn(10, 180)) }
+        var checkModeEnabled by remember(visible, smartAlarm) { mutableStateOf(smartAlarm.checkModeEnabled) }
+        var checkSteps by remember(visible, smartAlarm) { mutableIntStateOf(smartAlarm.checkDefaultSteps.coerceIn(2, 10)) }
+        var checkChannel by remember(visible, smartAlarm) { mutableStateOf(smartAlarm.checkModeChannel) }
+        var checkAllowOverdueToday by remember(visible, smartAlarm) { mutableStateOf(smartAlarm.checkAllowOverdueTodayWithoutStart) }
 
         fun currentDaily() = dailyMode.copy(
             enabled = dailyEnabled,
@@ -143,6 +167,16 @@ fun TaskDailyAlarmSermonOverlay(
             intervalHours = backtimeInterval.coerceIn(1, 24),
             tone = backtimeTone,
             alertChannel = backtimeChannel,
+        )
+
+        fun currentSmartAlarm() = SmartAlarmSettings(
+            soundRepeatMinutes = soundRepeatMin.coerceIn(0, 120),
+            notificationRepeatMinutes = 0, // notificação sempre 1 única vez
+            voiceCallIntervalSeconds = voiceIntervalSec.coerceIn(10, 180),
+            checkModeEnabled = checkModeEnabled,
+            checkDefaultSteps = checkSteps.coerceIn(2, 10),
+            checkModeChannel = checkChannel,
+            checkAllowOverdueTodayWithoutStart = checkAllowOverdueToday,
         )
 
         Box(
@@ -345,6 +379,20 @@ fun TaskDailyAlarmSermonOverlay(
                         }
                     }
 
+                    // --- SEÇÃO 1.5: PACKS DO MODO DIÁRIO ---
+                    if (onCreatePack != null && onUpdatePack != null && onDeletePack != null && onActivatePack != null && onDeactivatePackToDefault != null) {
+                        DailyPacksSection(
+                            tasks = tasks,
+                            dailyPacks = dailyPacks,
+                            activeDailyPackId = activeDailyPackId,
+                            onCreatePack = onCreatePack,
+                            onUpdatePack = onUpdatePack,
+                            onDeletePack = onDeletePack,
+                            onActivatePack = onActivatePack,
+                            onDeactivateToDefault = onDeactivatePackToDefault,
+                        )
+                    }
+
                     // --- SEÇÃO 2: MODO SERMÃO ---
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -482,6 +530,33 @@ fun TaskDailyAlarmSermonOverlay(
                                 }
                             }
 
+                            val previewNow = remember(visible, backtimeInterval, backtimeEnabled, backtime.lastFiredAtMs) {
+                                System.currentTimeMillis()
+                            }
+                            val intervalChanged = backtimeInterval != backtime.intervalHours || !backtime.enabled || backtime.lastFiredAtMs == null
+                            val previewBase = if (intervalChanged) previewNow else (backtime.lastFiredAtMs ?: previewNow)
+                            val previewNextMs = previewBase + backtimeInterval.coerceIn(1, 24) * 3_600_000L
+                            val previewLabel = if (previewNextMs <= previewNow) "agora" else formatClockTimeOrDate(previewNextMs, previewNow)
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (backtimeEnabled) ChispaSparkSoft else ChispaSurface,
+                                border = BorderStroke(1.dp, if (backtimeEnabled) ChispaSpark.copy(alpha = 0.45f) else ChispaBorder),
+                                modifier = Modifier.fillMaxWidth().testTag("backtime_next_time_preview"),
+                            ) {
+                                Text(
+                                    text = if (backtimeEnabled) {
+                                        "Próximo aviso Backtime: $previewLabel (a cada ${backtimeInterval}h)"
+                                    } else {
+                                        "Se ativar agora, próximo aviso às $previewLabel"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = if (backtimeEnabled) ChispaSparkDark else ChispaInkMuted,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+
                             Text("Estilo de tom:", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary, fontWeight = FontWeight.SemiBold))
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -537,6 +612,194 @@ fun TaskDailyAlarmSermonOverlay(
                         }
                     }
 
+                    // --- SEÇÃO 4: ALARME INTELIGENTE & MODO CHECK ---
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (checkModeEnabled) ChispaSparkSoft.copy(alpha = 0.35f) else ChispaCream,
+                        border = BorderStroke(1.dp, if (checkModeEnabled) ChispaSpark.copy(alpha = 0.45f) else ChispaBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.Default.Alarm, contentDescription = null, tint = ChispaSparkDark, modifier = Modifier.size(18.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Alarme Inteligente & Modo Check", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold, color = ChispaInk))
+                                    Text("Repetição independente, voz 3x e etapas automáticas", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted))
+                                }
+                            }
+
+                            HorizontalDivider(color = ChispaBorder)
+
+                            // Repetição do som
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Repetição do som:", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary, fontWeight = FontWeight.SemiBold))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { soundRepeatMin = (soundRepeatMin - 1).coerceAtLeast(0) }, enabled = soundRepeatMin > 0) {
+                                        Icon(Icons.Default.Remove, contentDescription = "Diminuir repetição do som", tint = ChispaInk)
+                                    }
+                                    Text(if (soundRepeatMin == 0) "1x" else "${soundRepeatMin}m", style = MaterialTheme.typography.labelMedium.copy(color = ChispaSparkDark, fontWeight = FontWeight.Bold))
+                                    IconButton(onClick = { soundRepeatMin = (soundRepeatMin + 1).coerceAtMost(120) }, enabled = soundRepeatMin < 120) {
+                                        Icon(Icons.Default.Add, contentDescription = "Aumentar repetição do som", tint = ChispaInk)
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(0, 1, 5, 10, 15).forEach { m ->
+                                    FilterChip(
+                                        selected = soundRepeatMin == m,
+                                        onClick = { soundRepeatMin = m },
+                                        label = { Text(if (m == 0) "1x" else "${m}m", fontSize = 11.sp) },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("smart_sound_repeat_$m"),
+                                    )
+                                }
+                            }
+
+                            // Notificação: exibe sempre 1 única vez e para (com botão manual "Parar notificação")
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = ChispaSurface,
+                                border = BorderStroke(1.dp, ChispaBorder),
+                                modifier = Modifier.fillMaxWidth().testTag("smart_notif_once_info"),
+                            ) {
+                                Text(
+                                    text = "Notificação: exibe 1 única vez e para. Você pode encerrar manualmente pelo botão \"Parar notificação\".",
+                                    style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+
+                            // Intervalo das chamadas de voz (padrão 35s)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Intervalo da voz IA:", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary, fontWeight = FontWeight.SemiBold))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { voiceIntervalSec = (voiceIntervalSec - 5).coerceAtLeast(10) }, enabled = voiceIntervalSec > 10) {
+                                        Icon(Icons.Default.Remove, contentDescription = "Diminuir intervalo da voz", tint = ChispaInk)
+                                    }
+                                    Text("${voiceIntervalSec}s", style = MaterialTheme.typography.labelMedium.copy(color = ChispaSparkDark, fontWeight = FontWeight.Bold))
+                                    IconButton(onClick = { voiceIntervalSec = (voiceIntervalSec + 5).coerceAtMost(180) }, enabled = voiceIntervalSec < 180) {
+                                        Icon(Icons.Default.Add, contentDescription = "Aumentar intervalo da voz", tint = ChispaInk)
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(20, 35, 60, 90).forEach { sec ->
+                                    FilterChip(
+                                        selected = voiceIntervalSec == sec,
+                                        onClick = { voiceIntervalSec = sec },
+                                        label = { Text("${sec}s", fontSize = 11.sp) },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("smart_voice_interval_$sec"),
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = ChispaBorder)
+
+                            // Toggle Modo Check
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Modo Check", style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold, color = ChispaInk))
+                                    Text("Acompanha cada etapa no tempo estimado", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted))
+                                }
+                                Switch(
+                                    checked = checkModeEnabled,
+                                    onCheckedChange = { checkModeEnabled = it },
+                                    colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                                    modifier = Modifier.testTag("toggle_check_mode"),
+                                )
+                            }
+
+                            // Exceção configurável: perguntar se agendada para hoje e horário já passou mesmo sem iniciar
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Perguntar se atrasar hoje", style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium, color = ChispaInk))
+                                    Text("Exceção: avisa tarefa agendada para hoje cujo horário passou mesmo sem iniciar timer", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted))
+                                }
+                                Switch(
+                                    checked = checkAllowOverdueToday,
+                                    onCheckedChange = { checkAllowOverdueToday = it },
+                                    colors = SwitchDefaults.colors(checkedTrackColor = ChispaAmberDark),
+                                    modifier = Modifier.testTag("toggle_check_overdue_exception"),
+                                )
+                            }
+
+                            // Quantidade padrão de passos
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Passos padrão:", style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk, fontWeight = FontWeight.Medium))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { checkSteps = (checkSteps - 1).coerceAtLeast(2) }, enabled = checkSteps > 2) {
+                                        Icon(Icons.Default.Remove, contentDescription = "Diminuir passos", tint = ChispaInk)
+                                    }
+                                    Text("$checkSteps", style = MaterialTheme.typography.titleSmall.copy(color = ChispaSparkDark, fontWeight = FontWeight.Bold))
+                                    IconButton(onClick = { checkSteps = (checkSteps + 1).coerceAtMost(10) }, enabled = checkSteps < 10) {
+                                        Icon(Icons.Default.Add, contentDescription = "Aumentar passos", tint = ChispaInk)
+                                    }
+                                }
+                            }
+
+                            Text("Canal do Modo Check:", style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary, fontWeight = FontWeight.SemiBold))
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CheckModeChannel.entries.forEach { ch ->
+                                    FilterChip(
+                                        selected = checkChannel == ch,
+                                        onClick = { checkChannel = ch },
+                                        label = { Text(ch.label, fontSize = 10.5.sp) },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("check_channel_${ch.name.lowercase()}"),
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ChispaSparkSoft,
+                                            selectedLabelColor = ChispaSparkDark,
+                                        ),
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    onTestSmartAlarm?.invoke(currentSmartAlarm())
+                                    onDismiss()
+                                },
+                                border = BorderStroke(1.dp, ChispaSpark),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("test_smart_alarm_button"),
+                            ) {
+                                Text("Testar Alarme Inteligente", color = ChispaSparkDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
                     // Ações
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -558,6 +821,7 @@ fun TaskDailyAlarmSermonOverlay(
                             onClick = {
                                 onSave(currentDaily(), currentSermon())
                                 onSaveBacktime?.invoke(currentBacktime())
+                                onSaveSmartAlarm?.invoke(currentSmartAlarm())
                                 onDismiss()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),

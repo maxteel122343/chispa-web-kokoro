@@ -102,6 +102,8 @@ data class TaskAlarmConfig(
     val playSound: Boolean = true,
     val voiceAi: Boolean = true,
     val notifyPhone: Boolean = true,
+    val soundRepeatMinutes: Int? = null, // null = usa padrão global; 0 = 1 única vez
+    val notificationRepeatMinutes: Int? = null, // null = usa padrão global; 0 = 1 única vez
     val lastDateTimeFiredAtMs: Long? = null,
     val lastIdleFiredAtMs: Long? = null,
 )
@@ -178,6 +180,38 @@ data class BacktimeSettings(
     val alertChannel: BacktimeAlertChannel = BacktimeAlertChannel.BOTH,
     val lastFiredAtMs: Long? = null,
     val rotationIndex: Int = 0,
+) {
+    fun nextTriggerAtMs(nowMs: Long = System.currentTimeMillis()): Long? {
+        if (!enabled) return null
+        val intervalMs = intervalHours.coerceIn(1, 24) * 3_600_000L
+        val base = lastFiredAtMs ?: nowMs
+        return base + intervalMs
+    }
+}
+
+/**
+ * Canal de aviso para acompanhamentos do Modo Check durante a execução da tarefa.
+ */
+@Serializable
+enum class CheckModeChannel(val label: String) {
+    CHAT_VOICE_NOTIF_BG("Chat + Voz + Notif. 2º plano"),
+    CHAT_VOICE("Chat + Voz"),
+    CHAT_ONLY("Só Chat"),
+    CHAT_AND_NOTIF("Chat + Notif."),
+}
+
+/**
+ * Configurações globais do Alarme Inteligente e do Modo Check (persistidas no JSON local).
+ */
+@Serializable
+data class SmartAlarmSettings(
+    val soundRepeatMinutes: Int = 0, // 0 = toca 1 única vez
+    val notificationRepeatMinutes: Int = 0, // 0 = envia 1 única vez
+    val voiceCallIntervalSeconds: Int = 35, // padrão 35s entre tentativas/nudges
+    val checkModeEnabled: Boolean = true, // ativado por padrão
+    val checkDefaultSteps: Int = 5, // padrão 5 passos
+    val checkModeChannel: CheckModeChannel = CheckModeChannel.CHAT_VOICE_NOTIF_BG,
+    val checkAllowOverdueTodayWithoutStart: Boolean = false, // exceção: perguntar se agendada para hoje e atrasada
 )
 
 /**
@@ -206,11 +240,34 @@ data class FurnitureTaskState(
     val executionDurationsMs: List<Long> = emptyList(),
     val bestDurationMs: Long? = null,
     val expiresAtDateIso: String? = null, // data de duração / expiração
+    val durationMinutes: Int = 0, // duração estimada/definida para execução (0 = sem duração)
+    val durationAlertFiredForStartMs: Long? = null, // evita repetir pergunta no mesmo ciclo de execução
     val scheduleType: TaskScheduleType = TaskScheduleType.RELATIVE,
+    val startTimeText: String = "", // horário agendado no calendário ("HH:mm")
+    val recurrence: TaskRecurrenceRule = TaskRecurrenceRule(), // regra de recorrência/rotina
     val alarm: TaskAlarmConfig = TaskAlarmConfig(),
+    // Categorias, prazo (deadline), linkagem e subtarefas
+    val categoryId: String? = null,
+    val subcategoryId: String? = null,
+    val deadlineAtMs: Long? = null,
+    val deadlineDateIso: String = "",
+    val deadlineTimeText: String = "",
+    val linkingEnabled: Boolean = false,
+    val links: List<TaskLinkRule> = emptyList(),
+    val parentTaskId: String? = null,
+    val isPinned: Boolean = false,
+    val lastStartedAtMs: Long? = null,
+    val lastTriggeredByTitle: String? = null,
     val aiGuidanceText: String? = null,
     val aiGuidanceLoading: Boolean = false,
 ) {
+    val isRoutineTask: Boolean
+        get() = recurrence.isRoutine
+
+    fun effectiveStartTimeText(): String =
+        startTimeText.trim().ifBlank {
+            recurrence.timeOfDay.trim().ifBlank { alarm.scheduledTimeText.trim() }
+        }
     val averageDurationMs: Long?
         get() = executionDurationsMs.takeIf { it.isNotEmpty() }?.let { list ->
             list.sum() / list.size
@@ -257,6 +314,8 @@ data class LousaBoardSettings(
     val autoRecoverEnabled: Boolean = false,
     val autoRecoverDelayMs: Long = 60_000L, // padrão 1 min quando o usuário ativar
     val defaultTasksPerBoard: Int = 5, // quantidade padrão de tarefas inseridas em cada nova lousa (0..10)
+    val boardBackgroundColorArgb: Long = 0xFFFFFFFFL, // cor da lousa (branca por padrão)
+    val meshColorArgb: Long = 0xFF04060AL, // cor da malha que cobre a lousa (preta por padrão)
 )
 
 /**
@@ -301,6 +360,13 @@ data class MultiBoardLousaSnapshot(
     val dailyMode: DailyModeSettings = DailyModeSettings(),
     val sermonMode: SermonModeSettings = SermonModeSettings(),
     val backtime: BacktimeSettings = BacktimeSettings(),
+    val smartAlarm: SmartAlarmSettings = SmartAlarmSettings(),
+    val categories: List<TaskCategory> = emptyList(),
+    val subcategories: List<TaskSubcategory> = emptyList(),
+    val pinnedFilterTab: String? = null,
+    val taskOrderByTab: Map<String, List<String>> = emptyMap(),
+    val dailyPacks: List<DailyPack> = emptyList(),
+    val activeDailyPackId: String? = null,
     val boards: List<LousaBoardPage> = emptyList(),
     val currentBoardIndex: Int = 0,
     // Cache de histórico/configurações por taskId para preservar dados ao gerar novas lousas
@@ -308,6 +374,9 @@ data class MultiBoardLousaSnapshot(
 ) {
     val activeBoard: LousaBoardPage?
         get() = boards.getOrNull(currentBoardIndex.coerceIn(0, (boards.size - 1).coerceAtLeast(0)))
+
+    val activeDailyPack: DailyPack?
+        get() = activeDailyPackId?.let { id -> dailyPacks.firstOrNull { it.id == id } }
 }
 
 /**
@@ -366,6 +435,11 @@ fun todayIsoDate(nowMs: Long = System.currentTimeMillis()): String =
 
 fun formatShortDateTime(ms: Long): String =
     SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(ms))
+
+fun formatClockTimeOrDate(targetMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    val pattern = if (todayIsoDate(targetMs) == todayIsoDate(nowMs)) "HH:mm" else "dd/MM HH:mm"
+    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(targetMs))
+}
 
 fun parseScheduledEpochMs(dateIso: String?, timeText: String?): Long? {
     val cleanTime = timeText?.trim().orEmpty()

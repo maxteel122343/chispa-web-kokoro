@@ -466,6 +466,7 @@ data class UserPreferences(
     val roastIntensity: RoastIntensity = RoastIntensity.SPICY,
     val autoSpeakEnabled: Boolean = true,
     val conversationModeEnabled: Boolean = true,
+    val muteVoiceCueSounds: Boolean = true,
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
     val tutorKokoroVoiceId: String = "",

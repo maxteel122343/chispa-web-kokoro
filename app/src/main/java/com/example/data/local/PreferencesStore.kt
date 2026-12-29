@@ -41,6 +41,7 @@ class PreferencesStore(private val context: Context) {
         val ROAST_INTENSITY = stringPreferencesKey("roast_intensity")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak_enabled")
         val CONVERSATION_MODE = booleanPreferencesKey("conversation_mode_enabled")
+        val MUTE_VOICE_CUE_SOUNDS = booleanPreferencesKey("mute_voice_cue_sounds")
         val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
         val KOKORO_VOICE_IDS = stringPreferencesKey("kokoro_voice_ids_json")
         val TUTOR_KOKORO_VOICE_ID = stringPreferencesKey("tutor_kokoro_voice_id")
@@ -106,6 +107,7 @@ class PreferencesStore(private val context: Context) {
             roastIntensity = RoastIntensity.fromName(prefs[Keys.ROAST_INTENSITY] ?: "SPICY"),
             autoSpeakEnabled = prefs[Keys.AUTO_SPEAK] ?: true,
             conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: true,
+            muteVoiceCueSounds = prefs[Keys.MUTE_VOICE_CUE_SOUNDS] ?: true,
             ttsVoiceMode = voiceMode,
             kokoroVoiceIds = parsedVoices,
             tutorKokoroVoiceId = prefs[Keys.TUTOR_KOKORO_VOICE_ID].orEmpty(),
@@ -154,6 +156,10 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setConversationMode(enabled: Boolean) {
         context.chispaDataStore.edit { it[Keys.CONVERSATION_MODE] = enabled }
+    }
+
+    suspend fun setMuteVoiceCueSounds(muted: Boolean) {
+        context.chispaDataStore.edit { it[Keys.MUTE_VOICE_CUE_SOUNDS] = muted }
     }
 
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) {

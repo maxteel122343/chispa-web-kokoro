@@ -813,6 +813,15 @@ class ChispaViewModel(
         }
     }
 
+    fun setMuteVoiceCueSounds(muted: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setMuteVoiceCueSounds(muted)
+            showBanner(
+                if (muted) "Sons de início/fim da voz silenciados." else "Sons de início/fim da voz ativados.",
+            )
+        }
+    }
+
     // --- Speech & Voice Loop ---
 
     private fun clearVoiceTimers() {
@@ -950,6 +959,7 @@ class ChispaViewModel(
             bcp47 = sttBcp47,
             autoSubmitOnSilence = true,
             silenceMs = 1050L,
+            muteCueSounds = prefs.muteVoiceCueSounds,
             onPartial = { partial ->
                 clearVoiceTimers()
                 emptyListenRetries = 0
@@ -1601,20 +1611,34 @@ class ChispaViewModel(
         val hasSuggestion = reply.suggestedPhrase.isNotBlank()
         val hasWrong = reply.wrongPhrase.isNotBlank()
 
-        if (isLiveTurn && conversationSessionActive && isAppForeground && _currentRoute.value == AppRoute.SPEAK) {
-            bargeInArmJob?.cancel()
-            bargeInArmJob = viewModelScope.launch {
-                delay(180L)
-                if (isAppForeground &&
-                    _currentRoute.value == AppRoute.SPEAK &&
-                    conversationSessionActive &&
-                    _voiceState.value.phase == VoicePhase.SPEAKING
-                ) {
-                    speechEngine.startBargeInMonitor(
-                        onBargeIn = { interruptAndListen() },
-                        onLevel = { level ->
-                            _voiceState.update { it.copy(audioLevel = maxOf(0.2f, level)) }
-                        },
+        speechEngine.releaseMediaMuteNow()
+
+        fun schedulePostSpeechOrIdle() {
+            if (isLiveTurn &&
+                conversationSessionActive &&
+                isAppForeground &&
+                _currentRoute.value == AppRoute.SPEAK &&
+                preferences.value.conversationModeEnabled
+            ) {
+                restartListenJob?.cancel()
+                restartListenJob = viewModelScope.launch {
+                    delay(220L)
+                    if (isAppForeground &&
+                        _currentRoute.value == AppRoute.SPEAK &&
+                        conversationSessionActive &&
+                        preferences.value.conversationModeEnabled
+                    ) {
+                        startListeningInternal()
+                    }
+                }
+            } else {
+                _voiceState.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        audioLevel = 0f,
+                        thinkingCountdownSec = 0,
+                        thinkingProgress = 0f,
+                        correctionStage = if (hasSuggestion) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
                     )
                 }
             }
@@ -1644,6 +1668,26 @@ class ChispaViewModel(
                         },
                     )
                 }
+                // Arm barge-in only AFTER audio actually starts playing, with a short grace window,
+                // so AudioRecord never collides with MediaPlayer preparation or routes media silently.
+                if (isLiveTurn && conversationSessionActive && isAppForeground && _currentRoute.value == AppRoute.SPEAK) {
+                    bargeInArmJob?.cancel()
+                    bargeInArmJob = viewModelScope.launch {
+                        delay(650L)
+                        if (isAppForeground &&
+                            _currentRoute.value == AppRoute.SPEAK &&
+                            conversationSessionActive &&
+                            _voiceState.value.phase == VoicePhase.SPEAKING
+                        ) {
+                            speechEngine.startBargeInMonitor(
+                                onBargeIn = { interruptAndListen() },
+                                onLevel = { level ->
+                                    _voiceState.update { it.copy(audioLevel = maxOf(0.2f, level)) }
+                                },
+                            )
+                        }
+                    }
+                }
                 // If there is no separate reaction segment, fall back to a smooth timer inside segment 0
                 correctionSyncJob?.cancel()
                 if (!hasReactionFirst && hasWrong && hasSuggestion) {
@@ -1670,52 +1714,67 @@ class ChispaViewModel(
                 speechEngine.stopBargeInMonitor()
                 _isSpeakingText.value = false
                 _speakingKey.value = null
-                if (isLiveTurn &&
-                    conversationSessionActive &&
-                    isAppForeground &&
-                    _currentRoute.value == AppRoute.SPEAK &&
-                    preferences.value.conversationModeEnabled
-                ) {
-                    restartListenJob?.cancel()
-                    restartListenJob = viewModelScope.launch {
-                        delay(220L)
-                        if (isAppForeground &&
-                            _currentRoute.value == AppRoute.SPEAK &&
-                            conversationSessionActive &&
-                            preferences.value.conversationModeEnabled
-                        ) {
-                            startListeningInternal()
-                        }
-                    }
-                } else {
-                    _voiceState.update {
-                        it.copy(
-                            phase = VoicePhase.IDLE,
-                            audioLevel = 0f,
-                            thinkingCountdownSec = 0,
-                            thinkingProgress = 0f,
-                            correctionStage = if (hasSuggestion) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
-                        )
-                    }
-                }
+                schedulePostSpeechOrIdle()
             },
             onError = { message ->
                 bargeInArmJob?.cancel()
                 correctionSyncJob?.cancel()
                 thinkingTimerJob?.cancel()
                 speechEngine.stopBargeInMonitor()
-                _isSpeakingText.value = false
-                _speakingKey.value = null
-                _voiceState.update {
-                    it.copy(
-                        phase = VoicePhase.IDLE,
-                        audioLevel = 0f,
-                        thinkingCountdownSec = 0,
-                        thinkingProgress = 0f,
-                        errorMessage = message,
-                    )
-                }
+                _voiceState.update { it.copy(errorMessage = message) }
                 showBanner(message)
+                // Fall back once to System TTS so the user actually hears the reply instead of silence
+                if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && segments.isNotEmpty()) {
+                    speechEngine.releaseMediaMuteNow()
+                    ttsClient.speakSegments(
+                        scope = viewModelScope,
+                        segments = segments,
+                        languageCode = explanationLang,
+                        voiceMode = TtsVoiceMode.SYSTEM,
+                        kokoroVoiceId = null,
+                        segmentLanguageCodes = segmentLanguages,
+                        onStarted = {
+                            _isSpeakingText.value = true
+                            _voiceState.update {
+                                it.copy(
+                                    phase = VoicePhase.SPEAKING,
+                                    audioLevel = 0.4f,
+                                    thinkingCountdownSec = 0,
+                                    thinkingProgress = 0f,
+                                    correctionStage = if (hasSuggestion) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                                )
+                            }
+                        },
+                        onFinished = {
+                            _isSpeakingText.value = false
+                            _speakingKey.value = null
+                            schedulePostSpeechOrIdle()
+                        },
+                        onError = {
+                            _isSpeakingText.value = false
+                            _speakingKey.value = null
+                            _voiceState.update {
+                                it.copy(
+                                    phase = VoicePhase.IDLE,
+                                    audioLevel = 0f,
+                                    thinkingCountdownSec = 0,
+                                    thinkingProgress = 0f,
+                                )
+                            }
+                        },
+                    )
+                } else {
+                    _isSpeakingText.value = false
+                    _speakingKey.value = null
+                    _voiceState.update {
+                        it.copy(
+                            phase = VoicePhase.IDLE,
+                            audioLevel = 0f,
+                            thinkingCountdownSec = 0,
+                            thinkingProgress = 0f,
+                        )
+                    }
+                }
             },
         )
     }
