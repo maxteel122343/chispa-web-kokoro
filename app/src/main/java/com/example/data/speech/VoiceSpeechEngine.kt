@@ -13,6 +13,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import com.example.data.model.VoiceSilenceProfile
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -30,11 +31,30 @@ class VoiceSpeechEngine(private val context: Context) {
     private var watchdogRunnable: Runnable? = null
     private var pendingStartRunnable: Runnable? = null
     private var pendingSegmentRunnable: Runnable? = null
+    private var pendingWarmupFlushRunnable: Runnable? = null
     private var transcript: String = ""
     private val committedSegments = mutableListOf<String>()
     private var currentSegmentText: String = ""
     private var activePatientOnFinal: ((String) -> Unit)? = null
     private var activePatientOnEnd: ((Boolean) -> Unit)? = null
+    private var activeMergeOnFinal: ((String) -> Unit)? = null
+    private var activeMergeOnEnd: ((Boolean) -> Unit)? = null
+    private var shortSegmentMergeActive: Boolean = false
+    private var shortSegmentRetryCount: Int = 0
+    private var shortSegmentMergeAttempted: Boolean = false
+    private var shortSegmentMergedExtraWords: Boolean = false
+    private var shortSegmentMergeStartMs: Long = 0L
+    private var activeSilenceProfile: VoiceSilenceProfile? = null
+    private var activeWarmupProtectionMs: Long = 0L
+    @Volatile
+    private var activeEnableLatencyDebugLog: Boolean = false
+    private var readyForSpeechMs: Long = 0L
+    private var firstReadyForSpeechMs: Long = 0L
+    private var firstPartialAfterReadyMs: Long = 0L
+    private var earlyShortPartialDetected: Boolean = false
+    private var hadEarlyShortPartialInTurn: Boolean = false
+    private var deferredWarmupPartial: String = ""
+    private var ignoredWarmupPartialsCount: Int = 0
     private var segmentRetriesAfterSpeech: Int = 0
     private var lastSegmentResultMs: Long = 0L
     private var lastRecognizedTextMs: Long = 0L
@@ -126,6 +146,8 @@ class VoiceSpeechEngine(private val context: Context) {
         patientUtteranceMode: Boolean = false,
         silenceProfile: VoiceSilenceProfile? = null,
         muteCueSounds: Boolean = true,
+        warmupProtectionMs: Long = 0L,
+        enableLatencyDebugLog: Boolean = false,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onLevel: (Float) -> Unit,
@@ -133,6 +155,8 @@ class VoiceSpeechEngine(private val context: Context) {
         onEnd: (Boolean) -> Unit,
     ): Boolean {
         activeMuteCueSounds = muteCueSounds
+        activeWarmupProtectionMs = warmupProtectionMs.coerceAtLeast(0L)
+        activeEnableLatencyDebugLog = enableLatencyDebugLog
         if (!isAvailable()) {
             onError("Reconhecimento de voz não disponível neste dispositivo. Use o botão Type.", true)
             return false
@@ -156,6 +180,18 @@ class VoiceSpeechEngine(private val context: Context) {
             transcript = ""
             committedSegments.clear()
             currentSegmentText = ""
+            shortSegmentMergeActive = false
+            shortSegmentRetryCount = 0
+            shortSegmentMergeAttempted = false
+            shortSegmentMergedExtraWords = false
+            shortSegmentMergeStartMs = 0L
+            readyForSpeechMs = 0L
+            firstReadyForSpeechMs = 0L
+            firstPartialAfterReadyMs = 0L
+            earlyShortPartialDetected = false
+            hadEarlyShortPartialInTurn = false
+            deferredWarmupPartial = ""
+            ignoredWarmupPartialsCount = 0
             segmentRetriesAfterSpeech = 0
             lastSegmentResultMs = 0L
             lastRecognizedTextMs = 0L
@@ -166,20 +202,25 @@ class VoiceSpeechEngine(private val context: Context) {
             lastRmsDispatchMs = 0L
             val effectivePatient = silenceProfile?.patientMode ?: patientUtteranceMode
             val effectiveSilenceMs = silenceProfile?.silenceMs ?: silenceMs
+            activeSilenceProfile = silenceProfile
             smoothedPauseMs = when (silenceProfile) {
                 VoiceSilenceProfile.FAST -> 320.0
-                VoiceSilenceProfile.BALANCED -> 420.0
+                VoiceSilenceProfile.BALANCED -> 460.0
                 VoiceSilenceProfile.PATIENT -> 750.0
                 null -> if (effectivePatient) 750.0 else 420.0
             }
             partialUpdateCount = 0
             adaptiveSilenceMsActive = if (effectivePatient) {
                 effectiveSilenceMs.coerceIn(2200L, 4800L)
+            } else if (silenceProfile == VoiceSilenceProfile.FAST) {
+                effectiveSilenceMs.coerceIn(700L, 1350L)
             } else {
-                effectiveSilenceMs.coerceIn(750L, 1650L)
+                effectiveSilenceMs.coerceIn(1100L, 2150L)
             }
             activePatientOnFinal = if (effectivePatient) onFinal else null
             activePatientOnEnd = if (effectivePatient) onEnd else null
+            activeMergeOnFinal = if (!effectivePatient) onFinal else null
+            activeMergeOnEnd = if (!effectivePatient) onEnd else null
 
             launchRecognitionSegment(
                 myToken = myToken,
@@ -223,6 +264,7 @@ class VoiceSpeechEngine(private val context: Context) {
     ) {
         if (myToken != sessionToken.get()) return
         val mySegToken = segmentToken.incrementAndGet()
+        readyForSpeechMs = 0L
         destroyRecognizerNow()
 
         val rec = runCatching {
@@ -231,6 +273,8 @@ class VoiceSpeechEngine(private val context: Context) {
             if (patientUtteranceMode && buildFullTranscript().isNotBlank()) {
                 // Deliver whatever was already captured instead of discarding the user's words.
                 finalizePatientUtterance(myToken)
+            } else if (shortSegmentMergeActive && buildFullTranscript().isNotBlank()) {
+                finalizeMergedUtterance(myToken)
             } else {
                 onError("Não foi possível inicializar o serviço de voz. Use o botão Type.", true)
             }
@@ -257,7 +301,7 @@ class VoiceSpeechEngine(private val context: Context) {
         }
 
         fun scheduleStandbySegmentRestart(delayMs: Long) {
-            if (!patientUtteranceMode || myToken != sessionToken.get()) return
+            if ((!patientUtteranceMode && !shortSegmentMergeActive) || myToken != sessionToken.get()) return
             pendingSegmentRunnable?.let { mainHandler.removeCallbacks(it) }
             val next = Runnable {
                 if (myToken != sessionToken.get()) return@Runnable
@@ -266,7 +310,7 @@ class VoiceSpeechEngine(private val context: Context) {
                     bcp47 = bcp47,
                     autoSubmitOnSilence = autoSubmitOnSilence,
                     silenceMs = silenceMs,
-                    patientUtteranceMode = true,
+                    patientUtteranceMode = patientUtteranceMode,
                     silenceProfile = silenceProfile,
                     isInitialSegment = false,
                     onPartial = onPartial,
@@ -284,6 +328,11 @@ class VoiceSpeechEngine(private val context: Context) {
             override fun onReadyForSpeech(params: Bundle?) {
                 if (myToken != sessionToken.get() || mySegToken != segmentToken.get()) return
                 started = true
+                val now = System.currentTimeMillis()
+                readyForSpeechMs = now
+                if (firstReadyForSpeechMs == 0L) {
+                    firstReadyForSpeechMs = now
+                }
                 watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
                 watchdogRunnable = null
                 if (activeMuteCueSounds) {
@@ -303,6 +352,9 @@ class VoiceSpeechEngine(private val context: Context) {
                 if (patientUtteranceMode && buildFullTranscript().isNotBlank()) {
                     // User resumed speaking after a pause: push back finalization!
                     schedulePatientFinalize(myToken, silenceMs)
+                } else if (shortSegmentMergeActive && buildFullTranscript().isNotBlank()) {
+                    // User kept speaking right after a short final result: keep window open briefly to merge.
+                    scheduleShortMergeFinalize(myToken, SHORT_SEGMENT_MERGE_WAIT_MS)
                 }
             }
 
@@ -310,7 +362,17 @@ class VoiceSpeechEngine(private val context: Context) {
                 if (myToken != sessionToken.get() || mySegToken != segmentToken.get()) return
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 val now = System.currentTimeMillis()
-                val energyThreshold = if (patientUtteranceMode) 0.28f else 0.22f
+                val baseEnergyThreshold = if (patientUtteranceMode) 0.28f else 0.22f
+                val inStartToleranceWindow = readyForSpeechMs > 0L &&
+                    (now - readyForSpeechMs) <= START_RMS_TOLERANCE_WINDOW_MS &&
+                    transcript.isBlank()
+                // Slightly higher energy tolerance during mic stabilization before real words arrive
+                // so residual speaker tail / mic-open clicks don't skew start-of-turn detection.
+                val energyThreshold = if (inStartToleranceWindow) {
+                    baseEnergyThreshold + START_RMS_TOLERANCE_DELTA
+                } else {
+                    baseEnergyThreshold
+                }
                 if (normalized > energyThreshold) {
                     lastVoiceEnergyMs = now
                     // User is still actively vocalizing: postpone auto-submit so we never cut off mid-word.
@@ -321,6 +383,11 @@ class VoiceSpeechEngine(private val context: Context) {
                             val sinceText = if (lastRecognizedTextMs > 0L) now - lastRecognizedTextMs else 0L
                             if (sinceText < adaptiveSilenceMsActive + 2200L) {
                                 schedulePatientFinalize(myToken, silenceMs)
+                            }
+                        } else if (shortSegmentMergeActive) {
+                            val sinceMergeStart = now - shortSegmentMergeStartMs
+                            if (sinceMergeStart < SHORT_SEGMENT_MERGE_WAIT_MS + 650L) {
+                                scheduleShortMergeFinalize(myToken, SHORT_SEGMENT_MERGE_WAIT_MS)
                             }
                         } else {
                             scheduleAdaptiveSubmit(
@@ -382,11 +449,17 @@ class VoiceSpeechEngine(private val context: Context) {
                     return
                 }
 
+                if (shortSegmentMergeActive && hadPartial) {
+                    finalizeMergedUtterance(myToken)
+                    return
+                }
+
                 clearTimers()
                 clearPatientCallbacks()
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                        if (hadPartial) logCaptureOutcome(fullSoFar)
                         mainHandler.post { onEnd(hadPartial) }
                     }
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
@@ -464,12 +537,69 @@ class VoiceSpeechEngine(private val context: Context) {
                     return
                 }
 
+                val now = System.currentTimeMillis()
+                if (shortSegmentMergeActive) {
+                    val prevWords = countWords(buildFullTranscript())
+                    val mergedSeg = mergeSegmentText(currentSegmentText, best)
+                    if (mergedSeg.isNotBlank()) {
+                        commitSegment(mergedSeg)
+                        currentSegmentText = ""
+                    }
+                    val fullText = buildFullTranscript()
+                    if (countWords(fullText) > prevWords) {
+                        shortSegmentMergedExtraWords = true
+                    }
+                    transcript = fullText
+                    finalizeMergedUtterance(myToken)
+                    return
+                }
+
+                val candidateFinal = best
+                    .ifEmpty { transcript.trim() }
+                    .ifEmpty { deferredWarmupPartial.trim() }
+                if (shouldAttemptShortSegmentMerge(
+                        text = candidateFinal,
+                        nowMs = now,
+                        silenceProfile = silenceProfile,
+                        autoSubmitOnSilence = autoSubmitOnSilence,
+                    )
+                ) {
+                    shortSegmentMergeActive = true
+                    shortSegmentRetryCount += 1
+                    shortSegmentMergeAttempted = true
+                    shortSegmentMergeStartMs = now
+                    commitSegment(candidateFinal)
+                    currentSegmentText = ""
+                    deferredWarmupPartial = ""
+                    lastSegmentResultMs = now
+                    lastPartialMs = now
+                    lastRecognizedTextMs = now
+                    val fullText = buildFullTranscript()
+                    transcript = fullText
+                    destroyRecognizerDeferred()
+                    mainHandler.post {
+                        if (myToken == sessionToken.get()) {
+                            onPartial(fullText)
+                        }
+                    }
+                    val waitMs = if (looksLikeIncompletePhrase(candidateFinal)) {
+                        SHORT_SEGMENT_MERGE_WAIT_INCOMPLETE_MS
+                    } else {
+                        SHORT_SEGMENT_MERGE_WAIT_MS
+                    }
+                    scheduleShortMergeFinalize(myToken, waitMs)
+                    scheduleStandbySegmentRestart(140L)
+                    return
+                }
+
                 clearTimers()
-                val finalText = best.ifEmpty { transcript.trim() }
+                clearPatientCallbacks()
+                val finalText = candidateFinal
                 transcript = finalText
                 destroyRecognizerDeferred()
                 mainHandler.post {
                     if (finalText.isNotEmpty()) {
+                        logCaptureOutcome(finalText)
                         onFinal(finalText)
                     } else {
                         onEnd(false)
@@ -489,6 +619,46 @@ class VoiceSpeechEngine(private val context: Context) {
                     .orEmpty()
                 if (partial.isNotEmpty()) {
                     val now = System.currentTimeMillis()
+                    val wordCount = countWords(partial)
+                    val sinceSegReady = if (readyForSpeechMs > 0L) now - readyForSpeechMs else Long.MAX_VALUE
+
+                    // Post-TTS warmup guard: hold very short/unstable partials briefly so echo tails
+                    // never trigger premature endpointing, while keeping real words if they continue.
+                    if (isInitialSegment &&
+                        activeWarmupProtectionMs > 0L &&
+                        sinceSegReady in 0L until activeWarmupProtectionMs &&
+                        (wordCount <= 1 || partial.length < 6)
+                    ) {
+                        ignoredWarmupPartialsCount += 1
+                        deferredWarmupPartial = partial
+                        scheduleDeferredWarmupFlush(
+                            myToken = myToken,
+                            delayMs = (activeWarmupProtectionMs - sinceSegReady).coerceIn(80L, activeWarmupProtectionMs),
+                            autoSubmitOnSilence = autoSubmitOnSilence,
+                            patientUtteranceMode = patientUtteranceMode,
+                            silenceMs = silenceMs,
+                            onPartial = onPartial,
+                            onFinal = onFinal,
+                            onEnd = onEnd,
+                        )
+                        return
+                    }
+                    pendingWarmupFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingWarmupFlushRunnable = null
+                    deferredWarmupPartial = ""
+
+                    if (firstPartialAfterReadyMs == 0L) {
+                        firstPartialAfterReadyMs = now
+                        val sinceFirstReady = if (firstReadyForSpeechMs > 0L) now - firstReadyForSpeechMs else Long.MAX_VALUE
+                        if (sinceFirstReady in 0L..FAST_FIRST_PARTIAL_WINDOW_MS && wordCount < 4) {
+                            earlyShortPartialDetected = true
+                            hadEarlyShortPartialInTurn = true
+                        }
+                    } else if (wordCount >= 4) {
+                        // Recovered into a normal-length phrase; stop adding extra early-short grace.
+                        earlyShortPartialDetected = false
+                    }
+
                     if (speechStartMs == 0L) speechStartMs = now
                     if (lastPartialMs > 0L) {
                         val gap = (now - lastPartialMs).coerceIn(80L, 3800L).toDouble()
@@ -509,6 +679,16 @@ class VoiceSpeechEngine(private val context: Context) {
                             adaptiveSilenceMsActive = computePatientSilenceMs(fullText, silenceMs, now)
                             schedulePatientFinalize(myToken, silenceMs)
                         }
+                    } else if (shortSegmentMergeActive) {
+                        val prevWords = countWords(buildFullTranscript())
+                        currentSegmentText = mergeSegmentText(currentSegmentText, partial)
+                        val fullText = buildFullTranscript()
+                        if (countWords(fullText) > prevWords) {
+                            shortSegmentMergedExtraWords = true
+                        }
+                        transcript = fullText
+                        onPartial(fullText)
+                        scheduleShortMergeFinalize(myToken, SHORT_SEGMENT_MERGE_WAIT_MS)
                     } else {
                         transcript = partial
                         onPartial(partial)
@@ -569,42 +749,111 @@ class VoiceSpeechEngine(private val context: Context) {
         return matches.first()
     }
 
+    private fun scheduleDeferredWarmupFlush(
+        myToken: Int,
+        delayMs: Long,
+        autoSubmitOnSilence: Boolean,
+        patientUtteranceMode: Boolean,
+        silenceMs: Long,
+        onPartial: (String) -> Unit,
+        onFinal: (String) -> Unit,
+        onEnd: (Boolean) -> Unit,
+    ) {
+        pendingWarmupFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingWarmupFlushRunnable = null
+            if (myToken != sessionToken.get()) return@Runnable
+            val candidate = deferredWarmupPartial.trim()
+            deferredWarmupPartial = ""
+            // Drop ultra-short echo blips; only promote if it looks like a real word (>= 4 chars).
+            if (candidate.length < 4 || transcript.isNotBlank()) return@Runnable
+            val now = System.currentTimeMillis()
+            if (firstPartialAfterReadyMs == 0L) {
+                firstPartialAfterReadyMs = now
+                if (countWords(candidate) < 4) {
+                    earlyShortPartialDetected = true
+                    hadEarlyShortPartialInTurn = true
+                }
+            }
+            if (speechStartMs == 0L) speechStartMs = now
+            lastPartialMs = now
+            lastVoiceEnergyMs = now
+            lastRecognizedTextMs = now
+            if (patientUtteranceMode) {
+                currentSegmentText = mergeSegmentText(currentSegmentText, candidate)
+                val fullText = buildFullTranscript()
+                transcript = fullText
+                onPartial(fullText)
+                if (autoSubmitOnSilence) {
+                    adaptiveSilenceMsActive = computePatientSilenceMs(fullText, silenceMs, now)
+                    schedulePatientFinalize(myToken, silenceMs)
+                }
+            } else {
+                transcript = candidate
+                onPartial(candidate)
+                if (autoSubmitOnSilence) {
+                    adaptiveSilenceMsActive = computeAdaptiveSilenceMs(candidate, silenceMs, now)
+                    scheduleAdaptiveSubmit(
+                        myToken = myToken,
+                        baseSilenceMs = silenceMs,
+                        onFinal = onFinal,
+                        onEnd = onEnd,
+                    )
+                }
+            }
+        }
+        pendingWarmupFlushRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
     private fun computeAdaptiveSilenceMs(text: String, baseSilenceMs: Long, nowMs: Long): Long {
         val trimmed = text.trim()
         val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
         val wordCount = words.size
-        val lastWord = words.lastOrNull()?.lowercase()?.trimEnd(',', ';', ':', '-', '—').orEmpty()
-
         val endsWithFinalPunct = trimmed.endsWith(".") || trimmed.endsWith("?") || trimmed.endsWith("!")
-        val trailingConnectors = setOf(
-            "to", "the", "a", "an", "and", "or", "but", "because", "if", "when", "that", "with",
-            "for", "of", "in", "on", "at", "by", "from", "about", "like", "so", "then", "is",
-            "are", "was", "were", "have", "has", "will", "would", "can", "could", "my", "your",
-            "i", "we", "they", "it",
-            "e", "ou", "mas", "porque", "que", "de", "do", "da", "dos", "das", "para", "pra",
-            "com", "em", "no", "na", "por", "um", "uma", "o", "a", "os", "as", "se", "eu", "é",
-        )
-        val looksIncomplete = wordCount <= 2 ||
-            trimmed.endsWith(",") ||
-            trimmed.endsWith("…") ||
-            trimmed.endsWith("...") ||
-            lastWord in trailingConnectors
+        val looksIncomplete = looksLikeIncompletePhrase(trimmed)
+        val isFastProfile = activeSilenceProfile == VoiceSilenceProfile.FAST
 
         val elapsedSec = if (speechStartMs > 0L) ((nowMs - speechStartMs) / 1000.0).coerceAtLeast(0.5) else 0.9
         val wpm = (wordCount / elapsedSec) * 60.0
 
         var target = baseSilenceMs.toDouble()
+        if (isFastProfile) {
+            if (partialUpdateCount >= 2) {
+                target = (smoothedPauseMs * 1.35).coerceIn(700.0, 1200.0)
+            }
+            when {
+                wpm < 85.0 && wordCount >= 2 -> target += 180.0
+                wpm > 145.0 && wordCount >= 4 && !looksIncomplete -> target -= 180.0
+            }
+            if (looksIncomplete) target += 240.0
+            if (earlyShortPartialDetected && wordCount < 3) target += 200.0
+            if (endsWithFinalPunct && wordCount >= 2) target -= 220.0
+            return target.toLong().coerceIn(700L, 1350L)
+        }
+
+        // BALANCED (and default non-patient): never let fast initial partials pull silence below baseSilenceMs.
         if (partialUpdateCount >= 2) {
-            target = (smoothedPauseMs * 1.45).coerceIn(800.0, 1450.0)
+            target = maxOf(target, (smoothedPauseMs * 1.55).coerceIn(1150.0, 1850.0))
         }
         when {
-            wpm < 85.0 && wordCount >= 2 -> target += 240.0
-            wpm > 145.0 && wordCount >= 4 && !looksIncomplete -> target -= 200.0
+            wpm < 85.0 && wordCount >= 2 -> target += 260.0
+            wpm > 150.0 && wordCount >= 5 && !looksIncomplete && !earlyShortPartialDetected -> target -= 160.0
         }
-        if (looksIncomplete) target += 320.0
-        if (endsWithFinalPunct && wordCount >= 2) target -= 250.0
+        if (looksIncomplete) {
+            target += 420.0
+        } else if (!endsWithFinalPunct && wordCount in 2..6) {
+            // Allow a slightly longer natural breath mid-sentence before finalizing.
+            target += 180.0
+        }
+        if (earlyShortPartialDetected && wordCount < 4) {
+            target += 420.0
+        }
+        if (endsWithFinalPunct && wordCount >= 3 && !looksIncomplete && !earlyShortPartialDetected) {
+            target -= 220.0
+        }
 
-        return target.toLong().coerceIn(750L, 1650L)
+        return target.toLong().coerceIn(1100L, 2150L)
     }
 
     private fun scheduleAdaptiveSubmit(
@@ -621,8 +870,18 @@ class VoiceSpeechEngine(private val context: Context) {
                 val now = System.currentTimeMillis()
                 val sinceEnergy = now - lastVoiceEnergyMs
                 val sincePartial = now - lastPartialMs
-                if (lastVoiceEnergyMs > 0L && sinceEnergy < 400L) {
+                if (lastVoiceEnergyMs > 0L && sinceEnergy < 420L) {
                     mainHandler.postDelayed(this, 260L)
+                    return
+                }
+                if (earlyShortPartialDetected &&
+                    countWords(transcript) < 4 &&
+                    firstPartialAfterReadyMs > 0L &&
+                    (now - firstPartialAfterReadyMs) < EARLY_SHORT_PARTIAL_HOLD_MS
+                ) {
+                    val holdRemaining = (EARLY_SHORT_PARTIAL_HOLD_MS - (now - firstPartialAfterReadyMs))
+                        .coerceIn(180L, 520L)
+                    mainHandler.postDelayed(this, holdRemaining)
                     return
                 }
                 if (lastPartialMs > 0L && sincePartial < adaptiveSilenceMsActive - 60L) {
@@ -638,11 +897,13 @@ class VoiceSpeechEngine(private val context: Context) {
                     runCatching { rec.stopListening() }
                     val fallbackRunnable = Runnable {
                         if (myToken != sessionToken.get()) return@Runnable
-                        val captured = transcript.trim()
+                        val captured = buildFullTranscript().ifBlank { transcript.trim() }
                         sessionToken.incrementAndGet()
                         clearTimers()
+                        clearPatientCallbacks()
                         destroyRecognizerNow()
                         if (captured.isNotEmpty()) {
+                            logCaptureOutcome(captured)
                             onFinal(captured)
                         } else {
                             onEnd(false)
@@ -652,11 +913,13 @@ class VoiceSpeechEngine(private val context: Context) {
                     mainHandler.postDelayed(fallbackRunnable, 420L)
                     return
                 }
-                val captured = transcript.trim()
+                val captured = buildFullTranscript().ifBlank { transcript.trim() }
                 sessionToken.incrementAndGet()
                 clearTimers()
+                clearPatientCallbacks()
                 destroyRecognizerNow()
                 if (captured.isNotEmpty()) {
+                    logCaptureOutcome(captured)
                     onFinal(captured)
                 } else {
                     onEnd(false)
@@ -665,6 +928,121 @@ class VoiceSpeechEngine(private val context: Context) {
         }
         silenceRunnable = sr
         mainHandler.postDelayed(sr, waitMs)
+    }
+
+    private fun scheduleShortMergeFinalize(myToken: Int, waitMs: Long) {
+        silenceRunnable?.let { mainHandler.removeCallbacks(it) }
+        val sr = object : Runnable {
+            override fun run() {
+                if (myToken != sessionToken.get()) return
+                val now = System.currentTimeMillis()
+                val sinceText = now - maxOf(lastPartialMs, lastSegmentResultMs, lastRecognizedTextMs)
+                val sinceEnergy = now - lastVoiceEnergyMs
+                val sinceMergeStart = now - shortSegmentMergeStartMs
+                if (lastVoiceEnergyMs > 0L &&
+                    sinceEnergy < 420L &&
+                    sinceMergeStart < waitMs + 650L
+                ) {
+                    mainHandler.postDelayed(this, 240L)
+                    return
+                }
+                if (sinceText < waitMs - 80L && sinceMergeStart < waitMs + 650L) {
+                    val remaining = (waitMs - sinceText).coerceIn(140L, 600L)
+                    mainHandler.postDelayed(this, remaining)
+                    return
+                }
+                finalizeMergedUtterance(myToken)
+            }
+        }
+        silenceRunnable = sr
+        mainHandler.postDelayed(sr, waitMs)
+    }
+
+    private fun finalizeMergedUtterance(myToken: Int) {
+        if (myToken != sessionToken.get()) return
+        val captured = buildFullTranscript().ifBlank { transcript.trim() }
+        val cbFinal = activeMergeOnFinal
+        val cbEnd = activeMergeOnEnd
+        sessionToken.incrementAndGet()
+        segmentToken.incrementAndGet()
+        clearTimers()
+        clearPatientCallbacks()
+        destroyRecognizerNow()
+        mainHandler.post {
+            if (captured.isNotEmpty()) {
+                logCaptureOutcome(captured)
+                cbFinal?.invoke(captured)
+            } else {
+                cbEnd?.invoke(false)
+            }
+        }
+    }
+
+    private fun shouldAttemptShortSegmentMerge(
+        text: String,
+        nowMs: Long,
+        silenceProfile: VoiceSilenceProfile?,
+        autoSubmitOnSilence: Boolean,
+    ): Boolean {
+        if (!autoSubmitOnSilence) return false
+        if (silenceProfile == VoiceSilenceProfile.FAST) return false
+        if (shortSegmentRetryCount >= MAX_SHORT_SEGMENT_RETRIES) return false
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.endsWith(".") || trimmed.endsWith("!") || trimmed.endsWith("?")) return false
+
+        val words = countWords(trimmed)
+        if (isQuickCompleteUtterance(trimmed, words)) return false
+
+        val incomplete = looksLikeIncompletePhrase(trimmed)
+        val sinceReady = if (firstReadyForSpeechMs > 0L) nowMs - firstReadyForSpeechMs else Long.MAX_VALUE
+        return (words in 1..3 && (sinceReady < SHORT_SEGMENT_RETRY_SINCE_READY_MS || incomplete)) ||
+            (words in 4..5 && incomplete)
+    }
+
+    private fun isQuickCompleteUtterance(text: String, wordCount: Int): Boolean {
+        val normalizedPhrase = text.trim()
+            .split(Regex("\\s+"))
+            .map(::normalizeToken)
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        if (wordCount == 1 && normalizedPhrase in QUICK_SINGLE_WORD_COMMANDS) return true
+        return normalizedPhrase in QUICK_COMPLETE_SHORT_PHRASES
+    }
+
+    private fun looksLikeIncompletePhrase(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val wordCount = words.size
+        val lastWord = normalizeToken(words.lastOrNull().orEmpty())
+        return wordCount <= 2 ||
+            trimmed.endsWith(",") ||
+            trimmed.endsWith("…") ||
+            trimmed.endsWith("...") ||
+            lastWord in TRAILING_CONNECTORS
+    }
+
+    private fun countWords(text: String): Int =
+        text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+
+    private fun logCaptureOutcome(capturedText: String) {
+        if (!activeEnableLatencyDebugLog) return
+        val trimmed = capturedText.trim()
+        val words = countWords(trimmed)
+        val endsWithFinalPunct = trimmed.endsWith(".") || trimmed.endsWith("!") || trimmed.endsWith("?")
+        val isQuickComplete = isQuickCompleteUtterance(trimmed, words)
+        val status = when {
+            shortSegmentMergedExtraWords -> "recovered (merged)"
+            (hadEarlyShortPartialInTurn && words < 4 && !isQuickComplete) ||
+                (words in 1..2 && !endsWithFinalPunct && !isQuickComplete) -> "partial early cut"
+            else -> "complete"
+        }
+        val profileName = activeSilenceProfile?.name ?: "DEFAULT"
+        Log.d(
+            TAG,
+            "capture=$status profile=$profileName words=$words warmupIgnored=$ignoredWarmupPartialsCount merged=$shortSegmentMergedExtraWords retry=$shortSegmentMergeAttempted earlyShort=$hadEarlyShortPartialInTurn",
+        )
     }
 
     private fun computePatientSilenceMs(text: String, baseSilenceMs: Long, nowMs: Long): Long {
@@ -748,6 +1126,7 @@ class VoiceSpeechEngine(private val context: Context) {
         destroyRecognizerNow()
         mainHandler.post {
             if (captured.isNotEmpty()) {
+                logCaptureOutcome(captured)
                 cbFinal?.invoke(captured)
             } else {
                 cbEnd?.invoke(false)
@@ -766,6 +1145,7 @@ class VoiceSpeechEngine(private val context: Context) {
         clearPatientCallbacks()
         runOnMain {
             destroyRecognizerNow()
+            logCaptureOutcome(captured)
             cbFinal?.invoke(captured)
         }
     }
@@ -773,6 +1153,9 @@ class VoiceSpeechEngine(private val context: Context) {
     private fun clearPatientCallbacks() {
         activePatientOnFinal = null
         activePatientOnEnd = null
+        activeMergeOnFinal = null
+        activeMergeOnEnd = null
+        shortSegmentMergeActive = false
     }
 
     private fun commitSegment(segment: String) {
@@ -1045,6 +1428,8 @@ class VoiceSpeechEngine(private val context: Context) {
         pendingStartRunnable = null
         pendingSegmentRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSegmentRunnable = null
+        pendingWarmupFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingWarmupFlushRunnable = null
         silenceRunnable?.let { mainHandler.removeCallbacks(it) }
         silenceRunnable = null
         watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1167,5 +1552,40 @@ class VoiceSpeechEngine(private val context: Context) {
         stopBargeInMonitor()
         stopListening()
         releaseAllMutedStreamsNow()
+    }
+
+    companion object {
+        private const val TAG = "VoiceSpeechEngine"
+        private const val START_RMS_TOLERANCE_WINDOW_MS = 900L
+        private const val START_RMS_TOLERANCE_DELTA = 0.06f
+        private const val FAST_FIRST_PARTIAL_WINDOW_MS = 950L
+        private const val EARLY_SHORT_PARTIAL_HOLD_MS = 1400L
+        private const val MAX_SHORT_SEGMENT_RETRIES = 1
+        private const val SHORT_SEGMENT_RETRY_SINCE_READY_MS = 2600L
+        private const val SHORT_SEGMENT_MERGE_WAIT_MS = 950L
+        private const val SHORT_SEGMENT_MERGE_WAIT_INCOMPLETE_MS = 1150L
+
+        private val TRAILING_CONNECTORS = setOf(
+            "to", "the", "a", "an", "and", "or", "but", "because", "if", "when", "that", "with",
+            "for", "of", "in", "on", "at", "by", "from", "about", "like", "so", "then", "is",
+            "are", "was", "were", "have", "has", "will", "would", "can", "could", "my", "your",
+            "i", "we", "they", "it",
+            "e", "ou", "mas", "porque", "que", "de", "do", "da", "dos", "das", "para", "pra",
+            "pro", "com", "em", "no", "na", "nos", "nas", "por", "um", "uma", "o", "a", "os",
+            "as", "se", "eu", "é", "ao", "às", "quero", "queria", "preciso", "vou", "pode",
+            "posso", "falar", "dizer", "criar", "editar", "mudar", "excluir", "apagar", "concluir",
+        )
+
+        private val QUICK_SINGLE_WORD_COMMANDS = setOf(
+            "ok", "okay", "sim", "nao", "não", "para", "parar", "pausa", "pausar",
+            "fechar", "fecha", "sair", "sai", "tchau", "encerrar", "stop", "cancelar",
+            "cancela", "obrigado", "obrigada", "valeu", "beleza", "combinado",
+            "entendi", "entendido", "perfeito", "fechado",
+        )
+
+        private val QUICK_COMPLETE_SHORT_PHRASES = setOf(
+            "bom dia", "boa tarde", "boa noite", "tudo bem", "pode ser",
+            "esta bom", "está bom", "ta bom", "tá bom", "de nada",
+        )
     }
 }

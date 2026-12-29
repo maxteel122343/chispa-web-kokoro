@@ -301,6 +301,22 @@ fun TasksBoardScreen(
                     stopAfterTurn = turnResult.stopContinuousVoice
                     lastReply = turnResult.reply
 
+                    if (firstAudioStartedMs != null) {
+                        val ttsMs = firstSentenceEnqueuedMs?.let { (firstAudioStartedMs!! - it).coerceAtLeast(0L) }
+                        val totalMs = (firstAudioStartedMs!! - turnStartMs).coerceAtLeast(0L) + (sttFinalizeMs ?: 0L)
+                        app.tasksRepository.updateLastVoiceMetrics(
+                            VoiceTurnMetrics(
+                                route = capturedRoute,
+                                sttFinalizeMs = sttFinalizeMs,
+                                aiFirstTokenMs = capturedTtft,
+                                kokoroFirstAudioMs = ttsMs,
+                                totalLatencyMs = totalMs,
+                                segmentCount = session.enqueuedCount().coerceAtLeast(1),
+                                jsonRetryTriggered = capturedRetry,
+                            ),
+                        )
+                    }
+
                     if (!continuousActive) {
                         session.cancel()
                         voiceStatus = TaskVoiceStatus.IDLE
@@ -317,6 +333,7 @@ fun TasksBoardScreen(
                 patientUtteranceMode = profile.patientMode,
                 silenceProfile = profile,
                 muteCueSounds = prefs.muteVoiceCueSounds,
+                enableLatencyDebugLog = prefs.showVoiceLatencyDebug,
                 onPartial = { p -> partialTranscript = p },
                 onFinal = { finalText ->
                     val sttEndMs = System.currentTimeMillis()

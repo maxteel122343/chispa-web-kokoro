@@ -112,6 +112,7 @@ fun SettingsScreen(
     onSetMuteVoiceCueSounds: (Boolean) -> Unit = {},
     onSetVoiceSilenceProfile: (com.example.data.model.VoiceSilenceProfile) -> Unit = {},
     onSetShowVoiceLatencyDebug: (Boolean) -> Unit = {},
+    onSetHeavySwearMode: (Boolean) -> Unit = {},
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
     onSetTutorKokoroVoiceId: (String) -> Unit,
@@ -737,6 +738,29 @@ fun SettingsScreen(
                             checked = preferences.showVoiceLatencyDebug,
                             onCheckedChange = onSetShowVoiceLatencyDebug,
                             modifier = Modifier.testTag("settings_voice_latency_debug_switch"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Modo Xingamento Super Pesado",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                "Tom impaciente com xingamentos e analogias duras do contexto quando houver atraso, enrolação ou erro repetido. Desligável por voz ou aqui.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                            )
+                        }
+                        Switch(
+                            checked = preferences.heavySwearModeEnabled,
+                            onCheckedChange = onSetHeavySwearMode,
+                            modifier = Modifier.testTag("settings_heavy_swear_mode_switch"),
                             colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
                         )
                     }

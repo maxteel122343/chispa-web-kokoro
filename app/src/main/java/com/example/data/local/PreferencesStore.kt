@@ -45,6 +45,7 @@ class PreferencesStore(private val context: Context) {
         val MUTE_VOICE_CUE_SOUNDS = booleanPreferencesKey("mute_voice_cue_sounds")
         val VOICE_SILENCE_PROFILE = stringPreferencesKey("voice_silence_profile")
         val SHOW_VOICE_LATENCY_DEBUG = booleanPreferencesKey("show_voice_latency_debug")
+        val HEAVY_SWEAR_MODE = booleanPreferencesKey("heavy_swear_mode_enabled")
         val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
         val KOKORO_VOICE_IDS = stringPreferencesKey("kokoro_voice_ids_json")
         val TUTOR_KOKORO_VOICE_ID = stringPreferencesKey("tutor_kokoro_voice_id")
@@ -113,6 +114,7 @@ class PreferencesStore(private val context: Context) {
             muteVoiceCueSounds = prefs[Keys.MUTE_VOICE_CUE_SOUNDS] ?: true,
             voiceSilenceProfile = VoiceSilenceProfile.fromName(prefs[Keys.VOICE_SILENCE_PROFILE]),
             showVoiceLatencyDebug = prefs[Keys.SHOW_VOICE_LATENCY_DEBUG] ?: false,
+            heavySwearModeEnabled = prefs[Keys.HEAVY_SWEAR_MODE] ?: false,
             ttsVoiceMode = voiceMode,
             kokoroVoiceIds = parsedVoices,
             tutorKokoroVoiceId = prefs[Keys.TUTOR_KOKORO_VOICE_ID].orEmpty(),
@@ -173,6 +175,10 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setShowVoiceLatencyDebug(enabled: Boolean) {
         context.chispaDataStore.edit { it[Keys.SHOW_VOICE_LATENCY_DEBUG] = enabled }
+    }
+
+    suspend fun setHeavySwearMode(enabled: Boolean) {
+        context.chispaDataStore.edit { it[Keys.HEAVY_SWEAR_MODE] = enabled }
     }
 
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) {

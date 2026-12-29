@@ -11,6 +11,7 @@ import java.text.Normalizer
 sealed class LocalVoiceCommand {
     data object StopVoice : LocalVoiceCommand()
     data object StopAlarm : LocalVoiceCommand()
+    data object DisableHeavySwearMode : LocalVoiceCommand()
     data object CountPending : LocalVoiceCommand()
     data class StartTask(val task: TaskItemEntity) : LocalVoiceCommand()
     data class PauseTask(val task: TaskItemEntity) : LocalVoiceCommand()
@@ -45,6 +46,34 @@ object LocalVoiceCommandRouter {
         "quantas tarefas faltam", "quantas faltam",
     )
 
+    private val DISABLE_HEAVY_SWEAR_EXACT = setOf(
+        "desativar modo xingamento", "desativa modo xingamento",
+        "desligar modo xingamento", "desliga modo xingamento",
+        "parar modo xingamento", "para modo xingamento",
+        "desativar xingamento", "desativa xingamento",
+        "desligar xingamento", "desliga xingamento",
+        "desativar modo pesado", "desativa modo pesado",
+        "desligar modo pesado", "desliga modo pesado",
+        "desativar modo xingamento super pesado", "desativa modo xingamento super pesado",
+        "desligar modo xingamento super pesado", "desliga modo xingamento super pesado",
+        "sair modo xingamento", "sair modo pesado",
+    )
+
+    fun isDisableHeavySwearCommand(rawText: String): Boolean {
+        val norm = normalize(rawText)
+        if (norm.isBlank() || norm.length > 72) return false
+        val padded = " $norm "
+        if (NEGATIONS.any { it in padded }) return false
+        if (AMBIGUOUS_CONJUNCTIONS.any { it in padded }) return false
+        if (rawText.contains(',') || rawText.contains(';')) return false
+        val stripped = stripFillers(norm)
+            .replace(" o ", " ")
+            .replace(" do ", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return stripped in DISABLE_HEAVY_SWEAR_EXACT
+    }
+
     private val START_PREFIXES = listOf("iniciar ", "inicia ", "comecar ", "comeca ", "dar play em ", "dar play na ", "dar play no ", "play em ", "play na ", "play no ")
     private val PAUSE_PREFIXES = listOf("pausar ", "pausa ", "parar timer de ", "parar timer da ", "parar timer do ", "pausar timer de ", "pausar timer da ", "pausar timer do ")
     private val COMPLETE_PREFIXES = listOf("concluir ", "conclui ", "finalizar ", "finaliza ", "terminei ", "marcar como concluida ", "marcar como feita ")
@@ -71,6 +100,7 @@ object LocalVoiceCommandRouter {
 
         if (stripped in STOP_VOICE_EXACT) return LocalVoiceCommand.StopVoice
         if (stripped in STOP_ALARM_EXACT) return LocalVoiceCommand.StopAlarm
+        if (isDisableHeavySwearCommand(rawText)) return LocalVoiceCommand.DisableHeavySwearMode
         if (stripped in COUNT_PENDING_EXACT) return LocalVoiceCommand.CountPending
 
         matchTaskPrefix(stripped, START_PREFIXES, activeTasks) { !it.isDeleted }?.let {

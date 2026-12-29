@@ -314,71 +314,38 @@ class KokoroTtsClient(
         }
 
         activeJob = scope.launch(Dispatchers.IO) {
+            val prefetched = Channel<Deferred<Result<ByteArray>>>(capacity = 2)
             var currentDeferred: Deferred<Result<ByteArray>>? = null
-            var nextDeferred: Deferred<Result<ByteArray>>? = null
             var playedCount = 0
             var startedNotified = false
+            val prefetchJob = launch {
+                try {
+                    for (rawSeg in channel) {
+                        if (myToken != requestToken.get()) break
+                        val cleaned = sanitizeForSpeech(rawSeg)
+                        if (cleaned.isEmpty()) continue
+                        val deferred = async {
+                            try {
+                                Result.success(fetchKokoroAudioBytes(cleaned, resolvedVoice))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        }
+                        prefetched.send(deferred)
+                    }
+                } finally {
+                    prefetched.close()
+                }
+            }
             try {
-                // Recebe a primeira frase assim que a IA fecha ela
-                var currentText: String? = null
-                while (currentText == null) {
-                    val received = channel.receiveCatching().getOrNull() ?: break
-                    val cleaned = sanitizeForSpeech(received)
-                    if (cleaned.isNotEmpty()) currentText = cleaned
-                }
-                if (currentText == null || myToken != requestToken.get()) {
-                    if (myToken == requestToken.get()) {
-                        mainHandler.post { if (myToken == requestToken.get()) onFinished(0) }
-                    }
-                    return@launch
-                }
-
-                currentDeferred = async {
-                    try {
-                        Result.success(fetchKokoroAudioBytes(currentText, resolvedVoice))
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Result.failure(e)
-                    }
-                }
-
-                while (currentDeferred != null && myToken == requestToken.get()) {
-                    // Enquanto aguardamos a frase atual, se a próxima já estiver pronta no canal, já começa a baixar
-                    if (nextDeferred == null) {
-                        val peeked = peekCleanSegment(channel)
-                        if (peeked != null) {
-                            nextDeferred = async {
-                                try {
-                                    Result.success(fetchKokoroAudioBytes(peeked, resolvedVoice))
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    Result.failure(e)
-                                }
-                            }
-                        }
-                    }
-
-                    val bytes = currentDeferred.await().getOrThrow()
+                while (myToken == requestToken.get()) {
+                    val next = prefetched.receiveCatching().getOrNull() ?: break
+                    currentDeferred = next
+                    val bytes = next.await().getOrThrow()
                     currentDeferred = null
-                    if (myToken != requestToken.get()) return@launch
-
-                    // Antes de iniciar reprodução da frase atual, verifica mais uma vez se a próxima chegou para pré-carregar
-                    if (nextDeferred == null) {
-                        val peeked = peekCleanSegment(channel)
-                        if (peeked != null) {
-                            nextDeferred = async {
-                                try {
-                                    Result.success(fetchKokoroAudioBytes(peeked, resolvedVoice))
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    Result.failure(e)
-                                }
-                            }
-                        }
-                    }
+                    if (myToken != requestToken.get()) break
 
                     val segIndex = playedCount
                     val ok = playMp3AndAwait(bytes, myToken) {
@@ -388,34 +355,8 @@ class KokoroTtsClient(
                         }
                         onSegmentStarted(segIndex)
                     }
-                    if (!ok || myToken != requestToken.get()) {
-                        nextDeferred?.cancel()
-                        return@launch
-                    }
+                    if (!ok || myToken != requestToken.get()) break
                     playedCount++
-
-                    if (nextDeferred != null) {
-                        currentDeferred = nextDeferred
-                        nextDeferred = null
-                    } else {
-                        var nextText: String? = null
-                        while (nextText == null) {
-                            val received = channel.receiveCatching().getOrNull() ?: break
-                            val cleaned = sanitizeForSpeech(received)
-                            if (cleaned.isNotEmpty()) nextText = cleaned
-                        }
-                        if (nextText != null && myToken == requestToken.get()) {
-                            currentDeferred = async {
-                                try {
-                                    Result.success(fetchKokoroAudioBytes(nextText, resolvedVoice))
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    Result.failure(e)
-                                }
-                            }
-                        }
-                    }
                 }
 
                 if (myToken == requestToken.get()) {
@@ -426,10 +367,8 @@ class KokoroTtsClient(
                 }
             } catch (_: CancellationException) {
                 currentDeferred?.cancel()
-                nextDeferred?.cancel()
             } catch (e: Exception) {
                 currentDeferred?.cancel()
-                nextDeferred?.cancel()
                 Log.e(TAG, "Kokoro progressive playback error: ${e.message}", e)
                 if (myToken == requestToken.get()) {
                     mainHandler.post {
@@ -440,19 +379,16 @@ class KokoroTtsClient(
                 }
             } finally {
                 channel.close()
+                prefetchJob.cancel()
+                prefetched.close()
+                while (true) {
+                    val pending = prefetched.tryReceive().getOrNull() ?: break
+                    pending.cancel()
+                }
             }
         }
 
         return session
-    }
-
-    private fun peekCleanSegment(channel: Channel<String>): String? {
-        while (true) {
-            val result = channel.tryReceive()
-            if (!result.isSuccess) return null
-            val cleaned = sanitizeForSpeech(result.getOrNull().orEmpty())
-            if (cleaned.isNotEmpty()) return cleaned
-        }
     }
 
     private fun sanitizeForSpeech(raw: String): String = raw

@@ -30,9 +30,9 @@ enum class VoiceSilenceProfile(
         subtitle = "~1,2 s · padrão",
         silenceMs = 1200L,
         patientMode = false,
-        completeSilenceExtraMs = 1700L,
-        possiblyCompleteExtraMs = 1200L,
-        minLengthExtraMs = 700L,
+        completeSilenceExtraMs = 2200L,
+        possiblyCompleteExtraMs = 1650L,
+        minLengthExtraMs = 950L,
     ),
     PATIENT(
         label = "Paciente",
@@ -70,6 +70,7 @@ data class VoiceTurnMetrics(
         aiFirstTokenMs?.let { append(" · TTFT ").append(formatMs(it)) }
         kokoroFirstAudioMs?.let { append(" · TTS ").append(formatMs(it)) }
         append(" · Tot ").append(formatMs(totalLatencyMs))
+        if (segmentCount > 1) append(" · ").append(segmentCount).append("fr")
         if (jsonRetryTriggered) append(" · R!")
     }
 
@@ -135,8 +136,9 @@ class SentenceStreamSplitter(
             val isEndPunct = c == '.' || c == '!' || c == '?' || c == '\n'
             if (!isEndPunct) continue
             // Exige um espaço/quebra/fim após pontuação (evita quebrar "1.5" ou "09:30" ou "...")
+            val prev = text.getOrNull(i - 1)
             val next = text.getOrNull(i + 1) ?: continue
-            if (c == '.' && (next == '.' || next.isDigit())) continue
+            if (c == '.' && (prev == '.' || next == '.' || next.isDigit())) continue
             if (!next.isWhitespace()) continue
             val candidateLen = text.substring(0, i + 1).trim().length
             if (candidateLen >= minChars) {

@@ -1094,6 +1094,8 @@ class TasksRepository(
                 backtime = lousaSnap.backtime,
                 dailyPacks = lousaSnap.dailyPacks,
                 activeDailyPackId = lousaSnap.activeDailyPackId,
+                heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
             )
 
             val summaries = mutableListOf<String>()
@@ -1205,6 +1207,10 @@ class TasksRepository(
                         alarmEngine.dismissSmartAlarm()
                         Triple("Alarme dispensado.", "Alarme parado", false)
                     }
+                    LocalVoiceCommand.DisableHeavySwearMode -> {
+                        preferencesStore.setHeavySwearMode(false)
+                        Triple("Beleza, desativei o modo xingamento super pesado.", "Modo pesado desativado", false)
+                    }
                     LocalVoiceCommand.CountPending -> {
                         val pendingCount = tasks.count { !it.isDeleted && !it.isCompleted }
                         val msg = when (pendingCount) {
@@ -1294,6 +1300,8 @@ class TasksRepository(
                 backtime = lousaSnap.backtime,
                 dailyPacks = lousaSnap.dailyPacks,
                 activeDailyPackId = lousaSnap.activeDailyPackId,
+                heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
                 onFirstToken = {
                     if (firstTokenMs == null) {
                         firstTokenMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)

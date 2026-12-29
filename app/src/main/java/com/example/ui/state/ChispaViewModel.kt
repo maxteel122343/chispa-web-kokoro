@@ -835,6 +835,16 @@ class ChispaViewModel(
         }
     }
 
+    fun setHeavySwearMode(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setHeavySwearMode(enabled)
+            showBanner(
+                if (enabled) "Modo Xingamento Super Pesado ativado."
+                else "Modo Xingamento Super Pesado desativado.",
+            )
+        }
+    }
+
     // --- Speech & Voice Loop ---
 
     private fun clearVoiceTimers() {
@@ -1094,6 +1104,20 @@ class ChispaViewModel(
 
         val activeLang = activeLanguage.value
         val prefs = preferences.value
+        if (prefs.heavySwearModeEnabled &&
+            com.example.data.repository.LocalVoiceCommandRouter.isDisableHeavySwearCommand(text)
+        ) {
+            setHeavySwearMode(false)
+            _voiceState.update {
+                it.copy(
+                    phase = VoicePhase.IDLE,
+                    partialTranscript = "",
+                    lastUserUtterance = text,
+                    audioLevel = 0f,
+                )
+            }
+            return
+        }
         val target = getTargetLanguage(activeLang.code)
         val situation = _voiceState.value.activeSituation
         val grammarContext = _voiceState.value.activeGrammarContext
@@ -1162,6 +1186,7 @@ class ChispaViewModel(
                         spokenInputLanguageName = spokenName,
                         cefrLevel = activeLang.cefrLevel,
                         roastIntensity = prefs.roastIntensity,
+                        heavySwearModeEnabled = prefs.heavySwearModeEnabled,
                         conversationMode = liveMode,
                         isNudge = false,
                         recentHistory = recent,
@@ -1353,6 +1378,7 @@ class ChispaViewModel(
                         explanationLanguageName = getNativeLanguageName(explanationLang),
                         cefrLevel = activeLang.cefrLevel,
                         roastIntensity = prefs.roastIntensity,
+                        heavySwearModeEnabled = prefs.heavySwearModeEnabled,
                         conversationMode = true,
                         isNudge = true,
                         recentHistory = recent,
@@ -1929,6 +1955,7 @@ class ChispaViewModel(
                         explanationLanguageName = getNativeLanguageName(explanationLang),
                         cefrLevel = activeLang.cefrLevel,
                         roastIntensity = prefs.roastIntensity,
+                        heavySwearModeEnabled = prefs.heavySwearModeEnabled,
                         conversationMode = false,
                         recentHistory = recent,
                         memories = recentMemories,

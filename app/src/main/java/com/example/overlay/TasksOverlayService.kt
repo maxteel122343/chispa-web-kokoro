@@ -148,6 +148,10 @@ class TasksOverlayService :
     private var savedPanelX: Int = 0
     private var savedPanelY: Int = 0
     private var restartVoiceJob: Job? = null
+    @Volatile
+    private var reopenAfterTts: Boolean = false
+    var postTtsReopenDelayMs: Long = DEFAULT_POST_TTS_REOPEN_DELAY_MS
+    var postTtsWarmupProtectionMs: Long = DEFAULT_POST_TTS_WARMUP_PROTECTION_MS
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var isDestroying = false
@@ -809,6 +813,7 @@ class TasksOverlayService :
         startForegroundSafe(withMicrophone = true)
         _continuousVoiceActive.value = true
         _voiceError.value = null
+        reopenAfterTts = false
         // Pré-aquece e mantém servidor Kokoro acordado enquanto o modo voz contínuo estiver ativo
         serviceScope.launch {
             val prefs = app.preferencesStore.current()
@@ -821,6 +826,7 @@ class TasksOverlayService :
 
     private fun stopContinuousVoice(updateForeground: Boolean = true) {
         _continuousVoiceActive.value = false
+        reopenAfterTts = false
         restartVoiceJob?.cancel()
         restartVoiceJob = null
         ttsClient.stopKeepAlive()
@@ -853,6 +859,8 @@ class TasksOverlayService :
             val prefs = app.preferencesStore.current()
             val profile = prefs.voiceSilenceProfile
             val langTag = normalizeSpeechLang(prefs.effectiveExplanationLanguageCode())
+            val applyWarmup = reopenAfterTts
+            reopenAfterTts = false
             speechEngine.startListening(
                 bcp47 = langTag,
                 autoSubmitOnSilence = true,
@@ -860,6 +868,8 @@ class TasksOverlayService :
                 patientUtteranceMode = profile.patientMode,
                 silenceProfile = profile,
                 muteCueSounds = prefs.muteVoiceCueSounds,
+                warmupProtectionMs = if (applyWarmup) postTtsWarmupProtectionMs.coerceIn(0L, 600L) else 0L,
+                enableLatencyDebugLog = prefs.showVoiceLatencyDebug,
                 onPartial = { p -> _partialTranscript.value = p },
                 onFinal = { finalText ->
                     val sttEndMs = System.currentTimeMillis()
@@ -981,8 +991,9 @@ class TasksOverlayService :
                             stopContinuousVoice(updateForeground = true)
                         } else {
                             _voiceStatus.value = TaskVoiceStatus.IDLE
-                            // Delay cauteloso para evitar eco e race condition entre AudioRecord RMS e SpeechRecognizer
-                            scheduleNextListen(380L)
+                            // Warmup delay configurável (280–400 ms) para evitar eco/corte do início ao reabrir o mic.
+                            reopenAfterTts = true
+                            scheduleNextListen(postTtsReopenDelayMs.coerceIn(280L, 400L))
                         }
                     },
                     onError = { errMsg ->
@@ -1030,6 +1041,22 @@ class TasksOverlayService :
             stopAfterTurn = turnResult.stopContinuousVoice
             _lastReply.value = turnResult.reply
 
+            if (firstAudioStartedMs != null) {
+                val ttsMs = firstSentenceEnqueuedMs?.let { (firstAudioStartedMs!! - it).coerceAtLeast(0L) }
+                val totalMs = (firstAudioStartedMs!! - turnStartMs).coerceAtLeast(0L) + (sttFinalizeMs ?: 0L)
+                app.tasksRepository.updateLastVoiceMetrics(
+                    VoiceTurnMetrics(
+                        route = capturedRoute,
+                        sttFinalizeMs = sttFinalizeMs,
+                        aiFirstTokenMs = capturedTtft,
+                        kokoroFirstAudioMs = ttsMs,
+                        totalLatencyMs = totalMs,
+                        segmentCount = session?.enqueuedCount()?.coerceAtLeast(1) ?: 1,
+                        jsonRetryTriggered = capturedRetry,
+                    ),
+                )
+            }
+
             if (!_continuousVoiceActive.value) {
                 session?.cancel()
                 _voiceStatus.value = TaskVoiceStatus.IDLE
@@ -1065,7 +1092,8 @@ class TasksOverlayService :
             onFinished = {
                 app.tasksRepository.alarmEngine.markSpeechPlaybackFinished()
                 _voiceStatus.value = TaskVoiceStatus.IDLE
-                scheduleNextListen(550L)
+                reopenAfterTts = true
+                scheduleNextListen(postTtsReopenDelayMs.coerceIn(280L, 400L))
             },
             onError = { errMsg ->
                 Log.w("TasksOverlayService", "Kokoro TTS error: $errMsg")
@@ -1206,6 +1234,8 @@ class TasksOverlayService :
         private const val ACTION_STOP = "com.example.overlay.ACTION_STOP"
         private const val ACTION_OPEN_MODE = "com.example.overlay.ACTION_OPEN_MODE"
         private const val EXTRA_MODE = "extra_mode"
+        const val DEFAULT_POST_TTS_REOPEN_DELAY_MS = 340L
+        const val DEFAULT_POST_TTS_WARMUP_PROTECTION_MS = 340L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

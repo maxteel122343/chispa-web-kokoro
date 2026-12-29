@@ -61,6 +61,7 @@ data class TutorRequestPayload(
     val spokenInputLanguageName: String = "",
     val cefrLevel: String,
     val roastIntensity: RoastIntensity,
+    val heavySwearModeEnabled: Boolean = false,
     val conversationMode: Boolean = false,
     val isNudge: Boolean = false,
     val recentHistory: List<ChatHistoryTurn> = emptyList(),
@@ -746,6 +747,18 @@ class ChispaApiClient(
             if (personalitySection.isNotEmpty()) {
                 add(personalitySection)
             }
+            if (p.heavySwearModeEnabled) {
+                val recentAssistantReplies = p.recentHistory
+                    .filter { it.role.equals("assistant", ignoreCase = true) }
+                    .map { it.content }
+                add(
+                    PersonalityPromptBuilder.buildHeavySwearModePrompt(
+                        isTaskContext = false,
+                        recentAssistantReplies = recentAssistantReplies,
+                        blockProfanity = p.adminFilterConfig.blockProfanityTerms,
+                    ),
+                )
+            }
             add("- Keep every section ultra-concise for fast voice turnaround (1 short punchy sentence each).")
 
             add("- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:")
@@ -1331,6 +1344,8 @@ class ChispaApiClient(
         backtime: com.example.lousa.model.BacktimeSettings? = null,
         dailyPacks: List<com.example.lousa.model.DailyPack> = emptyList(),
         activeDailyPackId: String? = null,
+        heavySwearModeEnabled: Boolean = false,
+        blockProfanity: Boolean = false,
     ): com.example.data.model.TaskAssistantResult = withContext(Dispatchers.IO) {
         val cleanInput = userText.trim()
         if (cleanInput.isEmpty()) {
@@ -1455,7 +1470,20 @@ class ChispaApiClient(
             "- For 'start': starts the task timer on the Lousa and guides the user through its requirements, asking if each requirement is already done.",
             "- If the user is just chatting about any non-task topic, answer freely and naturally in 'reply' with \"actions\": [].",
             "- You can return multiple actions in one turn if asked for several things.",
-        ).joinToString("\n")
+        ).let { base ->
+            if (heavySwearModeEnabled) {
+                val recentAssistantReplies = history
+                    .filter { it.role.equals("assistant", ignoreCase = true) }
+                    .map { it.content }
+                base + PersonalityPromptBuilder.buildHeavySwearModePrompt(
+                    isTaskContext = true,
+                    recentAssistantReplies = recentAssistantReplies,
+                    blockProfanity = blockProfanity,
+                )
+            } else {
+                base
+            }
+        }.joinToString("\n")
 
         val messages = buildList {
             add(ChatHistoryTurn("system", systemPrompt))
@@ -1577,6 +1605,8 @@ class ChispaApiClient(
         backtime: com.example.lousa.model.BacktimeSettings? = null,
         dailyPacks: List<com.example.lousa.model.DailyPack> = emptyList(),
         activeDailyPackId: String? = null,
+        heavySwearModeEnabled: Boolean = false,
+        blockProfanity: Boolean = false,
         onFirstToken: () -> Unit = {},
         onSentence: (String) -> Unit = {},
     ): Pair<com.example.data.model.TaskAssistantResult, Boolean> = withContext(Dispatchers.IO) {
@@ -1663,6 +1693,19 @@ class ChispaApiClient(
                 "Rules: NEVER emit 'start' unless explicitly asked. 'create' must ask if user wants to do it now, just save, or see pending. 'create_pack' never auto-activates. 'propose_week_schedule' never overwrites fixed tasks without asking. For relative alarms ('daqui a N minutos'), set alarmInMinutes=N and state exact ring time.",
                 "Output ONLY valid JSON (no fences): {\"reply\":\"spoken reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"expiresAtDateIso\":null,\"durationMinutes\":null,\"scheduleType\":\"fixed|relative\",\"startTime\":null,\"recurrenceType\":null,\"recurrenceInterval\":null,\"recurrenceDays\":[],\"recurrencePhrase\":null,\"noteText\":null,\"enabled\":null,\"count\":null,\"allowFixedOnOtherDays\":null,\"alarmTime\":null,\"alarmDate\":null,\"alarmInMinutes\":null,\"idleMinutes\":null,\"playSound\":null,\"voiceAi\":null,\"notifyPhone\":null,\"checkSchedule\":null,\"checkOnePending\":null,\"listTop5Pending\":null,\"giveSermon\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
             ).joinToString("\n")
+        }.let { basePrompt ->
+            if (heavySwearModeEnabled) {
+                val recentAssistantReplies = history
+                    .filter { it.role.equals("assistant", ignoreCase = true) }
+                    .map { it.content }
+                basePrompt + "\n" + PersonalityPromptBuilder.buildHeavySwearModePrompt(
+                    isTaskContext = true,
+                    recentAssistantReplies = recentAssistantReplies,
+                    blockProfanity = blockProfanity,
+                )
+            } else {
+                basePrompt
+            }
         }
 
         val maxHistory = if (useFullContext) 8 else 6
@@ -1703,7 +1746,7 @@ class ChispaApiClient(
         splitter.finish()
 
         if (!raw.isNullOrBlank()) {
-            val parsed = parseTaskAssistantResponse(raw)
+            val parsed = parseTaskAssistantResponse(raw, allowReplyOnlySalvage = false)
             if (parsed != null) {
                 if (!streamedAnySentence && parsed.reply.isNotBlank()) {
                     onSentence(parsed.reply)
@@ -1739,14 +1782,14 @@ class ChispaApiClient(
                 val actionMessages = listOf(
                     ChatHistoryTurn(
                         "system",
-                        "Extract ONLY the requested task/alarm/pack actions as valid JSON (no prose, no fences). Tasks:\n$compactTasks\nSchema: {\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"priority\":\"MEDIUM\",\"durationMinutes\":null,\"alarmInMinutes\":null,\"alarmTime\":null,\"enabled\":null,\"count\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
+                        "Extract ONLY the requested task/alarm/pack actions as valid JSON (no prose, no fences). Tasks:\n$compactTasks\nSchema: {\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"expiresAtDateIso\":null,\"durationMinutes\":null,\"scheduleType\":\"fixed|relative\",\"startTime\":null,\"recurrenceType\":null,\"recurrenceInterval\":null,\"recurrenceDays\":[],\"recurrencePhrase\":null,\"noteText\":null,\"enabled\":null,\"count\":null,\"allowFixedOnOtherDays\":null,\"alarmTime\":null,\"alarmDate\":null,\"alarmInMinutes\":null,\"idleMinutes\":null,\"playSound\":null,\"voiceAi\":null,\"notifyPhone\":null,\"checkSchedule\":null,\"checkOnePending\":null,\"listTop5Pending\":null,\"giveSermon\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
                     ),
                     ChatHistoryTurn("user", cleanInput),
                 )
                 val retryRaw = callQwen(
                     messages = actionMessages,
                     temperature = 0.2,
-                    maxTokens = 260,
+                    maxTokens = 320,
                 )
                 val retryActions = retryRaw?.let { parseActionsOnlyJson(it) }.orEmpty()
                 val baseReply = if (naturalReply.isNotEmpty() && !naturalReply.startsWith("{")) naturalReply else ""
@@ -1801,32 +1844,68 @@ class ChispaApiClient(
             val end = cleaned.lastIndexOf('}')
             val candidate = if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned
             val obj = json.parseToJsonElement(candidate).jsonObject
-            val arr = obj["actions"] as? JsonArray ?: return@runCatching emptyList()
-            arr.mapNotNull { elem ->
-                val ao = elem as? JsonObject ?: return@mapNotNull null
-                val type = ao["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-                if (type.isEmpty() || type == "none") return@mapNotNull null
-                com.example.data.model.TaskAssistantAction(
-                    type = type,
-                    taskId = ao["taskId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    title = ao["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    priority = ao["priority"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    durationMinutes = ao["durationMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    alarmInMinutes = ao["alarmInMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    alarmTime = ao["alarmTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    enabled = ao["enabled"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    count = ao["count"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    packName = ao["packName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    packDurationDays = ao["packDurationDays"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    packTaskTitles = (ao["packTaskTitles"] as? JsonArray)?.mapNotNull {
-                        it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }
-                    },
-                )
-            }
+            parseTaskAssistantActionList(obj["actions"] as? JsonArray)
         }.getOrDefault(emptyList())
     }
 
-    private fun parseTaskAssistantResponse(raw: String): com.example.data.model.TaskAssistantResult? {
+    private fun parseTaskAssistantActionList(
+        actionsArr: JsonArray?,
+    ): List<com.example.data.model.TaskAssistantAction> = actionsArr?.mapNotNull { elem ->
+        val ao = elem as? JsonObject ?: return@mapNotNull null
+        val type = ao["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        if (type.isEmpty() || type == "none") return@mapNotNull null
+        val reqsList = (ao["requirements"] as? JsonArray)?.mapNotNull { item ->
+            item.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        val recDaysList = (ao["recurrenceDays"] as? JsonArray)?.mapNotNull { item ->
+            item.jsonPrimitive.contentOrNull?.trim()?.toIntOrNull()?.takeIf { it in 1..7 }
+        }
+        com.example.data.model.TaskAssistantAction(
+            type = type,
+            taskId = ao["taskId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            title = ao["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            newTitle = ao["newTitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            notes = ao["notes"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            description = ao["description"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            requirements = reqsList,
+            mode = ao["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" },
+            priority = ao["priority"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            dueDateIso = ao["dueDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            expiresAtDateIso = ao["expiresAtDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            scheduleType = ao["scheduleType"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" },
+            noteText = ao["noteText"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            enabled = ao["enabled"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            count = ao["count"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+            allowFixedOnOtherDays = ao["allowFixedOnOtherDays"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            alarmTime = ao["alarmTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            alarmDate = ao["alarmDate"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            alarmInMinutes = ao["alarmInMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+            durationMinutes = ao["durationMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+            idleMinutes = ao["idleMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+            playSound = ao["playSound"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            voiceAi = ao["voiceAi"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            notifyPhone = ao["notifyPhone"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            checkSchedule = ao["checkSchedule"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            checkOnePending = ao["checkOnePending"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            listTop5Pending = ao["listTop5Pending"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            giveSermon = ao["giveSermon"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+            startTime = ao["startTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            recurrenceType = ao["recurrenceType"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            recurrenceInterval = ao["recurrenceInterval"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+            recurrenceDays = recDaysList,
+            recurrencePhrase = ao["recurrencePhrase"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            packName = ao["packName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+            packDurationDays = ao["packDurationDays"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+            packTaskTitles = (ao["packTaskTitles"] as? JsonArray)?.mapNotNull { item ->
+                item.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            },
+        )
+    }.orEmpty()
+
+    private fun parseTaskAssistantResponse(
+        raw: String,
+        allowReplyOnlySalvage: Boolean = true,
+    ): com.example.data.model.TaskAssistantResult? {
         val cleaned = raw
             .removePrefix("```json")
             .removePrefix("```JSON")
@@ -1840,58 +1919,7 @@ class ChispaApiClient(
             val obj = json.parseToJsonElement(candidate).jsonObject
             val reply = obj["reply"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 .replace("*", "")
-            val actionsArr = obj["actions"] as? JsonArray
-            val actions = actionsArr?.mapNotNull { elem ->
-                val ao = elem as? JsonObject ?: return@mapNotNull null
-                val type = ao["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-                if (type.isEmpty() || type == "none") return@mapNotNull null
-                val reqsList = (ao["requirements"] as? JsonArray)?.mapNotNull { elem ->
-                    elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                }
-                val recDaysList = (ao["recurrenceDays"] as? JsonArray)?.mapNotNull { elem ->
-                    elem.jsonPrimitive.contentOrNull?.trim()?.toIntOrNull()?.takeIf { it in 1..7 }
-                }
-                com.example.data.model.TaskAssistantAction(
-                    type = type,
-                    taskId = ao["taskId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    title = ao["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    newTitle = ao["newTitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    notes = ao["notes"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    description = ao["description"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    requirements = reqsList,
-                    mode = ao["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" },
-                    priority = ao["priority"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    dueDateIso = ao["dueDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    expiresAtDateIso = ao["expiresAtDateIso"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    scheduleType = ao["scheduleType"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" },
-                    noteText = ao["noteText"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    enabled = ao["enabled"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    count = ao["count"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    allowFixedOnOtherDays = ao["allowFixedOnOtherDays"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    alarmTime = ao["alarmTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    alarmDate = ao["alarmDate"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    alarmInMinutes = ao["alarmInMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    durationMinutes = ao["durationMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    idleMinutes = ao["idleMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    playSound = ao["playSound"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    voiceAi = ao["voiceAi"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    notifyPhone = ao["notifyPhone"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    checkSchedule = ao["checkSchedule"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    checkOnePending = ao["checkOnePending"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    listTop5Pending = ao["listTop5Pending"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    giveSermon = ao["giveSermon"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
-                    startTime = ao["startTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    recurrenceType = ao["recurrenceType"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    recurrenceInterval = ao["recurrenceInterval"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    recurrenceDays = recDaysList,
-                    recurrencePhrase = ao["recurrencePhrase"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    packName = ao["packName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
-                    packDurationDays = ao["packDurationDays"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
-                    packTaskTitles = (ao["packTaskTitles"] as? JsonArray)?.mapNotNull { elem ->
-                        elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                    },
-                )
-            }.orEmpty()
+            val actions = parseTaskAssistantActionList(obj["actions"] as? JsonArray)
             if (reply.isEmpty() && actions.isEmpty()) return@runCatching null
             com.example.data.model.TaskAssistantResult(
                 reply = reply.ifEmpty { "Pronto!" },
@@ -1900,6 +1928,7 @@ class ChispaApiClient(
             )
         }.getOrNull()
         if (strictParsed != null) return strictParsed
+        if (!allowReplyOnlySalvage) return null
 
         // Salvage "reply" from slightly malformed JSON before falling back
         val replyMatch = Regex("\"reply\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").find(cleaned)

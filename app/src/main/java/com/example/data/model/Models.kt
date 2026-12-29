@@ -469,6 +469,7 @@ data class UserPreferences(
     val muteVoiceCueSounds: Boolean = true,
     val voiceSilenceProfile: VoiceSilenceProfile = VoiceSilenceProfile.BALANCED,
     val showVoiceLatencyDebug: Boolean = false,
+    val heavySwearModeEnabled: Boolean = false,
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
     val tutorKokoroVoiceId: String = "",

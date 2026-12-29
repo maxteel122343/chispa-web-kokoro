@@ -409,6 +409,7 @@ fun ChispaApp(
                         onSetMuteVoiceCueSounds = viewModel::setMuteVoiceCueSounds,
                         onSetVoiceSilenceProfile = viewModel::setVoiceSilenceProfile,
                         onSetShowVoiceLatencyDebug = viewModel::setShowVoiceLatencyDebug,
+                        onSetHeavySwearMode = viewModel::setHeavySwearMode,
                         onSetVoiceMode = viewModel::setTtsVoiceMode,
                         onSetKokoroVoiceId = viewModel::setKokoroVoiceId,
                         onSetTutorKokoroVoiceId = viewModel::setTutorKokoroVoiceId,
