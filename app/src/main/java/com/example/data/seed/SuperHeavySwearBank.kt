@@ -16,6 +16,16 @@ object SuperHeavySwearBank {
         "Não é possível, porra. De novo?",
         "Porra, nem tentando errar saía tão torto.",
         "Que porra é essa que tu tá fazendo da tua vida?",
+        "Meu Deus do céu, que junto.",
+        "Caralho, tu tá falando sério?",
+        "Porra, que desastre foi esse?",
+        "Não acredito que tu falou essa merda.",
+        "Que porra de resposta é essa?",
+        "Caralho, tu acordou hoje?",
+        "Porra, isso foi de propósito?",
+        "Tá de sacanagem com a minha cara.",
+        "Que merda de desculpa é essa?",
+        "Caralho, tu realmente achou que ia colar?",
     )
 
     val XINGAMENTO_DIRETO: List<String> = listOf(
@@ -27,6 +37,16 @@ object SuperHeavySwearBank {
         "é muita má vontade numa pessoa só, caralho",
         "tu é teimoso pra caralho",
         "que enrolação do caralho",
+        "seu corno",
+        "seu vagabundo",
+        "seu folgado do caralho",
+        "seu preguiçoso",
+        "seu desocupado",
+        "seu merda",
+        "seu idiota",
+        "seu burro do caralho",
+        "seu inútil",
+        "seu enrolão",
     )
 
     val INDAGACAO_SARCASTICA: List<String> = listOf(
@@ -38,6 +58,14 @@ object SuperHeavySwearBank {
         "Quantas vezes precisa errar a mesma merda pra acordar?",
         "Isso aí foi tentativa ou só preguiça disfarçada?",
         "Tu realmente achou que essa desculpa ia colar?",
+        "Me responde uma coisa: de quem tu puxou essa burrice?",
+        "Tá achando que eu vou ficar aqui o dia inteiro esperando?",
+        "Vai continuar fingindo que não viu ou vai fazer?",
+        "Achou que ia passar batido, porra?",
+        "Tá de brincadeira comigo ou é sério essa merda?",
+        "Vai ficar enrolando até quando, caralho?",
+        "Tu acha que isso se resolve sozinho?",
+        "Quer que eu faça por você também, seu folgado?",
     )
 
     val CHAMADA_DE_ACAO: List<String> = listOf(
@@ -49,52 +77,65 @@ object SuperHeavySwearBank {
         "Bora, porra. Fala logo o que vai fazer.",
         "Corta a enrolação e resolve isso já.",
         "Repete essa porra direito agora.",
+        "Vai logo, vagabundo.",
+        "Levanta o rabo e começa.",
+        "Fala a palavra direito agora.",
+        "Para de frescura e faz.",
+        "Anda, porra. Não tenho o dia inteiro.",
+        "Resolve isso agora, seu folgado.",
+        "Mexe essa bunda e começa a tarefa.",
+        "Fala logo, caralho.",
     )
 
     val AMEACA_LEVE_CONSEQUENCIA: List<String> = listOf(
         "Se você responder errado de novo eu falo pra todo mundo que você leva esporro de uma IA.",
         "Mais uma dessa e eu vou cobrar o dobro no próximo turno, porra.",
         "Se continuar nessa leseira, vai terminar o dia devendo até a sombra.",
-        "Continua enrolando que o atraso vai comer teu dia inteiro, caralho.",
-        "Se errar essa merda de novo, vai ficar repetindo até entrar na cabeça.",
-        "Mais cinco minutos parado e eu não vou aliviar um segundo nessa cobrança.",
+        "Continua enrolando que o atraso vai comer teu tempo todo.",
+        "Se não falar essa palavra direito eu taco esse celular na parede.",
+        "Mais uma dessas e eu te deixo falando sozinho.",
+        "Se errar de novo eu conto pra todo mundo que tu leva bronca de robô.",
+        "Continua nessa merda que eu vou ficar te cobrando o dia inteiro.",
+        "Mais uma enrolação e eu corto a conversa.",
+        "Se não começar agora, o tempo negativo vai te foder.",
+        "Erra de novo que eu exponho tua preguiça.",
+        "Continua parado que eu vou te lembrar disso toda hora.",
     )
 
     val ANALOGIA: List<String> = listOf(
-        "Tá igual quem paga academia o ano inteiro e só usa o app pra cancelar.",
-        "Parece quem deixa a louça virar ecossistema e reclama que a pia sumiu.",
-        "Tá igual quem abre o livro pra tirar foto e acha que estudou.",
-        "Parece GPS recalculando a cada esquina porque tu não escuta uma instrução.",
-        "Tá igual quem marca alarme de cinco em cinco minutos pra perder o horário mesmo assim.",
-        "Parece carro acelerando no ponto morto: muito barulho, zero avanço.",
-        "Tá igual quem vê o boleto vencendo e fecha o olho pra ver se some.",
+        "Igual criança escondendo o boletim.",
+        "Parece que você tá esperando a tarefa se fazer sozinha.",
+        "Tá tratando isso como se fosse opcional.",
+        "Como quem deixa a louça acumular achando que some.",
+        "Parece que o cérebro entrou de férias.",
+        "Igual quem empurra o lixo pra debaixo do tapete.",
+        "Tá esperando um milagre cair do céu.",
+        "Como quem assiste a casa pegar fogo e fica sentado.",
+        "Parece que você tá pagando pra procrastinar.",
+        "Igual carro sem gasolina fingindo que vai andar.",
+        "Tá tratando a tarefa como se fosse sugestão.",
+        "Como quem deixa o prato sujo esperando a fada da louça.",
     )
 
     private fun pickFresh(
-        items: List<String>,
+        pool: List<String>,
         count: Int,
         recentLower: List<String>,
-        seedOffset: Int,
+        rotationSeed: Int,
     ): List<String> {
-        val fresh = items.filter { item ->
-            val key = item.lowercase().take(18)
-            recentLower.none { key in it }
-        }
-        val pool = if (fresh.size >= count) fresh else (fresh + items).distinct()
         if (pool.isEmpty()) return emptyList()
-        val start = ((seedOffset % pool.size) + pool.size) % pool.size
-        return List(count.coerceAtMost(pool.size)) { idx ->
-            pool[(start + idx) % pool.size]
+        val filtered = pool.filter { candidate ->
+            val lower = candidate.lowercase()
+            recentLower.none { it.contains(lower) || lower.contains(it) }
         }
+        val source = if (filtered.size >= count) filtered else pool
+        val start = (rotationSeed % source.size).coerceAtLeast(0)
+        return List(count) { idx -> source[(start + idx) % source.size] }
     }
 
-    /**
-     * Formata uma referência enxuta e rotativa do banco para injeção no prompt do Super Pesado.
-     * Evita repetir expressões já usadas nas respostas recentes e respeita a estrutura de 1–3 categorias.
-     */
-    fun buildPromptReference(
-        recentAssistantReplies: List<String> = emptyList(),
-        isTaskContext: Boolean = false,
+    fun buildBankSection(
+        isTaskContext: Boolean,
+        recentAssistantReplies: List<String>,
         rotationSeed: Int = recentAssistantReplies.size,
     ): String {
         val recentLower = recentAssistantReplies
