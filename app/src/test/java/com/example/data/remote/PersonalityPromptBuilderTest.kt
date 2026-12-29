@@ -146,4 +146,71 @@ class PersonalityPromptBuilderTest {
         assertFalse(filtered.contains("porra", ignoreCase = true))
         assertFalse(filtered.contains("merda", ignoreCase = true))
     }
+
+    @Test
+    fun superHeavySwearBankIsInjectedExclusivelyWhenSuperHeavyAndUnfiltered() {
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.SURPRESA.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.XINGAMENTO_DIRETO.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.INDAGACAO_SARCASTICA.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.CHAMADA_DE_ACAO.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.AMEACA_LEVE_CONSEQUENCIA.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.ANALOGIA.isNotEmpty())
+
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.SURPRESA.any {
+                it.contains("Caralho, da onde saiu essa burrice?")
+            },
+        )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.XINGAMENTO_DIRETO.contains("seu filho da puta"),
+        )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.INDAGACAO_SARCASTICA.any {
+                it.contains("sua mãe é burra")
+            },
+        )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.CHAMADA_DE_ACAO.contains("Anda logo, seu filho da puta."),
+        )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.AMEACA_LEVE_CONSEQUENCIA.any {
+                it.contains("esporro de uma IA")
+            },
+        )
+
+        val superHeavy = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,
+            isTaskContext = true,
+            blockProfanity = false,
+        )
+        assertTrue(superHeavy.contains("SUPER HEAVY VOCABULARY & STRUCTURE BANK"))
+        assertTrue(superHeavy.contains("Surpresa:"))
+        assertTrue(superHeavy.contains("Xingamento direto:"))
+        assertTrue(superHeavy.contains("Indagação sarcástica pesada:"))
+        assertTrue(superHeavy.contains("Chamada de ação:"))
+        assertTrue(superHeavy.contains("Ameaça leve / consequência"))
+        assertTrue(superHeavy.contains("Analogia"))
+
+        val superHeavyFiltered = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,
+            isTaskContext = true,
+            blockProfanity = true,
+        )
+        assertFalse(superHeavyFiltered.contains("SUPER HEAVY VOCABULARY & STRUCTURE BANK"))
+        assertFalse(superHeavyFiltered.contains("caralho", ignoreCase = true))
+
+        val light = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.LIGHT,
+            isTaskContext = true,
+            blockProfanity = false,
+        )
+        assertFalse(light.contains("SUPER HEAVY VOCABULARY & STRUCTURE BANK"))
+
+        val medium = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.MEDIUM,
+            isTaskContext = true,
+            blockProfanity = false,
+        )
+        assertFalse(medium.contains("SUPER HEAVY VOCABULARY & STRUCTURE BANK"))
+    }
 }

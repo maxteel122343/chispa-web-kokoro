@@ -233,6 +233,14 @@ object PersonalityPromptBuilder {
                 add("- Recent assistant lines (DO NOT reuse their analogies, wording, or structure): ${recentBlock.joinToString(" || ")}")
             }
             add("- NEXT STEP RULE: Right after the harsh call-out + analogy, always direct or ask for ONE concrete immediate next step (never violate explicit-start rule for tasks).")
+            if (!blockProfanity) {
+                add(
+                    com.example.data.seed.SuperHeavySwearBank.buildPromptReference(
+                        recentAssistantReplies = recentAssistantReplies,
+                        isTaskContext = isTaskContext,
+                    ),
+                )
+            }
             add(buildMandatoryToneRules(blockProfanity))
         }.joinToString("\n")
     }
