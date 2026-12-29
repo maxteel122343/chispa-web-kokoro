@@ -822,6 +822,19 @@ class ChispaViewModel(
         }
     }
 
+    fun setVoiceSilenceProfile(profile: com.example.data.model.VoiceSilenceProfile) {
+        viewModelScope.launch {
+            repository.preferencesStore.setVoiceSilenceProfile(profile)
+            showBanner("Perfil de silêncio: ${profile.label} (${profile.subtitle}).")
+        }
+    }
+
+    fun setShowVoiceLatencyDebug(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setShowVoiceLatencyDebug(enabled)
+        }
+    }
+
     // --- Speech & Voice Loop ---
 
     private fun clearVoiceTimers() {

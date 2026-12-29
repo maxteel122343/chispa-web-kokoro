@@ -115,4 +115,5 @@ data class TaskAssistantResult(
     val reply: String,
     val actions: List<TaskAssistantAction>,
     val usedFallback: Boolean,
+    val jsonRetryTriggered: Boolean = false,
 )

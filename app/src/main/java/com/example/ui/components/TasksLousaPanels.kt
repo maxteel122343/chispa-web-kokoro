@@ -193,6 +193,7 @@ fun TaskContinuousVoicePanel(
     onRequestMicPermission: () -> Unit,
     onStopVoice: () -> Unit,
     onSubmitNow: (() -> Unit)? = null,
+    latencyDebugText: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val infinite = rememberInfiniteTransition(label = "task_voice_pulse")
@@ -262,6 +263,25 @@ fun TaskContinuousVoicePanel(
                 style = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFE2E8F0)),
                 textAlign = TextAlign.Center,
             )
+            if (!latencyDebugText.isNullOrBlank()) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.07f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                    modifier = Modifier.testTag("voice_latency_debug_badge"),
+                ) {
+                    Text(
+                        text = latencyDebugText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = MonoFontFamily,
+                            color = Color(0xFF94A3B8),
+                            fontSize = 10.sp,
+                        ),
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
 
         Box(

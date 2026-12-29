@@ -6,9 +6,11 @@ import com.example.data.model.AdminFilterConfig
 import com.example.data.model.FlameMood
 import com.example.data.model.GeneratedCardDraft
 import com.example.data.model.GlobalTutorPersonality
+import com.example.data.model.JsonReplyStreamExtractor
 import com.example.data.model.RoastIntensity
 import com.example.data.model.ReaderSegmentTranslation
 import com.example.data.model.ReaderWordAlignment
+import com.example.data.model.SentenceStreamSplitter
 import com.example.data.model.StudySituation
 import com.example.data.model.TutorReply
 import com.example.data.model.TutorSituationType
@@ -403,6 +405,72 @@ class ChispaApiClient(
                     ?.contentOrNull
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Chama o Qwen em modo Server-Sent Events (streaming), invocando [onDelta]
+     * para cada fragmento recebido até "[DONE]".
+     */
+    private fun callQwenStreaming(
+        messages: List<ChatHistoryTurn>,
+        temperature: Double,
+        maxTokens: Int,
+        onDelta: (String) -> Unit,
+    ): String? {
+        val apiKey = BuildConfig.QWEN_API_KEY.trim()
+        if (!isConfiguredKey(apiKey)) return null
+        val bodyJson = buildJsonObject {
+            put("model", qwenModel)
+            put(
+                "messages",
+                buildJsonArray {
+                    for (m in messages) {
+                        add(
+                            buildJsonObject {
+                                put("role", m.role)
+                                put("content", m.content)
+                            },
+                        )
+                    }
+                },
+            )
+            put("temperature", temperature)
+            put("max_tokens", maxTokens)
+            put("stream", true)
+        }
+        val request = Request.Builder()
+            .url(qwenBaseUrl)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "text/event-stream")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        val accumulated = StringBuilder()
+        return runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val source = response.body?.source() ?: return@use null
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
+                    val payload = trimmed.removePrefix("data:").trim()
+                    if (payload == "[DONE]") break
+                    val delta = runCatching {
+                        val root = json.parseToJsonElement(payload).jsonObject
+                        val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+                        choice?.get("delta")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                            ?: choice?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        onDelta(delta)
+                    }
+                }
+                accumulated.toString().trim().takeIf { it.isNotEmpty() }
             }
         }.getOrNull()
     }
@@ -1449,6 +1517,313 @@ class ChispaApiClient(
         }
 
         buildLocalTaskFallback(cleanInput, currentTasks, taskMetadata, backtime)
+    }
+
+    private fun needsFullTaskContext(userText: String): Boolean {
+        val lower = userText.lowercase()
+        val keywords = listOf(
+            "requisito", "descriç", "descric", "detalhe", "estatíst", "estatist", "recorde", "média", "media",
+            "conclus", "negativ", "ocioso", "expira", "prazo", "deadline", "agenda", "calendár", "calendar",
+            "semana", "rotina", "recorrên", "recorren", "todo dia", "toda ", "a cada ", "pack", "diári", "diari",
+            "alarme", "backtime", "sermão", "sermao", "configura", "horário", "horario", "duraç", "durac",
+            "categoria", "link", "subtarefa", "plano", "listar tudo", "todas as tarefas",
+        )
+        return keywords.any { it in lower }
+    }
+
+    private fun isLikelyActionRequest(userText: String): Boolean {
+        val lower = userText.lowercase()
+        val actionVerbs = listOf(
+            "cria", "criar", "adiciona", "adicionar", "nova tarefa", "novo pack", "pack ",
+            "conclu", "finaliz", "marcar", "desmarc", "reabr", "exclu", "apag", "remov",
+            "edit", "mudar", "alter", "renome", "inici", "começ", "comec", "paus", "parar ",
+            "reinici", "reset", "agend", "marcar alarme", "alarme", "daqui a", "lembrete",
+            "ativa", "desativa", "liga", "desliga", "modo diário", "modo diario", "sermão", "sermao",
+            "rotina", "toda ", "todo dia", "a cada ", "planeja minha semana", "organiza minha semana",
+            "nota ", "anota", "observaç", "observac",
+        )
+        return actionVerbs.any { it in lower }
+    }
+
+    private fun buildCompactTasksBlock(
+        currentTasks: List<com.example.data.local.TaskItemEntity>,
+        taskMetadata: Map<String, com.example.lousa.model.FurnitureTaskState>,
+    ): String {
+        if (currentTasks.isEmpty()) return "(Nenhuma tarefa salva ainda.)"
+        return currentTasks.take(30).joinToString("\n") { t ->
+            val meta = taskMetadata[t.id]
+            val status = if (t.isCompleted) "OK" else "PEND"
+            val run = if (meta?.isTimerRunning == true) " [RODANDO]" else ""
+            "- id=${t.id} | $status$run | \"${t.title}\""
+        }
+    }
+
+    /**
+     * Versão em streaming SSE da conversa por voz:
+     * - Usa contexto enxuto por padrão (expande automaticamente quando a fala exige detalhes).
+     * - Instrui explicitamente uma frase inicial curta para antecipar a síntese Kokoro.
+     * - Emite frases completas via [onSentence] enquanto a IA ainda gera o restante.
+     * - Se o JSON falhar: conversa casual aproveita texto direto; possível pedido de ação
+     *   dispara no máximo 1 retry curto focado só em JSON de `actions`.
+     */
+    suspend fun requestTaskBoardAssistantStreaming(
+        userText: String,
+        currentTasks: List<com.example.data.local.TaskItemEntity>,
+        history: List<ChatHistoryTurn> = emptyList(),
+        responseLanguageName: String = "Português (BR)",
+        taskMetadata: Map<String, com.example.lousa.model.FurnitureTaskState> = emptyMap(),
+        dailyMode: com.example.lousa.model.DailyModeSettings? = null,
+        sermonMode: com.example.lousa.model.SermonModeSettings? = null,
+        backtime: com.example.lousa.model.BacktimeSettings? = null,
+        dailyPacks: List<com.example.lousa.model.DailyPack> = emptyList(),
+        activeDailyPackId: String? = null,
+        onFirstToken: () -> Unit = {},
+        onSentence: (String) -> Unit = {},
+    ): Pair<com.example.data.model.TaskAssistantResult, Boolean> = withContext(Dispatchers.IO) {
+        val cleanInput = userText.trim()
+        if (cleanInput.isEmpty()) {
+            val fallback = com.example.data.model.TaskAssistantResult(
+                reply = "Pode falar comigo sobre qualquer assunto ou pedir para gerenciar suas tarefas.",
+                actions = emptyList(),
+                usedFallback = true,
+            )
+            onSentence(fallback.reply)
+            return@withContext fallback to true
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val nowTimeStr = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(nowMs))
+        val nowDateStr = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.getDefault()).format(java.util.Date(nowMs))
+        val useFullContext = needsFullTaskContext(cleanInput)
+        val likelyAction = isLikelyActionRequest(cleanInput)
+
+        val compactTasks = buildCompactTasksBlock(currentTasks, taskMetadata)
+        val systemPrompt = if (!useFullContext) {
+            val activePack = activeDailyPackId?.let { id -> dailyPacks.firstOrNull { it.id == id } }
+            val modeLine = buildString {
+                append("Modo Diário=${if (dailyMode?.enabled == true) "ON" else "OFF"}")
+                if (activePack != null) append(" (Pack=\"${activePack.name}\")")
+                append(", Sermão=${if (sermonMode?.enabled == true) "ON" else "OFF"}")
+                append(", Backtime=${if (backtime?.enabled == true) "ON" else "OFF"}")
+            }
+            listOf(
+                "You are Chispa, a sharp, natural voice AI companion speaking in $responseLanguageName.",
+                "Begin ALWAYS with one short, direct first sentence (at most 10-12 words) before adding details.",
+                "Keep reply concise and spoken (1-3 sentences, NO markdown, NO asterisks, NO emojis).",
+                "Now: $nowDateStr $nowTimeStr | $modeLine",
+                "Tasks (compact):\n$compactTasks",
+                "STRICT EXPLICIT-START RULE: NEVER emit action 'start' unless the user explicitly asks to start the task right now.",
+                "Output ONLY valid JSON (no fences): {\"reply\":\"spoken reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"durationMinutes\":null,\"alarmInMinutes\":null,\"alarmTime\":null,\"enabled\":null,\"count\":null}]}",
+                "For casual conversation, answer warmly and naturally with \"actions\":[].",
+            ).joinToString("\n")
+        } else {
+            val tasksBlock = if (currentTasks.isEmpty()) {
+                "(Nenhuma tarefa salva ainda.)"
+            } else {
+                currentTasks.take(35).joinToString("\n") { t ->
+                    val meta = taskMetadata[t.id]
+                    val status = if (t.isCompleted) "CONCLUIDA" else "PENDENTE"
+                    val runState = when {
+                        meta?.isTimerRunning == true -> "RODANDO(${com.example.lousa.model.formatLousaDuration(meta.currentElapsedMs(nowMs))})"
+                        t.isCompleted -> "PARADA"
+                        meta != null -> "PARADA(neg=${com.example.lousa.model.formatNegativeIdleBadge(meta.idleDurationMs(nowMs), meta.negativeProportionalRatio(nowMs))})"
+                        else -> "PARADA"
+                    }
+                    val reqs = meta?.requirements?.takeIf { it.isNotEmpty() }
+                        ?.joinToString("; ") { r -> (if (r.isChecked) "[x]" else "[ ]") + r.text }
+                        ?: "-"
+                    val startTime = meta?.effectiveStartTimeText().orEmpty().ifBlank { "-" }
+                    val routineLabel = meta?.recurrence?.takeIf { it.isRoutine }?.shortLabel()?.ifBlank { meta.recurrence.type.shortLabel } ?: "-"
+                    val expires = meta?.expiresAtDateIso ?: t.dueDateIso ?: "-"
+                    val alarmTxt = meta?.alarm?.let { a ->
+                        val p = mutableListOf<String>()
+                        if (a.dateTimeEnabled) p.add(a.scheduledTimeText.ifBlank { "ON" })
+                        if (a.idleEnabled) p.add("ocioso=${a.idleThresholdMinutes}m")
+                        if (p.isEmpty()) "off" else p.joinToString(",")
+                    } ?: "off"
+                    "- id=${t.id} | $status | $runState | prio=${t.priority} | hora=$startTime | rot=$routineLabel | prazo=$expires | alarme=$alarmTxt | \"${t.title}\" | req=[$reqs]"
+                }
+            }
+            val activePack = activeDailyPackId?.let { id -> dailyPacks.firstOrNull { it.id == id } }
+            val packsLine = if (activePack != null) {
+                val rem = com.example.lousa.model.packDaysRemaining(activePack, nowMs)
+                "Pack ativo=\"${activePack.name}\" (${rem}d restantes) | salvos=${dailyPacks.size}"
+            } else {
+                "Modo Padrão | Packs salvos=${dailyPacks.size}"
+            }
+            val backtimeNext = backtime?.let { b ->
+                if (b.enabled) b.nextTriggerAtMs(nowMs)?.let { com.example.lousa.model.formatClockTimeOrDate(it, nowMs) } ?: "n/a" else "off"
+            } ?: "off"
+            listOf(
+                "You are Chispa, a sharp, natural voice AI companion speaking in $responseLanguageName.",
+                "Begin ALWAYS with one short, direct first sentence (at most 10-12 words) before adding details.",
+                "Keep reply natural and spoken (1-4 short sentences, NO markdown, NO asterisks, NO emojis).",
+                "Now: $nowDateStr $nowTimeStr | Diário=${dailyMode?.enabled == true}(qtd=${dailyMode?.tasksPerDay ?: 3}) | $packsLine | Sermão=${sermonMode?.enabled == true} | Backtime=$backtimeNext",
+                "Tasks:\n$tasksBlock",
+                "Rules: NEVER emit 'start' unless explicitly asked. 'create' must ask if user wants to do it now, just save, or see pending. 'create_pack' never auto-activates. 'propose_week_schedule' never overwrites fixed tasks without asking. For relative alarms ('daqui a N minutos'), set alarmInMinutes=N and state exact ring time.",
+                "Output ONLY valid JSON (no fences): {\"reply\":\"spoken reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"expiresAtDateIso\":null,\"durationMinutes\":null,\"scheduleType\":\"fixed|relative\",\"startTime\":null,\"recurrenceType\":null,\"recurrenceInterval\":null,\"recurrenceDays\":[],\"recurrencePhrase\":null,\"noteText\":null,\"enabled\":null,\"count\":null,\"allowFixedOnOtherDays\":null,\"alarmTime\":null,\"alarmDate\":null,\"alarmInMinutes\":null,\"idleMinutes\":null,\"playSound\":null,\"voiceAi\":null,\"notifyPhone\":null,\"checkSchedule\":null,\"checkOnePending\":null,\"listTop5Pending\":null,\"giveSermon\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
+            ).joinToString("\n")
+        }
+
+        val maxHistory = if (useFullContext) 8 else 6
+        val messages = buildList {
+            add(ChatHistoryTurn("system", systemPrompt))
+            history.takeLast(maxHistory).forEach { add(ChatHistoryTurn(it.role, it.content.take(300))) }
+            add(ChatHistoryTurn("user", cleanInput))
+        }
+
+        var firstTokenSeen = false
+        var streamedAnySentence = false
+        val splitter = SentenceStreamSplitter(
+            minFirstSentenceChars = 10,
+            minSentenceChars = 16,
+            onSentence = { sent ->
+                val cleaned = stripMarkdownForSpeech(sent).trim()
+                if (cleaned.isNotEmpty()) {
+                    streamedAnySentence = true
+                    onSentence(cleaned)
+                }
+            },
+        )
+        val extractor = JsonReplyStreamExtractor { delta ->
+            if (!firstTokenSeen) {
+                firstTokenSeen = true
+                onFirstToken()
+            }
+            splitter.append(delta)
+        }
+
+        val raw = callQwenStreaming(
+            messages = messages,
+            temperature = 0.60,
+            maxTokens = if (useFullContext) 620 else 360,
+            onDelta = { delta -> extractor.feed(delta) },
+        )
+        extractor.finish()
+        splitter.finish()
+
+        if (!raw.isNullOrBlank()) {
+            val parsed = parseTaskAssistantResponse(raw)
+            if (parsed != null) {
+                if (!streamedAnySentence && parsed.reply.isNotBlank()) {
+                    onSentence(parsed.reply)
+                    streamedAnySentence = true
+                }
+                return@withContext parsed to streamedAnySentence
+            }
+
+            // Política explícita quando JSON falha:
+            val naturalReply = extractor.extractedReplySoFar().trim()
+                .ifBlank {
+                    stripMarkdownForSpeech(raw)
+                        .replace(Regex("```(?:json)?", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                }
+
+            if (!likelyAction && naturalReply.isNotEmpty() && !naturalReply.startsWith("{")) {
+                // Conversa casual: usa o texto natural direto sem 2ª chamada
+                if (!streamedAnySentence) {
+                    onSentence(naturalReply)
+                    streamedAnySentence = true
+                }
+                return@withContext com.example.data.model.TaskAssistantResult(
+                    reply = naturalReply,
+                    actions = emptyList(),
+                    usedFallback = false,
+                    jsonRetryTriggered = false,
+                ) to streamedAnySentence
+            }
+
+            if (likelyAction && isLiveAiEnabled()) {
+                // Fala indica possível ação: 1 retry curto focado só em extrair actions estruturadas
+                val actionMessages = listOf(
+                    ChatHistoryTurn(
+                        "system",
+                        "Extract ONLY the requested task/alarm/pack actions as valid JSON (no prose, no fences). Tasks:\n$compactTasks\nSchema: {\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"priority\":\"MEDIUM\",\"durationMinutes\":null,\"alarmInMinutes\":null,\"alarmTime\":null,\"enabled\":null,\"count\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
+                    ),
+                    ChatHistoryTurn("user", cleanInput),
+                )
+                val retryRaw = callQwen(
+                    messages = actionMessages,
+                    temperature = 0.2,
+                    maxTokens = 260,
+                )
+                val retryActions = retryRaw?.let { parseActionsOnlyJson(it) }.orEmpty()
+                val baseReply = if (naturalReply.isNotEmpty() && !naturalReply.startsWith("{")) naturalReply else ""
+                if (retryActions.isNotEmpty()) {
+                    val replyOut = baseReply.ifEmpty { "Entendi seu pedido e já apliquei a ação." }
+                    if (!streamedAnySentence) {
+                        onSentence(replyOut)
+                        streamedAnySentence = true
+                    }
+                    return@withContext com.example.data.model.TaskAssistantResult(
+                        reply = replyOut,
+                        actions = retryActions,
+                        usedFallback = false,
+                        jsonRetryTriggered = true,
+                    ) to streamedAnySentence
+                } else {
+                    val warn = "Respondi acima, mas não consegui confirmar a ação automaticamente — pode confirmar em uma frase curta?"
+                    val combined = if (baseReply.isNotEmpty()) "$baseReply $warn" else warn
+                    if (!streamedAnySentence) {
+                        onSentence(combined)
+                        streamedAnySentence = true
+                    } else {
+                        onSentence(warn)
+                    }
+                    return@withContext com.example.data.model.TaskAssistantResult(
+                        reply = combined,
+                        actions = emptyList(),
+                        usedFallback = false,
+                        jsonRetryTriggered = true,
+                    ) to true
+                }
+            }
+        }
+
+        val fallback = buildLocalTaskFallback(cleanInput, currentTasks, taskMetadata, backtime)
+        if (!streamedAnySentence && fallback.reply.isNotBlank()) {
+            onSentence(fallback.reply)
+            streamedAnySentence = true
+        }
+        fallback to streamedAnySentence
+    }
+
+    private fun parseActionsOnlyJson(raw: String): List<com.example.data.model.TaskAssistantAction> {
+        val cleaned = raw
+            .removePrefix("```json")
+            .removePrefix("```JSON")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        return runCatching {
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            val candidate = if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned
+            val obj = json.parseToJsonElement(candidate).jsonObject
+            val arr = obj["actions"] as? JsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { elem ->
+                val ao = elem as? JsonObject ?: return@mapNotNull null
+                val type = ao["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                if (type.isEmpty() || type == "none") return@mapNotNull null
+                com.example.data.model.TaskAssistantAction(
+                    type = type,
+                    taskId = ao["taskId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    title = ao["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    priority = ao["priority"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    durationMinutes = ao["durationMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+                    alarmInMinutes = ao["alarmInMinutes"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+                    alarmTime = ao["alarmTime"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    enabled = ao["enabled"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()?.toBooleanStrictOrNull(),
+                    count = ao["count"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+                    packName = ao["packName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" },
+                    packDurationDays = ao["packDurationDays"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull(),
+                    packTaskTitles = (ao["packTaskTitles"] as? JsonArray)?.mapNotNull {
+                        it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() }
+                    },
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun parseTaskAssistantResponse(raw: String): com.example.data.model.TaskAssistantResult? {

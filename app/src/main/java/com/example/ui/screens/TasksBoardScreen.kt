@@ -73,6 +73,9 @@ import com.example.data.model.LousaBoardPayload
 import com.example.data.model.OverlayPanelMode
 import com.example.data.model.TaskVoiceStatus
 import com.example.data.model.TtsVoiceMode
+import com.example.data.model.UserPreferences
+import com.example.data.model.VoiceTurnMetrics
+import com.example.data.model.VoiceTurnRoute
 import com.example.data.remote.KokoroTtsClient
 import com.example.data.speech.VoiceSpeechEngine
 import com.example.overlay.TasksOverlayService
@@ -115,6 +118,8 @@ fun TasksBoardScreen(
     val isSyncing by app.tasksRepository.isSyncing.collectAsStateWithLifecycle()
     val syncStatus by app.tasksRepository.syncStatus.collectAsStateWithLifecycle()
     val overlayRunning by TasksOverlayService.isRunning.collectAsStateWithLifecycle()
+    val lastVoiceMetrics by app.tasksRepository.lastVoiceMetrics.collectAsStateWithLifecycle()
+    val prefsState by app.preferencesStore.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
 
     var selectedMode by remember { mutableStateOf(OverlayPanelMode.TASKS) }
     var isLousaFullscreen by remember { mutableStateOf(false) }
@@ -138,6 +143,7 @@ fun TasksBoardScreen(
 
     fun stopInScreenVoice() {
         continuousActive = false
+        inScreenTts.stopKeepAlive()
         inScreenSpeech.stopListening()
         inScreenTts.stopAll()
         app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
@@ -156,21 +162,29 @@ fun TasksBoardScreen(
                 return@launch
             }
             val prefs = app.preferencesStore.current()
+            val profile = prefs.voiceSilenceProfile
             val langTag = when (prefs.effectiveExplanationLanguageCode().lowercase()) {
                 "pt", "pt-br" -> "pt-BR"
                 "en", "en-us" -> "en-US"
                 "en-gb" -> "en-GB"
                 else -> prefs.effectiveExplanationLanguageCode().ifBlank { "pt-BR" }
             }
-            fun processCapturedUtterance(finalText: String) {
+            fun processCapturedUtterance(
+                finalText: String,
+                sttFinalizeMs: Long? = null,
+                turnStartMs: Long = System.currentTimeMillis(),
+            ) {
                 inScreenSpeech.stopListening()
+                inScreenSpeech.releaseMediaMuteNow()
                 lastUserText = finalText
                 voiceStatus = TaskVoiceStatus.THINKING
+                voiceError = null
                 scope.launch {
-                    val reply = runCatching { app.tasksRepository.processAssistantInput(finalText) }
-                        .getOrElse { "Desculpe, houve um erro ao processar sua fala." }
-                    lastReply = reply
                     if (!continuousActive) {
+                        voiceStatus = TaskVoiceStatus.IDLE
+                        return@launch
+                    }
+                    if (TasksOverlayService.isRunning.value) {
                         voiceStatus = TaskVoiceStatus.IDLE
                         return@launch
                     }
@@ -178,81 +192,143 @@ fun TasksBoardScreen(
                         KokoroHelpers.recommendedKokoroVoice(prefs.effectiveExplanationLanguageCode())
                             ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
                     }
-                    if (TasksOverlayService.isRunning.value) {
-                        voiceStatus = TaskVoiceStatus.IDLE
-                        return@launch
-                    }
-                    inScreenSpeech.stopListening()
-                    inScreenSpeech.releaseMediaMuteNow()
+
+                    var firstSentenceEnqueuedMs: Long? = null
+                    var firstAudioStartedMs: Long? = null
+                    var capturedRoute: VoiceTurnRoute = VoiceTurnRoute.AI_STREAM
+                    var capturedTtft: Long? = null
+                    var capturedRetry = false
+                    var stopAfterTurn = false
+
                     app.tasksRepository.alarmEngine.claimSpeaker(SpeakerOwner.MAIN_SCREEN)
-                    voiceStatus = TaskVoiceStatus.SPEAKING
-                    inScreenTts.speak(
+                    val session = inScreenTts.openProgressiveSession(
                         scope = scope,
-                        text = reply,
                         languageCode = langTag,
                         voiceMode = prefs.ttsVoiceMode,
                         kokoroVoiceId = voiceId,
-                        onFinished = {
-                            app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
-                            voiceStatus = TaskVoiceStatus.IDLE
-                            scope.launch {
-                                delay(550L)
-                                if (continuousActive) startInScreenListen()
-                            }
-                        },
-                        onError = { errMsg ->
-                            Log.w("TasksBoardScreen", "Kokoro TTS error in voice loop: $errMsg")
-                            voiceError = "Kokoro falhou — usando voz do sistema. ($errMsg)"
-                            if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && continuousActive) {
-                                inScreenTts.speak(
-                                    scope = scope,
-                                    text = reply,
-                                    languageCode = langTag,
-                                    voiceMode = TtsVoiceMode.SYSTEM,
-                                    kokoroVoiceId = null,
-                                    onFinished = {
-                                        voiceStatus = TaskVoiceStatus.IDLE
-                                        scope.launch {
-                                            delay(550L)
-                                            if (continuousActive) startInScreenListen()
-                                        }
-                                    },
-                                    onError = { sysErr ->
-                                        Log.e("TasksBoardScreen", "System TTS fallback error: $sysErr")
-                                        voiceError = sysErr
-                                        voiceStatus = TaskVoiceStatus.IDLE
-                                        scope.launch {
-                                            delay(650L)
-                                            if (continuousActive) startInScreenListen()
-                                        }
-                                    },
+                        onStarted = {
+                            val now = System.currentTimeMillis()
+                            if (firstAudioStartedMs == null) {
+                                firstAudioStartedMs = now
+                                val ttsMs = firstSentenceEnqueuedMs?.let { (now - it).coerceAtLeast(0L) }
+                                val totalMs = (now - turnStartMs).coerceAtLeast(0L) + (sttFinalizeMs ?: 0L)
+                                app.tasksRepository.updateLastVoiceMetrics(
+                                    VoiceTurnMetrics(
+                                        route = capturedRoute,
+                                        sttFinalizeMs = sttFinalizeMs,
+                                        aiFirstTokenMs = capturedTtft,
+                                        kokoroFirstAudioMs = ttsMs,
+                                        totalLatencyMs = totalMs,
+                                        segmentCount = 1,
+                                        jsonRetryTriggered = capturedRetry,
+                                    ),
                                 )
+                            }
+                            voiceStatus = TaskVoiceStatus.SPEAKING
+                        },
+                        onFinished = { segCount ->
+                            val now = System.currentTimeMillis()
+                            val ttsMs = if (firstAudioStartedMs != null && firstSentenceEnqueuedMs != null) {
+                                (firstAudioStartedMs!! - firstSentenceEnqueuedMs!!).coerceAtLeast(0L)
+                            } else {
+                                null
+                            }
+                            val totalMs = ((firstAudioStartedMs ?: now) - turnStartMs).coerceAtLeast(0L) + (sttFinalizeMs ?: 0L)
+                            app.tasksRepository.updateLastVoiceMetrics(
+                                VoiceTurnMetrics(
+                                    route = capturedRoute,
+                                    sttFinalizeMs = sttFinalizeMs,
+                                    aiFirstTokenMs = capturedTtft,
+                                    kokoroFirstAudioMs = ttsMs,
+                                    totalLatencyMs = totalMs,
+                                    segmentCount = segCount,
+                                    jsonRetryTriggered = capturedRetry,
+                                ),
+                            )
+                            app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
+                            if (stopAfterTurn) {
+                                stopInScreenVoice()
                             } else {
                                 voiceStatus = TaskVoiceStatus.IDLE
                                 scope.launch {
-                                    delay(650L)
+                                    delay(380L)
+                                    if (continuousActive) startInScreenListen()
+                                }
+                            }
+                        },
+                        onError = { errMsg ->
+                            // Sempre aguarda/preserva Kokoro na conversa contínua (não troca automaticamente para voz do sistema)
+                            Log.w("TasksBoardScreen", "Kokoro TTS error in voice loop: $errMsg")
+                            voiceError = errMsg
+                            app.tasksRepository.alarmEngine.releaseSpeaker(SpeakerOwner.MAIN_SCREEN)
+                            if (stopAfterTurn) {
+                                stopInScreenVoice()
+                            } else {
+                                voiceStatus = TaskVoiceStatus.IDLE
+                                scope.launch {
+                                    delay(900L)
                                     if (continuousActive) startInScreenListen()
                                 }
                             }
                         },
                     )
+
+                    val turnResult = runCatching {
+                        app.tasksRepository.processVoiceTurnStreaming(
+                            userText = finalText,
+                            onFirstToken = {},
+                            onSentence = { sentence ->
+                                if (firstSentenceEnqueuedMs == null) {
+                                    firstSentenceEnqueuedMs = System.currentTimeMillis()
+                                }
+                                session.enqueueSegment(sentence)
+                            },
+                        )
+                    }.getOrElse {
+                        val fallback = "Desculpe, houve um erro ao processar sua fala."
+                        if (firstSentenceEnqueuedMs == null) firstSentenceEnqueuedMs = System.currentTimeMillis()
+                        session.enqueueSegment(fallback)
+                        com.example.data.repository.TasksRepository.VoiceTurnResult(
+                            reply = fallback,
+                            route = VoiceTurnRoute.LOCAL_FAST_PATH,
+                            aiFirstTokenMs = null,
+                        )
+                    }
+
+                    capturedRoute = turnResult.route
+                    capturedTtft = turnResult.aiFirstTokenMs
+                    capturedRetry = turnResult.jsonRetryTriggered
+                    stopAfterTurn = turnResult.stopContinuousVoice
+                    lastReply = turnResult.reply
+
+                    if (!continuousActive) {
+                        session.cancel()
+                        voiceStatus = TaskVoiceStatus.IDLE
+                        return@launch
+                    }
+
+                    session.markInputComplete()
                 }
             }
             inScreenSpeech.startListening(
                 bcp47 = langTag,
                 autoSubmitOnSilence = true,
-                silenceMs = 2800L,
-                patientUtteranceMode = true,
+                silenceMs = profile.silenceMs,
+                patientUtteranceMode = profile.patientMode,
+                silenceProfile = profile,
                 muteCueSounds = prefs.muteVoiceCueSounds,
                 onPartial = { p -> partialTranscript = p },
                 onFinal = { finalText ->
+                    val sttEndMs = System.currentTimeMillis()
+                    val lastActivity = inScreenSpeech.lastSpeechActivityTimestampMs()
+                    val sttMs = if (lastActivity > 0L) (sttEndMs - lastActivity).coerceAtLeast(0L) else null
                     partialTranscript = ""
                     if (finalText.isNotBlank() && continuousActive) {
-                        processCapturedUtterance(finalText)
+                        processCapturedUtterance(finalText, sttFinalizeMs = sttMs, turnStartMs = sttEndMs)
                     } else if (continuousActive) {
                         voiceStatus = TaskVoiceStatus.IDLE
                         scope.launch {
-                            delay(550L)
+                            delay(450L)
                             if (continuousActive) startInScreenListen()
                         }
                     }
@@ -265,7 +341,7 @@ fun TasksBoardScreen(
                     } else if (continuousActive) {
                         voiceStatus = TaskVoiceStatus.IDLE
                         scope.launch {
-                            delay(1000L)
+                            delay(900L)
                             if (continuousActive) startInScreenListen()
                         }
                     }
@@ -276,13 +352,16 @@ fun TasksBoardScreen(
                         voiceStatus != TaskVoiceStatus.SPEAKING
                     ) {
                         val buffered = partialTranscript.trim()
+                        val sttEndMs = System.currentTimeMillis()
+                        val lastActivity = inScreenSpeech.lastSpeechActivityTimestampMs()
+                        val sttMs = if (lastActivity > 0L) (sttEndMs - lastActivity).coerceAtLeast(0L) else null
                         partialTranscript = ""
                         if (hadPartial && buffered.isNotBlank()) {
-                            processCapturedUtterance(buffered)
+                            processCapturedUtterance(buffered, sttFinalizeMs = sttMs, turnStartMs = sttEndMs)
                         } else {
                             voiceStatus = TaskVoiceStatus.IDLE
                             scope.launch {
-                                delay(550L)
+                                delay(450L)
                                 if (continuousActive) startInScreenListen()
                             }
                         }
@@ -703,6 +782,12 @@ fun TasksBoardScreen(
                                 } else {
                                     voiceError = null
                                     continuousActive = true
+                                    scope.launch {
+                                        val prefs = app.preferencesStore.current()
+                                        if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
+                                            inScreenTts.startKeepAlive(scope)
+                                        }
+                                    }
                                     startInScreenListen()
                                 }
                             },
@@ -720,6 +805,11 @@ fun TasksBoardScreen(
                             },
                             onSubmitNow = {
                                 inScreenSpeech.submitPatientUtteranceNow()
+                            },
+                            latencyDebugText = if (prefsState.showVoiceLatencyDebug) {
+                                lastVoiceMetrics?.toCompactBadge()
+                            } else {
+                                null
                             },
                         )
                         OverlayPanelMode.CHAT -> TaskChatPanel(

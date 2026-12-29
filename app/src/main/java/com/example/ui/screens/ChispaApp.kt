@@ -407,6 +407,8 @@ fun ChispaApp(
                         onSetRoastIntensity = viewModel::setRoastIntensity,
                         onSetAutoSpeak = viewModel::setAutoSpeak,
                         onSetMuteVoiceCueSounds = viewModel::setMuteVoiceCueSounds,
+                        onSetVoiceSilenceProfile = viewModel::setVoiceSilenceProfile,
+                        onSetShowVoiceLatencyDebug = viewModel::setShowVoiceLatencyDebug,
                         onSetVoiceMode = viewModel::setTtsVoiceMode,
                         onSetKokoroVoiceId = viewModel::setKokoroVoiceId,
                         onSetTutorKokoroVoiceId = viewModel::setTutorKokoroVoiceId,

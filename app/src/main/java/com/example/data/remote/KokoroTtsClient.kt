@@ -21,7 +21,9 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -64,6 +66,14 @@ class KokoroTtsClient(
     private val activeCalls: MutableSet<Call> = Collections.synchronizedSet(mutableSetOf())
     @Volatile
     private var activeJob: Job? = null
+    @Volatile
+    private var keepAliveJob: Job? = null
+    private val warmupClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
     private var mediaPlayer: MediaPlayer? = null
     private var tempAudioFile: File? = null
     private val audioManager: AudioManager? =
@@ -162,6 +172,286 @@ class KokoroTtsClient(
                 throw IllegalStateException("Kokoro returned an empty or invalid voice catalog")
             }
             voices
+        }
+    }
+
+    /**
+     * Ping leve no catálogo de vozes para acordar o servidor Hugging Face
+     * e reutilizar a conexão TLS/HTTP no pool antes da primeira fala.
+     */
+    suspend fun warmupPing() = withContext(Dispatchers.IO) {
+        if (activeJob?.isActive == true) return@withContext
+        runCatching {
+            val reqBuilder = Request.Builder().url(voicesEndpoint()).get()
+            val apiKey = BuildConfig.KOKORO_TTS_API_KEY.trim()
+            if (apiKey.isNotEmpty() && !apiKey.uppercase().contains("DEFAULT_VALUE")) {
+                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+            }
+            warmupClient.newCall(reqBuilder.build()).execute().use { resp ->
+                resp.body?.close()
+            }
+        }
+    }
+
+    /**
+     * Mantém o servidor Kokoro aquecido enquanto o modo voz contínuo/overlay
+     * estiver ativo. Pula ciclos se já houver síntese/reprodução em andamento.
+     */
+    fun startKeepAlive(scope: CoroutineScope, intervalMs: Long = DEFAULT_KEEP_ALIVE_MS) {
+        keepAliveJob?.cancel()
+        keepAliveJob = scope.launch(Dispatchers.IO) {
+            warmupPing()
+            while (isActive) {
+                delay(intervalMs)
+                if (!isActive) break
+                if (activeJob?.isActive != true) {
+                    warmupPing()
+                }
+            }
+        }
+    }
+
+    fun stopKeepAlive() {
+        keepAliveJob?.cancel()
+        keepAliveJob = null
+    }
+
+    /**
+     * Sessão de fala progressiva produtor-consumidor: permite enviar frases à medida
+     * que o streaming da IA fecha cada sentença, pré-carregando a próxima frase em
+     * paralelo enquanto a atual toca. Sempre aguarda a síntese Kokoro completa.
+     */
+    class ProgressiveSpeechSession internal constructor(
+        private val channel: Channel<String>,
+        private val onCancel: () -> Unit,
+    ) {
+        @Volatile
+        private var closed = false
+        private val _enqueuedCount = AtomicInteger(0)
+
+        fun enqueuedCount(): Int = _enqueuedCount.get()
+
+        fun enqueueSegment(rawText: String) {
+            if (closed) return
+            val trimmed = rawText.trim()
+            if (trimmed.isEmpty()) return
+            if (channel.trySend(trimmed).isSuccess) {
+                _enqueuedCount.incrementAndGet()
+            }
+        }
+
+        fun markInputComplete() {
+            if (closed) return
+            closed = true
+            channel.close()
+        }
+
+        fun cancel() {
+            if (!closed) {
+                closed = true
+                channel.close()
+            }
+            onCancel()
+        }
+    }
+
+    fun openProgressiveSession(
+        scope: CoroutineScope,
+        languageCode: String,
+        voiceMode: TtsVoiceMode,
+        kokoroVoiceId: String?,
+        onStarted: () -> Unit = {},
+        onSegmentStarted: (Int) -> Unit = {},
+        onFinished: (segmentCount: Int) -> Unit = {},
+        onError: (String) -> Unit = {},
+    ): ProgressiveSpeechSession {
+        stopAll()
+        val myToken = requestToken.get()
+        val channel = Channel<String>(capacity = Channel.UNLIMITED)
+        val session = ProgressiveSpeechSession(
+            channel = channel,
+            onCancel = {
+                if (myToken == requestToken.get()) {
+                    stopAll()
+                }
+            },
+        )
+
+        if (voiceMode == TtsVoiceMode.SYSTEM) {
+            activeJob = scope.launch(Dispatchers.IO) {
+                val collected = mutableListOf<String>()
+                for (seg in channel) {
+                    if (myToken != requestToken.get()) return@launch
+                    val cleaned = sanitizeForSpeech(seg)
+                    if (cleaned.isNotEmpty()) collected.add(cleaned)
+                }
+                if (myToken != requestToken.get()) return@launch
+                if (collected.isEmpty()) {
+                    mainHandler.post { if (myToken == requestToken.get()) onFinished(0) }
+                    return@launch
+                }
+                speakSegmentsWithSystemTts(
+                    segments = collected,
+                    segmentLanguages = collected.map { languageCode },
+                    myToken = myToken,
+                    loopSingleSegment = false,
+                    onStarted = onStarted,
+                    onSegmentStarted = onSegmentStarted,
+                    onFinished = { onFinished(collected.size) },
+                    onError = onError,
+                )
+            }
+            return session
+        }
+
+        val resolvedVoice = kokoroVoiceId?.trim().orEmpty()
+        if (resolvedVoice.isEmpty()) {
+            channel.close()
+            mainHandler.post {
+                onError("Nenhuma voz Kokoro configurada para este idioma.")
+            }
+            return session
+        }
+
+        activeJob = scope.launch(Dispatchers.IO) {
+            var currentDeferred: Deferred<Result<ByteArray>>? = null
+            var nextDeferred: Deferred<Result<ByteArray>>? = null
+            var playedCount = 0
+            var startedNotified = false
+            try {
+                // Recebe a primeira frase assim que a IA fecha ela
+                var currentText: String? = null
+                while (currentText == null) {
+                    val received = channel.receiveCatching().getOrNull() ?: break
+                    val cleaned = sanitizeForSpeech(received)
+                    if (cleaned.isNotEmpty()) currentText = cleaned
+                }
+                if (currentText == null || myToken != requestToken.get()) {
+                    if (myToken == requestToken.get()) {
+                        mainHandler.post { if (myToken == requestToken.get()) onFinished(0) }
+                    }
+                    return@launch
+                }
+
+                currentDeferred = async {
+                    try {
+                        Result.success(fetchKokoroAudioBytes(currentText, resolvedVoice))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+
+                while (currentDeferred != null && myToken == requestToken.get()) {
+                    // Enquanto aguardamos a frase atual, se a próxima já estiver pronta no canal, já começa a baixar
+                    if (nextDeferred == null) {
+                        val peeked = peekCleanSegment(channel)
+                        if (peeked != null) {
+                            nextDeferred = async {
+                                try {
+                                    Result.success(fetchKokoroAudioBytes(peeked, resolvedVoice))
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+                            }
+                        }
+                    }
+
+                    val bytes = currentDeferred.await().getOrThrow()
+                    currentDeferred = null
+                    if (myToken != requestToken.get()) return@launch
+
+                    // Antes de iniciar reprodução da frase atual, verifica mais uma vez se a próxima chegou para pré-carregar
+                    if (nextDeferred == null) {
+                        val peeked = peekCleanSegment(channel)
+                        if (peeked != null) {
+                            nextDeferred = async {
+                                try {
+                                    Result.success(fetchKokoroAudioBytes(peeked, resolvedVoice))
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+                            }
+                        }
+                    }
+
+                    val segIndex = playedCount
+                    val ok = playMp3AndAwait(bytes, myToken) {
+                        if (!startedNotified) {
+                            startedNotified = true
+                            onStarted()
+                        }
+                        onSegmentStarted(segIndex)
+                    }
+                    if (!ok || myToken != requestToken.get()) {
+                        nextDeferred?.cancel()
+                        return@launch
+                    }
+                    playedCount++
+
+                    if (nextDeferred != null) {
+                        currentDeferred = nextDeferred
+                        nextDeferred = null
+                    } else {
+                        var nextText: String? = null
+                        while (nextText == null) {
+                            val received = channel.receiveCatching().getOrNull() ?: break
+                            val cleaned = sanitizeForSpeech(received)
+                            if (cleaned.isNotEmpty()) nextText = cleaned
+                        }
+                        if (nextText != null && myToken == requestToken.get()) {
+                            currentDeferred = async {
+                                try {
+                                    Result.success(fetchKokoroAudioBytes(nextText, resolvedVoice))
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (myToken == requestToken.get()) {
+                    val countFinal = playedCount
+                    mainHandler.post {
+                        if (myToken == requestToken.get()) onFinished(countFinal)
+                    }
+                }
+            } catch (_: CancellationException) {
+                currentDeferred?.cancel()
+                nextDeferred?.cancel()
+            } catch (e: Exception) {
+                currentDeferred?.cancel()
+                nextDeferred?.cancel()
+                Log.e(TAG, "Kokoro progressive playback error: ${e.message}", e)
+                if (myToken == requestToken.get()) {
+                    mainHandler.post {
+                        if (myToken == requestToken.get()) {
+                            onError(e.message ?: "Kokoro-FastAPI indisponível.")
+                        }
+                    }
+                }
+            } finally {
+                channel.close()
+            }
+        }
+
+        return session
+    }
+
+    private fun peekCleanSegment(channel: Channel<String>): String? {
+        while (true) {
+            val result = channel.tryReceive()
+            if (!result.isSuccess) return null
+            val cleaned = sanitizeForSpeech(result.getOrNull().orEmpty())
+            if (cleaned.isNotEmpty()) return cleaned
         }
     }
 
@@ -671,6 +961,7 @@ class KokoroTtsClient(
     }
 
     fun shutdown() {
+        stopKeepAlive()
         stopAll()
         mainHandler.post {
             runCatching { systemTts?.setOnUtteranceProgressListener(null) }
@@ -701,5 +992,6 @@ class KokoroTtsClient(
 
     companion object {
         private const val TAG = "KokoroTts"
+        const val DEFAULT_KEEP_ALIVE_MS = 210_000L // 3,5 min — evita hibernação do Hugging Face Space
     }
 }

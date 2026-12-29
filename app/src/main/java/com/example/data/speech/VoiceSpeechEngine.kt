@@ -13,6 +13,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import com.example.data.model.VoiceSilenceProfile
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -71,7 +72,14 @@ class VoiceSpeechEngine(private val context: Context) {
         SpeechRecognizer.isRecognitionAvailable(context)
     }.getOrDefault(false)
 
-    fun createRecognitionIntent(bcp47: String, patientUtteranceMode: Boolean = false): Intent =
+    fun lastSpeechActivityTimestampMs(): Long =
+        maxOf(lastPartialMs, lastSegmentResultMs, lastRecognizedTextMs, lastVoiceEnergyMs)
+
+    fun createRecognitionIntent(
+        bcp47: String,
+        patientUtteranceMode: Boolean = false,
+        silenceProfile: VoiceSilenceProfile? = null,
+    ): Intent =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
@@ -80,16 +88,33 @@ class VoiceSpeechEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            if (patientUtteranceMode) {
-                // Generous endpointing so natural breaths and slower speakers are never cut off mid-sentence.
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
-            } else {
-                // Keep endpointing crisp yet tolerant of natural micro-pauses.
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1700L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 700L)
+            when {
+                silenceProfile != null -> {
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        silenceProfile.completeSilenceExtraMs,
+                    )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        silenceProfile.possiblyCompleteExtraMs,
+                    )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                        silenceProfile.minLengthExtraMs,
+                    )
+                }
+                patientUtteranceMode -> {
+                    // Generous endpointing so natural breaths and slower speakers are never cut off mid-sentence.
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2000L)
+                }
+                else -> {
+                    // Keep endpointing crisp yet tolerant of natural micro-pauses.
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1700L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 700L)
+                }
             }
         }
 
@@ -99,6 +124,7 @@ class VoiceSpeechEngine(private val context: Context) {
         autoSubmitOnSilence: Boolean,
         silenceMs: Long = 1650L,
         patientUtteranceMode: Boolean = false,
+        silenceProfile: VoiceSilenceProfile? = null,
         muteCueSounds: Boolean = true,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
@@ -138,22 +164,30 @@ class VoiceSpeechEngine(private val context: Context) {
             lastPartialMs = 0L
             lastVoiceEnergyMs = 0L
             lastRmsDispatchMs = 0L
-            smoothedPauseMs = if (patientUtteranceMode) 750.0 else 420.0
-            partialUpdateCount = 0
-            adaptiveSilenceMsActive = if (patientUtteranceMode) {
-                silenceMs.coerceIn(2200L, 4800L)
-            } else {
-                silenceMs.coerceIn(750L, 1650L)
+            val effectivePatient = silenceProfile?.patientMode ?: patientUtteranceMode
+            val effectiveSilenceMs = silenceProfile?.silenceMs ?: silenceMs
+            smoothedPauseMs = when (silenceProfile) {
+                VoiceSilenceProfile.FAST -> 320.0
+                VoiceSilenceProfile.BALANCED -> 420.0
+                VoiceSilenceProfile.PATIENT -> 750.0
+                null -> if (effectivePatient) 750.0 else 420.0
             }
-            activePatientOnFinal = if (patientUtteranceMode) onFinal else null
-            activePatientOnEnd = if (patientUtteranceMode) onEnd else null
+            partialUpdateCount = 0
+            adaptiveSilenceMsActive = if (effectivePatient) {
+                effectiveSilenceMs.coerceIn(2200L, 4800L)
+            } else {
+                effectiveSilenceMs.coerceIn(750L, 1650L)
+            }
+            activePatientOnFinal = if (effectivePatient) onFinal else null
+            activePatientOnEnd = if (effectivePatient) onEnd else null
 
             launchRecognitionSegment(
                 myToken = myToken,
                 bcp47 = bcp47,
                 autoSubmitOnSilence = autoSubmitOnSilence,
-                silenceMs = silenceMs,
-                patientUtteranceMode = patientUtteranceMode,
+                silenceMs = effectiveSilenceMs,
+                patientUtteranceMode = effectivePatient,
+                silenceProfile = silenceProfile,
                 isInitialSegment = true,
                 onPartial = onPartial,
                 onFinal = onFinal,
@@ -179,6 +213,7 @@ class VoiceSpeechEngine(private val context: Context) {
         autoSubmitOnSilence: Boolean,
         silenceMs: Long,
         patientUtteranceMode: Boolean,
+        silenceProfile: VoiceSilenceProfile? = null,
         isInitialSegment: Boolean,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
@@ -232,6 +267,7 @@ class VoiceSpeechEngine(private val context: Context) {
                     autoSubmitOnSilence = autoSubmitOnSilence,
                     silenceMs = silenceMs,
                     patientUtteranceMode = true,
+                    silenceProfile = silenceProfile,
                     isInitialSegment = false,
                     onPartial = onPartial,
                     onFinal = onFinal,
@@ -492,7 +528,7 @@ class VoiceSpeechEngine(private val context: Context) {
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
-        val intent = createRecognitionIntent(bcp47, patientUtteranceMode)
+        val intent = createRecognitionIntent(bcp47, patientUtteranceMode, silenceProfile)
         if (activeMuteCueSounds) {
             muteCueStreamsForStart()
         }

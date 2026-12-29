@@ -11,6 +11,8 @@ import com.example.data.model.LousaStroke
 import com.example.data.model.TaskAssistantAction
 import com.example.data.model.TaskChatMessage
 import com.example.data.model.TaskPriority
+import com.example.data.model.VoiceTurnMetrics
+import com.example.data.model.VoiceTurnRoute
 import com.example.data.model.getNativeLanguageName
 import com.example.data.remote.ChatHistoryTurn
 import com.example.data.remote.ChispaApiClient
@@ -833,6 +835,13 @@ class TasksRepository(
     private val _isAssistantBusy = MutableStateFlow(false)
     val isAssistantBusy: StateFlow<Boolean> = _isAssistantBusy.asStateFlow()
 
+    private val _lastVoiceMetrics = MutableStateFlow<VoiceTurnMetrics?>(null)
+    val lastVoiceMetrics: StateFlow<VoiceTurnMetrics?> = _lastVoiceMetrics.asStateFlow()
+
+    fun updateLastVoiceMetrics(metrics: VoiceTurnMetrics) {
+        _lastVoiceMetrics.value = metrics
+    }
+
     private val stickyPalette = listOf(
         0xFFFFF3C4L, // warm yellow
         0xFFFFE0CCL, // chispa soft peach
@@ -1137,6 +1146,230 @@ class TasksRepository(
             )
             _chatMessages.update { it + assistantMsg }
             return finalReply
+        } finally {
+            _isAssistantBusy.value = false
+        }
+    }
+
+    data class VoiceTurnResult(
+        val reply: String,
+        val route: VoiceTurnRoute,
+        val aiFirstTokenMs: Long?,
+        val jsonRetryTriggered: Boolean = false,
+        val stopContinuousVoice: Boolean = false,
+    )
+
+    /**
+     * Pipeline de voz de baixa latência:
+     * 1. Interceptos ativos (proposta semanal, alarme inteligente, Modo Check, Backtime, duração).
+     * 2. Roteador local conservador (apenas comandos inequívocos com tarefa única exata).
+     * 3. Streaming SSE com contexto enxuto e emissão frase a frase via [onSentence].
+     */
+    suspend fun processVoiceTurnStreaming(
+        userText: String,
+        onFirstToken: () -> Unit = {},
+        onSentence: (String) -> Unit = {},
+    ): VoiceTurnResult {
+        val clean = userText.trim()
+        if (clean.isEmpty()) {
+            return VoiceTurnResult("", VoiceTurnRoute.LOCAL_FAST_PATH, null)
+        }
+
+        // Interceptos prioritários já existentes (todos rápidos / locais quando aplicável)
+        if (_pendingWeekProposal.value != null ||
+            alarmEngine.hasActiveSmartAlarm() ||
+            alarmEngine.activeCheckSession.value != null ||
+            alarmEngine.hasAwaitingBacktimeAnswer() ||
+            alarmEngine.durationFollowUp.value != null
+        ) {
+            val reply = processAssistantInput(clean)
+            if (reply.isNotBlank()) onSentence(reply)
+            return VoiceTurnResult(reply, VoiceTurnRoute.LOCAL_FAST_PATH, null)
+        }
+
+        val tasks = taskDao.getActive()
+        val localCmd = LocalVoiceCommandRouter.tryMatch(clean, tasks)
+        if (localCmd != null) {
+            _isAssistantBusy.value = true
+            return try {
+                _chatMessages.update { it + TaskChatMessage(UUID.randomUUID().toString(), "user", clean) }
+                val alarmConfirmations = mutableListOf<ScheduledAlarmConfirmation>()
+                val (reply, summary, shouldStopVoice) = when (localCmd) {
+                    LocalVoiceCommand.StopVoice -> Triple(
+                        "Tudo bem, pausei a escuta de voz.",
+                        "Voz encerrada",
+                        true,
+                    )
+                    LocalVoiceCommand.StopAlarm -> {
+                        alarmEngine.stopNotificationOnly()
+                        alarmEngine.dismissSmartAlarm()
+                        Triple("Alarme dispensado.", "Alarme parado", false)
+                    }
+                    LocalVoiceCommand.CountPending -> {
+                        val pendingCount = tasks.count { !it.isDeleted && !it.isCompleted }
+                        val msg = when (pendingCount) {
+                            0 -> "Você não tem nenhuma tarefa pendente agora."
+                            1 -> "Você tem uma tarefa pendente agora."
+                            else -> "Você tem $pendingCount tarefas pendentes agora."
+                        }
+                        Triple(msg, "Consulta local", false)
+                    }
+                    is LocalVoiceCommand.StartTask -> {
+                        val (sum, _) = executeAction(
+                            TaskAssistantAction(type = "start", taskId = localCmd.task.id, title = localCmd.task.title),
+                            alarmConfirmations,
+                        )
+                        Triple("Iniciando ${localCmd.task.title}.", sum ?: "Iniciada", false)
+                    }
+                    is LocalVoiceCommand.PauseTask -> {
+                        val (sum, _) = executeAction(
+                            TaskAssistantAction(type = "stop", taskId = localCmd.task.id, title = localCmd.task.title),
+                            alarmConfirmations,
+                        )
+                        Triple("Pausei ${localCmd.task.title}.", sum ?: "Pausada", false)
+                    }
+                    is LocalVoiceCommand.CompleteTask -> {
+                        val (sum, _) = executeAction(
+                            TaskAssistantAction(type = "complete", taskId = localCmd.task.id, title = localCmd.task.title),
+                            alarmConfirmations,
+                        )
+                        Triple("Marquei ${localCmd.task.title} como concluída.", sum ?: "Concluída", false)
+                    }
+                    is LocalVoiceCommand.UncompleteTask -> {
+                        val (sum, _) = executeAction(
+                            TaskAssistantAction(type = "uncomplete", taskId = localCmd.task.id, title = localCmd.task.title),
+                            alarmConfirmations,
+                        )
+                        Triple("Reabri ${localCmd.task.title} como pendente.", sum ?: "Reaberta", false)
+                    }
+                }
+                _chatMessages.update {
+                    it + TaskChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        role = "assistant",
+                        content = reply,
+                        actionSummary = summary,
+                    )
+                }
+                onSentence(reply)
+                VoiceTurnResult(
+                    reply = reply,
+                    route = VoiceTurnRoute.LOCAL_FAST_PATH,
+                    aiFirstTokenMs = null,
+                    stopContinuousVoice = shouldStopVoice,
+                )
+            } finally {
+                _isAssistantBusy.value = false
+            }
+        }
+
+        // Caminho de streaming SSE com contexto enxuto sob demanda
+        _isAssistantBusy.value = true
+        val startMs = System.currentTimeMillis()
+        var firstTokenMs: Long? = null
+        return try {
+            val userMsg = TaskChatMessage(
+                id = UUID.randomUUID().toString(),
+                role = "user",
+                content = clean,
+            )
+            _chatMessages.update { it + userMsg }
+
+            val history = _chatMessages.value
+                .dropLast(1)
+                .takeLast(8)
+                .map { ChatHistoryTurn(it.role, it.content) }
+            val prefs = preferencesStore.current()
+            val langName = getNativeLanguageName(prefs.effectiveExplanationLanguageCode())
+            val lousaSnap = furnitureLousa.state.value
+
+            val (result, emittedAny) = apiClient.requestTaskBoardAssistantStreaming(
+                userText = clean,
+                currentTasks = tasks,
+                history = history,
+                responseLanguageName = langName,
+                taskMetadata = furnitureLousa.allMetadataByTaskId(),
+                dailyMode = lousaSnap.dailyMode,
+                sermonMode = lousaSnap.sermonMode,
+                backtime = lousaSnap.backtime,
+                dailyPacks = lousaSnap.dailyPacks,
+                activeDailyPackId = lousaSnap.activeDailyPackId,
+                onFirstToken = {
+                    if (firstTokenMs == null) {
+                        firstTokenMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                        onFirstToken()
+                    }
+                },
+                onSentence = onSentence,
+            )
+
+            val summaries = mutableListOf<String>()
+            val alarmConfirmations = mutableListOf<ScheduledAlarmConfirmation>()
+            var finalReply = result.reply
+            var createdAnyTask = false
+            for (action in result.actions) {
+                if (action.type == "create") createdAnyTask = true
+                val (summary, overrideReply) = executeAction(action, alarmConfirmations)
+                summary?.let { summaries.add(it) }
+                if (!overrideReply.isNullOrBlank()) {
+                    finalReply = overrideReply
+                }
+            }
+
+            val extraSentences = mutableListOf<String>()
+            val confirmNowMs = System.currentTimeMillis()
+            for (conf in alarmConfirmations) {
+                val hhMm = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(conf.scheduledAtMs))
+                if (hhMm !in finalReply) {
+                    val exactLabel = formatClockTimeOrDate(conf.scheduledAtMs, confirmNowMs)
+                    val channels = buildList {
+                        if (conf.alarm.playSound) add("som")
+                        if (conf.alarm.voiceAi) add("voz da IA")
+                        if (conf.alarm.notifyPhone) add("notificação")
+                    }
+                    val channelText = if (channels.isEmpty()) "apenas aviso" else channels.joinToString(", ")
+                    val sentence = if (conf.relativeMinutes != null) {
+                        "Configurei o alarme de \"${conf.taskTitle}\" para daqui a ${conf.relativeMinutes} minutos, às $exactLabel vai tocar ($channelText)."
+                    } else {
+                        "Configurei o alarme de \"${conf.taskTitle}\" para tocar às $exactLabel ($channelText)."
+                    }
+                    finalReply = "$finalReply $sentence".trim()
+                    extraSentences.add(sentence)
+                }
+            }
+
+            if (createdAnyTask) {
+                val lower = finalReply.lowercase()
+                val alreadyAsksFollowUp = ("fazer" in lower && "agora" in lower) ||
+                    ("registrar" in lower && "pendente" in lower)
+                if (!alreadyAsksFollowUp) {
+                    val follow = "Você quer fazer essa tarefa agora (posso iniciar ou definir um alarme), apenas registrar ou ver quais tarefas estão mais pendentes?"
+                    finalReply = "$finalReply $follow".trim()
+                    extraSentences.add(follow)
+                }
+            }
+
+            if (!emittedAny && finalReply.isNotBlank()) {
+                onSentence(finalReply)
+            } else {
+                extraSentences.forEach { onSentence(it) }
+            }
+
+            _chatMessages.update {
+                it + TaskChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    role = "assistant",
+                    content = finalReply,
+                    actionSummary = summaries.joinToString(" · "),
+                )
+            }
+
+            VoiceTurnResult(
+                reply = finalReply,
+                route = VoiceTurnRoute.AI_STREAM,
+                aiFirstTokenMs = firstTokenMs,
+                jsonRetryTriggered = result.jsonRetryTriggered,
+            )
         } finally {
             _isAssistantBusy.value = false
         }

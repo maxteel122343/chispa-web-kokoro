@@ -37,6 +37,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +56,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -107,6 +110,8 @@ fun SettingsScreen(
     onSetRoastIntensity: (RoastIntensity) -> Unit,
     onSetAutoSpeak: (Boolean) -> Unit,
     onSetMuteVoiceCueSounds: (Boolean) -> Unit = {},
+    onSetVoiceSilenceProfile: (com.example.data.model.VoiceSilenceProfile) -> Unit = {},
+    onSetShowVoiceLatencyDebug: (Boolean) -> Unit = {},
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
     onSetTutorKokoroVoiceId: (String) -> Unit,
@@ -649,6 +654,89 @@ fun SettingsScreen(
                             checked = preferences.muteVoiceCueSounds,
                             onCheckedChange = onSetMuteVoiceCueSounds,
                             modifier = Modifier.testTag("settings_mute_voice_cue_switch"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+
+                    HorizontalDivider(color = ChispaBorder)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Tempo de silêncio após falar",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        )
+                        Text(
+                            "Define quanto o Chispa aguarda após você terminar a frase antes de responder.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            com.example.data.model.VoiceSilenceProfile.entries.forEach { profile ->
+                                val selected = preferences.voiceSilenceProfile == profile
+                                Surface(
+                                    onClick = { onSetVoiceSilenceProfile(profile) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) ChispaSpark else ChispaCream,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (selected) ChispaSpark else ChispaBorder,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_silence_profile_${profile.name.lowercase()}"),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Text(
+                                            text = profile.label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (selected) Color.White else ChispaInk,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                        Text(
+                                            text = when (profile) {
+                                                com.example.data.model.VoiceSilenceProfile.FAST -> "~0,8s"
+                                                com.example.data.model.VoiceSilenceProfile.BALANCED -> "~1,2s"
+                                                com.example.data.model.VoiceSilenceProfile.PATIENT -> "~2,2s"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = if (selected) Color.White.copy(alpha = 0.85f) else ChispaInkMuted,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Exibir tempos de resposta (Debug)",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                "Mostra um selo discreto com STT, IA e Kokoro do último turno.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                            )
+                        }
+                        Switch(
+                            checked = preferences.showVoiceLatencyDebug,
+                            onCheckedChange = onSetShowVoiceLatencyDebug,
+                            modifier = Modifier.testTag("settings_voice_latency_debug_switch"),
                             colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
                         )
                     }
