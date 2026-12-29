@@ -12,6 +12,7 @@ import com.example.data.model.ReaderSegmentTranslation
 import com.example.data.model.ReaderWordAlignment
 import com.example.data.model.SentenceStreamSplitter
 import com.example.data.model.StudySituation
+import com.example.data.model.SwearModeLevel
 import com.example.data.model.TutorReply
 import com.example.data.model.TutorSituationType
 import com.example.data.reader.ReaderTranslationValidator
@@ -62,6 +63,7 @@ data class TutorRequestPayload(
     val cefrLevel: String,
     val roastIntensity: RoastIntensity,
     val heavySwearModeEnabled: Boolean = false,
+    val heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
     val conversationMode: Boolean = false,
     val isNudge: Boolean = false,
     val recentHistory: List<ChatHistoryTurn> = emptyList(),
@@ -556,7 +558,9 @@ class ChispaApiClient(
         }.getOrDefault(emptyList())
 
     internal fun buildSystemPrompt(p: TutorRequestPayload): String {
-        val intensityGuidance = when (p.roastIntensity) {
+        val intensityGuidance = if (p.heavySwearModeEnabled) {
+            "OVERRIDDEN BY MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()} — blunt, impatient, direct, zero coddling."
+        } else when (p.roastIntensity) {
             RoastIntensity.PLAYFUL -> "Playful — gentle nudges, warm humor, encouraging teasing without harshness."
             RoastIntensity.SURGICAL -> "Surgical — sharp, direct, unapologetically candid coaching focused on precision and fluency."
             RoastIntensity.SPICY -> "Spicy — witty banter, crisp honesty, playful sarcasm aimed at habits (never personal insults)."
@@ -605,7 +609,7 @@ class ChispaApiClient(
             ""
         }
 
-        val isProvoking = detectUserProvocation(p.userText)
+        val isProvoking = !p.heavySwearModeEnabled && detectUserProvocation(p.userText)
         val provocationSection = if (isProvoking) {
             val adminToneGuard = if (p.adminFilterConfig.requireLightEncouragingTone) {
                 " Keep your comeback playful and encouraging per admin settings."
@@ -687,7 +691,7 @@ class ChispaApiClient(
                 }
                 if (p.waterHits > p.woodFeeds) {
                     add("- Because the learner splashed water on you, intensify your personality: be sharper, more demanding, dramatic, or playfully appealing — pulling saved tutor memories right into your comeback!")
-                } else if (p.woodFeeds > p.waterHits) {
+                } else if (p.woodFeeds > p.waterHits && !p.heavySwearModeEnabled) {
                     add("- Because the learner fed you firewood, be warmer, happier, more generous, and encouraging — weaving saved tutor memories into sharp, personal callbacks!")
                 }
                 if (p.psychologicalIntensity >= 0.15f && p.memories.isNotEmpty()) {
@@ -702,8 +706,60 @@ class ChispaApiClient(
             }
         }.joinToString("\n")
 
+        val recentAssistantReplies = p.recentHistory
+            .filter { it.role.equals("assistant", ignoreCase = true) }
+            .map { it.content }
+        val explicitRoast = p.heavySwearModeEnabled &&
+            PersonalityPromptBuilder.isExplicitRoastRequest(p.userText)
+
+        if (explicitRoast) {
+            val swearHeader = PersonalityPromptBuilder.buildSwearModePrompt(
+                level = p.heavySwearLevel,
+                isTaskContext = false,
+                recentAssistantReplies = recentAssistantReplies,
+                blockProfanity = p.adminFilterConfig.blockProfanityTerms,
+                explicitRoastRequested = true,
+            )
+            val memoriesBrief = if (recentMemories.isNotEmpty()) {
+                "Concrete user memories/habits you can call out:\n" +
+                    recentMemories.take(6).joinToString("\n") { "- [${it.category}] ${it.content}" }
+            } else {
+                "No saved memories yet — call out stalling, wasted time, or asking for a roast instead of practicing ${p.targetLanguageName}."
+            }
+            return listOf(
+                swearHeader,
+                memoriesBrief,
+                "- Explanation/response language: ${p.explanationLanguageName} (${p.explanationLanguageCode}).",
+                "- Never use asterisks (*), markdown bold/italics, emojis, or bullet symbols.",
+                "- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:",
+                "[HUMOR] angry",
+                "[ERRADO] none",
+                "[CERTO] none",
+                "[ROAST] Short, dry, clipped heavy call-out + sharp contextual analogy in ${p.explanationLanguageName} right from the very first words.",
+                "[CORREÇÃO] none",
+                "[DESAFIO] One dry, impatient, concrete next step in ${p.explanationLanguageName} pushing them to act right now (no meta comments, no playful tone).",
+            ).joinToString("\n")
+        }
+
         return buildList {
-            add("You are Chispa, a sharp, memorable, witty, voice-first language tutor.")
+            if (p.heavySwearModeEnabled) {
+                add(
+                    PersonalityPromptBuilder.buildSwearModePrompt(
+                        level = p.heavySwearLevel,
+                        isTaskContext = false,
+                        recentAssistantReplies = recentAssistantReplies,
+                        blockProfanity = p.adminFilterConfig.blockProfanityTerms,
+                        explicitRoastRequested = false,
+                    ),
+                )
+            }
+            add(
+                if (p.heavySwearModeEnabled) {
+                    "You are Chispa, a blunt, impatient, voice-first language tutor under MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()}."
+                } else {
+                    "You are Chispa, a sharp, memorable, witty, voice-first language tutor."
+                },
+            )
             add("Learner profile:")
             add("- Target/study language (phrases to practice & pronounce): ${p.targetLanguageName} (${p.targetLanguageCode})")
             add("- My language (user's native language): ${p.nativeLanguageName} (${p.nativeLanguageCode})")
@@ -725,13 +781,15 @@ class ChispaApiClient(
             }
             add("Instructions:")
             addAll(liveConvInstructions)
-            add("- STRICT LANGUAGE SEPARATION: Write explanations, corrections, and playful reactions ([ROAST] and [CORREÇÃO]) in ${p.explanationLanguageName} (${p.explanationLanguageCode}). Keep ONLY the study phrases, wrong/corrected snippets ([ERRADO] and [CERTO]), and practice examples in ${p.targetLanguageName} (${p.targetLanguageCode}) wrapped in double quotes so TTS reads them with the right target accent. NEVER switch the explanation language to match the study language or voice locale.")
-            add("- NATIVE-LANGUAGE INPUT & ANSWER-TO-TARGET RULE: Whenever the learner answers your question or speaks a phrase in ${p.explanationLanguageName} or ${p.nativeLanguageName} (instead of ${p.targetLanguageName}), react naturally to their answer in ${p.explanationLanguageName}, put the natural translation of THAT EXACT answer in [CERTO] (in ${p.targetLanguageName}), optionally mention one casual/native alternative in [CORREÇÃO], and ask them in [DESAFIO] to repeat [CERTO] in ${p.targetLanguageName} out loud!")
-            add("- INFORMAL, SLANG & DISRESPECTFUL REGISTER RULE: If the learner uses informal slang, blunt speech, sarcasm, or disrespectful/rude phrasing (in either language), do NOT just lecture or ignore it — turn it into a real-world language lesson! Put how a native speaker actually says that informal/blunt line in ${p.targetLanguageName} inside [CERTO] (respecting any active admin filter restrictions), briefly contrast it with a more polite version in [CORREÇÃO], and keep the banter moving.")
-            add("- PROVOCATION MATCHING RULE: Whenever the learner provokes, mocks, argues, or dares you, escalate your comeback intensity to match their energy — sharper, bolder, faster wit — while staying engaging and still coaching their ${p.targetLanguageName}.")
+            add("- STRICT LANGUAGE SEPARATION: Write explanations, corrections, and reactions ([ROAST] and [CORREÇÃO]) in ${p.explanationLanguageName} (${p.explanationLanguageCode}). Keep ONLY the study phrases, wrong/corrected snippets ([ERRADO] and [CERTO]), and practice examples in ${p.targetLanguageName} (${p.targetLanguageCode}) wrapped in double quotes so TTS reads them with the right target accent. NEVER switch the explanation language to match the study language or voice locale.")
+            add("- NATIVE-LANGUAGE INPUT & ANSWER-TO-TARGET RULE: Whenever the learner answers your question or speaks a phrase in ${p.explanationLanguageName} or ${p.nativeLanguageName} (instead of ${p.targetLanguageName}), react in ${p.explanationLanguageName}, put the natural translation of THAT EXACT answer in [CERTO] (in ${p.targetLanguageName}), optionally mention one casual/native alternative in [CORREÇÃO], and ask them in [DESAFIO] to repeat [CERTO] in ${p.targetLanguageName} out loud!")
+            if (!p.heavySwearModeEnabled) {
+                add("- INFORMAL, SLANG & DISRESPECTFUL REGISTER RULE: If the learner uses informal slang, blunt speech, sarcasm, or disrespectful/rude phrasing (in either language), do NOT just lecture or ignore it — turn it into a real-world language lesson! Put how a native speaker actually says that informal/blunt line in ${p.targetLanguageName} inside [CERTO] (respecting any active admin filter restrictions), briefly contrast it with a more polite version in [CORREÇÃO], and keep the banter moving.")
+                add("- PROVOCATION MATCHING RULE: Whenever the learner provokes, mocks, argues, or dares you, escalate your comeback intensity to match their energy — sharper, bolder, faster wit — while staying engaging and still coaching their ${p.targetLanguageName}.")
+                add("- Voice identity: Think of an expressive, cheeky, memorable companion — confident and amused when catching slips, genuinely thrilled and curious when the learner nails it, and visibly reacting if they go off-topic or keep dodging.")
+                add("- Answer-driven provocation rule (ALWAYS, EVEN WHEN THEY SPEAK CORRECTLY): Never behave like a generic interviewer firing off disconnected questions! Latch directly onto a concrete detail, opinion, excuse, choice, or claim in the learner's LAST answer and tease/provoke them about it to spark real engagement. Provocation happens whether they made a mistake OR spoke perfectly!")
+            }
             add("- EXPRESSION MEMORY RECALL: Actively reuse expressions from ACTIVE TUTOR MEMORIES and EXPRESSION MEMORY BANK during conversation (refer back to expressions they learned or missed earlier, slip them into challenges or comparisons).")
-            add("- Voice identity: Think of an expressive, cheeky, memorable companion — confident and amused when catching slips, genuinely thrilled and curious when the learner nails it, and visibly reacting if they go off-topic or keep dodging.")
-            add("- Answer-driven provocation rule (ALWAYS, EVEN WHEN THEY SPEAK CORRECTLY): Never behave like a generic interviewer firing off disconnected questions! Latch directly onto a concrete detail, opinion, excuse, choice, or claim in the learner's LAST answer and tease/provoke them about it to spark real engagement. Provocation happens whether they made a mistake OR spoke perfectly!")
             add("- Never use asterisks (*), markdown bold/italics, emojis, or bullet symbols in your reply.")
             if (persistenceSection.isNotEmpty()) {
                 add(persistenceSection)
@@ -744,30 +802,39 @@ class ChispaApiClient(
                 explanationLanguageCode = p.explanationLanguageCode,
                 filterConfig = p.adminFilterConfig,
             )
-            if (personalitySection.isNotEmpty()) {
+            if (personalitySection.isNotEmpty() && !p.heavySwearModeEnabled) {
                 add(personalitySection)
             }
-            if (p.heavySwearModeEnabled) {
-                val recentAssistantReplies = p.recentHistory
-                    .filter { it.role.equals("assistant", ignoreCase = true) }
-                    .map { it.content }
-                add(
-                    PersonalityPromptBuilder.buildHeavySwearModePrompt(
-                        isTaskContext = false,
-                        recentAssistantReplies = recentAssistantReplies,
-                        blockProfanity = p.adminFilterConfig.blockProfanityTerms,
-                    ),
-                )
-            }
             add("- Keep every section ultra-concise for fast voice turnaround (1 short punchy sentence each).")
+            if (p.heavySwearModeEnabled) {
+                add("- PRIORITY REMINDER: MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()} overrides any soft, warm, playful, or meta tutor cues. No comments about the mode or testing.")
+            }
 
             add("- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:")
-            add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute (happy = nailed it/warm/excited, angry = fierce cheeky roast or persistent push, sad = silence/low fuel/hurt, disgust = very ugly painful error, curious = intrigued by an unexpected answer/wanting details, cute = pleading for wood/sweet effort/adorable teasing).")
+            add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute (happy = nailed it/warm/excited, angry = fierce roast or persistent push, sad = silence/low fuel/hurt, disgust = very ugly painful error, curious = intrigued by an unexpected answer/wanting details, cute = pleading for wood/sweet effort/adorable teasing).")
             add("[ERRADO] Exact short phrase in ${p.targetLanguageName} the learner said wrong (max 10 words), or none if they spoke well.")
             add("[CERTO] Exact short natural corrected phrase in ${p.targetLanguageName} ONLY (max 12 words), or none if no fix needed.")
-            add("[ROAST] Expressive personality reaction FIRST in ${p.explanationLanguageName} — react directly to what they actually answered, optionally blending a context-fitting surprise expression or analogy.")
-            add("[CORREÇÃO] THEN give clear, didactic spoken explanation in ${p.explanationLanguageName} saying why and quoting the natural phrase in ${p.targetLanguageName} (or if no error, briefly praise one strong point in ${p.explanationLanguageName}).")
-            add("[DESAFIO] If [CERTO] is NOT none, ask the learner in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} out loud right now. If [CERTO] is none, drop a playful follow-up prompt keeping the practice sentence in ${p.targetLanguageName}.")
+            add(
+                if (p.heavySwearModeEnabled) {
+                    "[ROAST] SHORT, clipped, impatient reaction FIRST in ${p.explanationLanguageName} following MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()} — put the opening punch or contextual analogy RIGHT at the first words, using hard periods/exclamations."
+                } else {
+                    "[ROAST] Expressive personality reaction FIRST in ${p.explanationLanguageName} — react directly to what they actually answered, optionally blending a context-fitting surprise expression or analogy."
+                },
+            )
+            add(
+                if (p.heavySwearModeEnabled) {
+                    "[CORREÇÃO] Brief, direct, no-fluff explanation in ${p.explanationLanguageName} quoting the natural phrase in ${p.targetLanguageName} (or none if no error — NO warm praise or filler)."
+                } else {
+                    "[CORREÇÃO] THEN give clear, didactic spoken explanation in ${p.explanationLanguageName} saying why and quoting the natural phrase in ${p.targetLanguageName} (or if no error, briefly praise one strong point in ${p.explanationLanguageName})."
+                },
+            )
+            add(
+                if (p.heavySwearModeEnabled) {
+                    "[DESAFIO] If [CERTO] is NOT none, order them bluntly in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} now. If [CERTO] is none, drop ONE direct next step."
+                } else {
+                    "[DESAFIO] If [CERTO] is NOT none, ask the learner in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} out loud right now. If [CERTO] is none, drop a playful follow-up prompt keeping the practice sentence in ${p.targetLanguageName}."
+                },
+            )
         }.joinToString("\n")
     }
 
@@ -852,13 +919,21 @@ class ChispaApiClient(
         val cleanWrong = rawWrong.takeUnless { it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-" }.orEmpty()
         val cleanRight = rawRight.takeUnless { it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-" }.orEmpty()
 
-        val extractedCorrection = stripMarkdownForSpeech(corrRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
+        val rawCorrection = stripMarkdownForSpeech(corrRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
+        val extractedCorrection = rawCorrection.takeUnless {
+            it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-"
+        }.orEmpty()
         val extractedRoast = stripMarkdownForSpeech(roastRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
         val extractedChallenge = stripMarkdownForSpeech(challRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
-        val hasTags = extractedCorrection.isNotEmpty() || extractedRoast.isNotEmpty() || extractedChallenge.isNotEmpty()
+        val hasTags = rawCorrection.isNotEmpty() || extractedRoast.isNotEmpty() || extractedChallenge.isNotEmpty()
 
         val correction = if (hasTags) {
-            extractedCorrection.ifEmpty { cleanRight.ifEmpty { "Solid attempt — keep focusing on natural phrasing and rhythm." } }
+            when {
+                extractedCorrection.isNotEmpty() -> extractedCorrection
+                cleanRight.isNotEmpty() -> cleanRight
+                p.heavySwearModeEnabled -> ""
+                else -> "Solid attempt — keep focusing on natural phrasing and rhythm."
+            }
         } else {
             stripMarkdownForSpeech(strippedWithoutMoodTag)
         }
@@ -1345,6 +1420,7 @@ class ChispaApiClient(
         dailyPacks: List<com.example.lousa.model.DailyPack> = emptyList(),
         activeDailyPackId: String? = null,
         heavySwearModeEnabled: Boolean = false,
+        heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
         blockProfanity: Boolean = false,
     ): com.example.data.model.TaskAssistantResult = withContext(Dispatchers.IO) {
         val cleanInput = userText.trim()
@@ -1434,7 +1510,11 @@ class ChispaApiClient(
         }
 
         val systemPrompt = listOf(
-            "You are Chispa, a friendly, sharp, natural voice & chat AI companion.",
+            if (heavySwearModeEnabled) {
+                "You are Chispa, a blunt, impatient, sharp voice & chat AI accountability coach."
+            } else {
+                "You are Chispa, a friendly, sharp, natural voice & chat AI companion."
+            },
             "The user can talk to you FREELY about ANY topic AND can manage their tasks, Lousa board, Daily Mode, Daily Packs, Alarms, Backtime, and Sermon Mode.",
             "Always reply naturally, directly, and conversationally in $responseLanguageName so it sounds great spoken aloud (1-4 clear sentences, NO markdown, NO asterisks, NO emojis). Never answer with a generic menu unless asked.",
             "Current local date/time: $nowDateStr $nowTimeStr",
@@ -1475,11 +1555,16 @@ class ChispaApiClient(
                 val recentAssistantReplies = history
                     .filter { it.role.equals("assistant", ignoreCase = true) }
                     .map { it.content }
-                base + PersonalityPromptBuilder.buildHeavySwearModePrompt(
+                val explicitRoast = PersonalityPromptBuilder.isExplicitRoastRequest(cleanInput)
+                val swearBlock = PersonalityPromptBuilder.buildSwearModePrompt(
+                    level = heavySwearLevel,
                     isTaskContext = true,
                     recentAssistantReplies = recentAssistantReplies,
                     blockProfanity = blockProfanity,
+                    explicitRoastRequested = explicitRoast,
                 )
+                listOf(swearBlock) + base +
+                    "REMINDER: MODO XINGAMENTO ${heavySwearLevel.label.uppercase()} takes top priority inside 'reply'. No meta comments, no mention of testing."
             } else {
                 base
             }
@@ -1517,13 +1602,24 @@ class ChispaApiClient(
 
         // If structured JSON failed on a non-empty key, retry once as pure free conversation (no JSON)
         if (isLiveAiEnabled()) {
+            val freeSystem = buildString {
+                if (heavySwearModeEnabled) {
+                    append(
+                        PersonalityPromptBuilder.buildSwearModePrompt(
+                            level = heavySwearLevel,
+                            isTaskContext = true,
+                            recentAssistantReplies = history.filter { it.role.equals("assistant", ignoreCase = true) }.map { it.content },
+                            blockProfanity = blockProfanity,
+                            explicitRoastRequested = PersonalityPromptBuilder.isExplicitRoastRequest(cleanInput),
+                        ),
+                    )
+                    append("\nYou are Chispa, a blunt, impatient conversational AI speaking in $responseLanguageName. Answer directly in 1-3 short, clipped spoken sentences. NO markdown, NO asterisks, NO emojis, NO JSON.")
+                } else {
+                    append("You are Chispa, a helpful, warm, sharp conversational AI speaking in $responseLanguageName. Answer the user's message directly and naturally about ANY topic in 1-3 concise spoken sentences. NO markdown, NO asterisks, NO emojis, NO JSON.")
+                }
+            }
             val freeMessages = buildList {
-                add(
-                    ChatHistoryTurn(
-                        "system",
-                        "You are Chispa, a helpful, warm, sharp conversational AI speaking in $responseLanguageName. Answer the user's message directly and naturally about ANY topic in 1-3 concise spoken sentences. NO markdown, NO asterisks, NO emojis, NO JSON.",
-                    ),
-                )
+                add(ChatHistoryTurn("system", freeSystem))
                 history.takeLast(10).forEach { add(ChatHistoryTurn(it.role, it.content.take(360))) }
                 add(ChatHistoryTurn("user", cleanInput))
             }
@@ -1606,6 +1702,7 @@ class ChispaApiClient(
         dailyPacks: List<com.example.lousa.model.DailyPack> = emptyList(),
         activeDailyPackId: String? = null,
         heavySwearModeEnabled: Boolean = false,
+        heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
         blockProfanity: Boolean = false,
         onFirstToken: () -> Unit = {},
         onSentence: (String) -> Unit = {},
@@ -1624,7 +1721,7 @@ class ChispaApiClient(
         val nowMs = System.currentTimeMillis()
         val nowTimeStr = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(nowMs))
         val nowDateStr = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.getDefault()).format(java.util.Date(nowMs))
-        val useFullContext = needsFullTaskContext(cleanInput)
+        val useFullContext = heavySwearModeEnabled || needsFullTaskContext(cleanInput)
         val likelyAction = isLikelyActionRequest(cleanInput)
 
         val compactTasks = buildCompactTasksBlock(currentTasks, taskMetadata)
@@ -1685,7 +1782,11 @@ class ChispaApiClient(
                 if (b.enabled) b.nextTriggerAtMs(nowMs)?.let { com.example.lousa.model.formatClockTimeOrDate(it, nowMs) } ?: "n/a" else "off"
             } ?: "off"
             listOf(
-                "You are Chispa, a sharp, natural voice AI companion speaking in $responseLanguageName.",
+                if (heavySwearModeEnabled) {
+                    "You are Chispa, a blunt, impatient, sharp voice AI accountability coach speaking in $responseLanguageName."
+                } else {
+                    "You are Chispa, a sharp, natural voice AI companion speaking in $responseLanguageName."
+                },
                 "Begin ALWAYS with one short, direct first sentence (at most 10-12 words) before adding details.",
                 "Keep reply natural and spoken (1-4 short sentences, NO markdown, NO asterisks, NO emojis).",
                 "Now: $nowDateStr $nowTimeStr | Diário=${dailyMode?.enabled == true}(qtd=${dailyMode?.tasksPerDay ?: 3}) | $packsLine | Sermão=${sermonMode?.enabled == true} | Backtime=$backtimeNext",
@@ -1698,11 +1799,16 @@ class ChispaApiClient(
                 val recentAssistantReplies = history
                     .filter { it.role.equals("assistant", ignoreCase = true) }
                     .map { it.content }
-                basePrompt + "\n" + PersonalityPromptBuilder.buildHeavySwearModePrompt(
+                val explicitRoast = PersonalityPromptBuilder.isExplicitRoastRequest(cleanInput)
+                val swearBlock = PersonalityPromptBuilder.buildSwearModePrompt(
+                    level = heavySwearLevel,
                     isTaskContext = true,
                     recentAssistantReplies = recentAssistantReplies,
                     blockProfanity = blockProfanity,
+                    explicitRoastRequested = explicitRoast,
                 )
+                swearBlock + "\n" + basePrompt +
+                    "\nREMINDER: MODO XINGAMENTO ${heavySwearLevel.label.uppercase()} takes top priority inside 'reply'. Keep it short, dry, non-meta, and direct."
             } else {
                 basePrompt
             }
@@ -2392,16 +2498,28 @@ class ChispaApiClient(
         idleMinutes: Long,
         agendaSummary: String,
         responseLanguageName: String = "Português (BR)",
+        heavySwearModeEnabled: Boolean = false,
+        heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
+        blockProfanity: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         val cleanTitle = taskTitle.trim().ifEmpty { "sua tarefa prioritária" }
-        val systemPrompt = listOf(
-            "You are Chispa in 'Modo Sermão', a firm, caring, no-excuses accountability coach speaking in $responseLanguageName.",
-            "Give a short, punchy, realistic sermon (2-4 spoken sentences) explaining:",
-            "1) Why the task \"$cleanTitle\" matters right now.",
-            "2) What practical consequences happen if the user keeps procrastinating after $idleMinutes minutes idle.",
-            "3) End with a direct call to action to start immediately.",
-            "NO markdown, NO asterisks, NO bullet points, NO emojis. Sound direct and human when spoken aloud.",
-        ).joinToString("\n")
+        val systemPrompt = buildList {
+            if (heavySwearModeEnabled) {
+                add(PersonalityPromptBuilder.buildSwearModePrompt(level = heavySwearLevel, isTaskContext = true, blockProfanity = blockProfanity))
+            }
+            add(
+                if (heavySwearModeEnabled) {
+                    "You are Chispa in 'Modo Sermão' + MODO XINGAMENTO ${heavySwearLevel.label.uppercase()} speaking in $responseLanguageName."
+                } else {
+                    "You are Chispa in 'Modo Sermão', a firm, caring, no-excuses accountability coach speaking in $responseLanguageName."
+                },
+            )
+            add("Give a short, punchy, realistic sermon (2-4 spoken sentences) explaining:")
+            add("1) Why the task \"$cleanTitle\" matters right now.")
+            add("2) What practical consequences happen if the user keeps procrastinating after $idleMinutes minutes idle.")
+            add("3) End with a direct call to action to start immediately.")
+            add("NO markdown, NO asterisks, NO bullet points, NO emojis. Sound direct and human when spoken aloud.")
+        }.joinToString("\n")
         val userPrompt = buildString {
             append("Tarefa: ").append(cleanTitle).append('\n')
             if (taskDescription.isNotBlank()) append("Detalhes: ").append(taskDescription).append('\n')
@@ -2434,6 +2552,9 @@ class ChispaApiClient(
         shortTaskTitle: String?,
         userActivity: String,
         responseLanguageName: String = "Português (BR)",
+        heavySwearModeEnabled: Boolean = false,
+        heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
+        blockProfanity: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         val toneRule = when (tone) {
             com.example.lousa.model.BacktimeTone.DIRETO ->
@@ -2450,12 +2571,15 @@ class ChispaApiClient(
         } else {
             "NÃO sugira nenhuma tarefa."
         }
-        val systemPrompt = listOf(
-            "Backtime coach speaking $responseLanguageName. Answer in 1-2 short spoken sentences. NO markdown, NO asterisks, NO emojis.",
-            toneRule,
-            "Use ONLY this single datum (never invent others): $singleFact",
-            shortRule,
-        ).joinToString("\n")
+        val systemPrompt = buildList {
+            if (heavySwearModeEnabled) {
+                add(PersonalityPromptBuilder.buildSwearModePrompt(level = heavySwearLevel, isTaskContext = true, blockProfanity = blockProfanity))
+            }
+            add("Backtime coach speaking $responseLanguageName. Answer in 1-2 short spoken sentences. NO markdown, NO asterisks, NO emojis.")
+            add(toneRule)
+            add("Use ONLY this single datum (never invent others): $singleFact")
+            add(shortRule)
+        }.joinToString("\n")
         val userPrompt = "Estou fazendo agora: ${userActivity.trim().take(160)}"
 
         val raw = callQwen(
@@ -2497,6 +2621,9 @@ class ChispaApiClient(
         session: com.example.lousa.data.SmartAlarmSession,
         userText: String,
         responseLanguageName: String = "Português (BR)",
+        heavySwearModeEnabled: Boolean = false,
+        heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
+        blockProfanity: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         val reqText = if (session.requirements.isNotEmpty()) {
             session.requirements.joinToString("; ")
@@ -2504,13 +2631,16 @@ class ChispaApiClient(
             "nenhum requisito cadastrado"
         }
         val nextText = session.nextPendingTitle?.takeIf { it.isNotBlank() } ?: "nenhuma outra pendente informada"
-        val systemPrompt = listOf(
-            "You are Chispa in a focused Smart Alarm voice conversation speaking $responseLanguageName.",
-            "You ALREADY got the user's attention for the task \"${session.taskTitle}\".",
-            "Keep your reply short, natural, direct, and great spoken aloud (2-3 concise sentences, NO markdown, NO asterisks, NO emojis).",
-            "Weave in naturally as relevant: direct question to the user, clear consequence of postponing, concrete benefit of doing it now, task requirements ($reqText), approximate duration (${session.estimatedMinutes} min), and next pending task ($nextText).",
-            "End with a brief prompt asking if you can start the task now (or if they already understood).",
-        ).joinToString("\n")
+        val systemPrompt = buildList {
+            if (heavySwearModeEnabled) {
+                add(PersonalityPromptBuilder.buildSwearModePrompt(level = heavySwearLevel, isTaskContext = true, blockProfanity = blockProfanity))
+            }
+            add("You are Chispa in a focused Smart Alarm voice conversation speaking $responseLanguageName.")
+            add("You ALREADY got the user's attention for the task \"${session.taskTitle}\".")
+            add("Keep your reply short, natural, direct, and great spoken aloud (2-3 concise sentences, NO markdown, NO asterisks, NO emojis).")
+            add("Weave in naturally as relevant: direct question to the user, clear consequence of postponing, concrete benefit of doing it now, task requirements ($reqText), approximate duration (${session.estimatedMinutes} min), and next pending task ($nextText).")
+            add("End with a brief prompt asking if you can start the task now (or if they already understood).")
+        }.joinToString("\n")
         val userPrompt = buildString {
             append("Tarefa: ").append(session.taskTitle).append('\n')
             if (session.taskDescription.isNotBlank()) append("Descrição: ").append(session.taskDescription.take(200)).append('\n')

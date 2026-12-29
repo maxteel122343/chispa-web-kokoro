@@ -839,9 +839,16 @@ class ChispaViewModel(
         viewModelScope.launch {
             repository.preferencesStore.setHeavySwearMode(enabled)
             showBanner(
-                if (enabled) "Modo Xingamento Super Pesado ativado."
-                else "Modo Xingamento Super Pesado desativado.",
+                if (enabled) "Modo Xingamento (${preferences.value.heavySwearLevel.label}) ativado."
+                else "Modo Xingamento desativado.",
             )
+        }
+    }
+
+    fun setHeavySwearLevel(level: com.example.data.model.SwearModeLevel) {
+        viewModelScope.launch {
+            repository.preferencesStore.setHeavySwearLevel(level)
+            showBanner("Nível de xingamento: ${level.label}.")
         }
     }
 
@@ -1187,6 +1194,7 @@ class ChispaViewModel(
                         cefrLevel = activeLang.cefrLevel,
                         roastIntensity = prefs.roastIntensity,
                         heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                        heavySwearLevel = prefs.heavySwearLevel,
                         conversationMode = liveMode,
                         isNudge = false,
                         recentHistory = recent,
@@ -1379,6 +1387,7 @@ class ChispaViewModel(
                         cefrLevel = activeLang.cefrLevel,
                         roastIntensity = prefs.roastIntensity,
                         heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                        heavySwearLevel = prefs.heavySwearLevel,
                         conversationMode = true,
                         isNudge = true,
                         recentHistory = recent,
@@ -1956,6 +1965,7 @@ class ChispaViewModel(
                         cefrLevel = activeLang.cefrLevel,
                         roastIntensity = prefs.roastIntensity,
                         heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                        heavySwearLevel = prefs.heavySwearLevel,
                         conversationMode = false,
                         recentHistory = recent,
                         memories = recentMemories,

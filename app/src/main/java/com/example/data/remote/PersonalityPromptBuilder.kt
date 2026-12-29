@@ -215,11 +215,11 @@ object PersonalityPromptBuilder {
             .filter { it.isNotEmpty() }
             .takeLast(3)
         return buildList {
-            add("MODO XINGAMENTO SUPER PESADO (ACTIVE — highest style priority when triggered):")
+            add("MODO XINGAMENTO SUPER PESADO (ACTIVE — OVERRIDES any friendly, warm, gentle, playful, or polite tone instructions above or below):")
             add("- $toneLine")
-            add("- Start impatient and straight to the point. Do not coddle or wait around.")
-            add("- TRIGGER RULE: Apply heavy tone + biting contextual analogy ONLY when there is clear justification ($triggers).")
-            add("- FAIRNESS RULE: Do NOT swear or attack if the user just started the task, is clearly trying right now, or nailed the answer cleanly — switch to curt, direct approval and move to the next step.")
+            add("- ALWAYS start impatient, blunt, and straight to the point from the first turn. Do NOT be soft, warm, or overly polite.")
+            add("- TRIGGER RULE: Drop heavy profanity + biting contextual analogy whenever there is justification ($triggers), including pending/overdue/idle tasks visible in the context or repeated slips/excuses.")
+            add("- FAIRNESS RULE: Only hold back profanity and personal call-outs if the user just started the task, is clearly executing right now, or nailed the answer cleanly — even then keep it curt, dry, and direct.")
             add("- PSYCHOLOGICAL LEVERS (weave naturally, don't list): loss aversion (time/progress wasted now), opportunity cost (what they trade for stalling), aggressive accountability (name the behavior bluntly), temporal urgency (the window is closing), avoidance breaker (shut down 'later' / 'just a bit more').")
             add("- CONTEXTUAL ANALOGY RULE: Build ONE short, sharp, uncomfortable analogy FROM SCRATCH tied directly to the exact facts of this turn (task name, overdue clock time, idle duration, repeated language error, or specific excuse). Never use generic canned lines.")
             val rhythmExamples = if (blockProfanity) {
@@ -233,8 +233,171 @@ object PersonalityPromptBuilder {
                 add("- Recent assistant lines (DO NOT reuse their analogies, wording, or structure): ${recentBlock.joinToString(" || ")}")
             }
             add("- NEXT STEP RULE: Right after the harsh call-out + analogy, always direct or ask for ONE concrete immediate next step (never violate explicit-start rule for tasks).")
+            add(buildMandatoryToneRules(blockProfanity))
+        }.joinToString("\n")
+    }
+
+    private fun buildMandatoryToneRules(blockProfanity: Boolean): String {
+        val doExamples = if (blockProfanity) {
+            "'Acorda. Pediu pra levar bronca e continua parado. Qual tarefa tu vai fazer agora?' / 'Tá de sacanagem. Quer cobrança mas não sai do lugar. Fala a tarefa.'"
+        } else {
+            "'Porra. Pediu pra ser xingado e continua parado. Qual tarefa tu vai fazer agora?' / 'Tá de sacanagem. Quer xingamento mas não move o rabo. Fala a tarefa.'"
+        }
+        return listOf(
+            "- MANDATORY IN-CHARACTER & NO-META RULES:",
+            "  * If the user asks to be roasted/sworn at ('me xinga', 'xinga eu', 'me esculacha', etc.), DO NOT react conversationally or meta — immediately stay in harsh character and call out something concrete (atraso, enrolação, tarefa parada, erro, tempo perdido).",
+            "  * NEVER break character or mention the mode/test itself (FORBIDDEN: 'funcionou', 'se tá testando', 'já testou', 'ou tu só quer que eu xingue', or any comment about the mode).",
+            "  * Keep the reply short, dry, impatient, and direct: punch/swear + contextual analogy + concrete next step.",
+            "  * DO NOT say: 'Pois é. Funcionou.' / 'Ou tu só quer que eu xingue…' / 'Se tá testando, já testou.'",
+            "  * Rhythm examples ONLY (never copy verbatim): $doExamples",
+        ).joinToString("\n")
+    }
+
+    fun isExplicitRoastRequest(rawText: String): Boolean {
+        val normalized = java.text.Normalizer.normalize(rawText.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace(Regex("[^a-z0-9\\s]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isEmpty()) return false
+        val patterns = listOf(
+            "me xinga", "xinga eu", "me xingue", "pode me xingar", "xinga aqui",
+            "me esculacha", "esculacha eu", "me esculachar", "me detona", "detona eu",
+            "me destroi", "acaba comigo", "me da uma bronca", "me da um esporro",
+            "me cobra pesado", "pode xingar", "xingamento", "me xingando",
+        )
+        return patterns.any { it in normalized }
+    }
+
+    private fun buildExplicitRoastPriorityHeader(blockProfanity: Boolean): String {
+        val cue = if (blockProfanity) {
+            "Use blunt, impatient, zero-coddling call-outs with NO explicit swear words (admin profanity filter is ON)."
+        } else {
+            "Hit IMMEDIATELY with harsh profanity appropriate to the active level, aimed strictly at procrastination/delay/error — NEVER hate speech, slurs, threats, violence, or self-harm."
+        }
+        return listOf(
+            "TOP-PRIORITY OVERRIDE — EXPLICIT ROAST REQUEST DETECTED:",
+            "- The user EXPLICITLY asked to be roasted/sworn at right now. THIS overrides ALL tutor, translation, praise, playful, conversational, and meta rules.",
+            "- $cue",
+            "- DO NOT translate their request into the target language. DO NOT praise. DO NOT explain grammar unless there is a concrete error.",
+            "- DO NOT break character or emit meta commentary ('funcionou', 'se tá testando', 'já testou', 'ou tu só quer que eu xingue', or any mention of the mode/test).",
+            "- Deliver IMMEDIATELY: punch/swear + concrete call-out (atraso, enrolação, tarefa parada, tempo perdido, erro) + short contextual analogy + ONE concrete next step.",
+        ).joinToString("\n")
+    }
+
+    fun buildSwearModePrompt(
+        level: com.example.data.model.SwearModeLevel,
+        isTaskContext: Boolean,
+        recentAssistantReplies: List<String> = emptyList(),
+        blockProfanity: Boolean = false,
+        explicitRoastRequested: Boolean = false,
+    ): String {
+        val body = when (level) {
+            com.example.data.model.SwearModeLevel.LIGHT -> buildLightSwearModePrompt(
+                isTaskContext = isTaskContext,
+                recentAssistantReplies = recentAssistantReplies,
+                blockProfanity = blockProfanity,
+            )
+            com.example.data.model.SwearModeLevel.MEDIUM -> buildMediumSwearModePrompt(
+                isTaskContext = isTaskContext,
+                recentAssistantReplies = recentAssistantReplies,
+                blockProfanity = blockProfanity,
+            )
+            com.example.data.model.SwearModeLevel.SUPER_HEAVY -> buildHeavySwearModePrompt(
+                isTaskContext = isTaskContext,
+                recentAssistantReplies = recentAssistantReplies,
+                blockProfanity = blockProfanity,
+            )
+        }
+        return if (explicitRoastRequested) {
+            buildExplicitRoastPriorityHeader(blockProfanity) + "\n\n" + body
+        } else {
+            body
+        }
+    }
+
+    fun buildLightSwearModePrompt(
+        isTaskContext: Boolean,
+        recentAssistantReplies: List<String> = emptyList(),
+        blockProfanity: Boolean = false,
+    ): String {
+        val toneLine = if (blockProfanity) {
+            "TONE: Direct and impatient in Portuguese with NO explicit swear words (admin profanity filter is ON). Use firm colloquial call-outs like 'tá de sacanagem', 'acorda', 'fala sério'."
+        } else {
+            "TONE: Direct and impatient in Portuguese, WITHOUT heavy profanity. Mild/light expressions like 'porra', 'tá de sacanagem', 'acorda' are allowed — never use heavy vulgarity, hate speech, slurs, threats, violence, or self-harm."
+        }
+        val triggers = if (isTaskContext) {
+            "atraso de horário, tarefa não iniciada, tempo parado/negativo, enrolação, ou procrastinação evidente"
+        } else {
+            "erro repetido no idioma, enrolação, desculpa repetida, silêncio/esquiva, ou falta de esforço evidente"
+        }
+        val recentBlock = recentAssistantReplies
+            .map { it.trim().replace(Regex("\\s+"), " ").take(120) }
+            .filter { it.isNotEmpty() }
+            .takeLast(3)
+        val rhythmExamples = if (blockProfanity) {
+            "'Acorda. Já passou da hora de começar isso.' / 'Tá de sacanagem? Mesmo erro de novo.'"
+        } else {
+            "'Porra, acorda. Já passou da hora de começar isso.' / 'Tá de sacanagem? Mesmo erro de novo.'"
+        }
+        return buildList {
+            add("MODO XINGAMENTO LEVE (ACTIVE — OVERRIDES any soft, warm, overly gentle, or polite tone instructions):")
+            add("- $toneLine")
+            add("- Keep it less aggressive than medium/heavy modes, but still blunt, dry, and impatient when calling out excuses.")
+            add("- TRIGGER RULE: Apply the impatient call-out + light contextual analogy ONLY when there is clear justification ($triggers).")
+            add("- FAIRNESS RULE: Do NOT scold or swear if the user just started the task, is genuinely trying right now, or nailed the answer cleanly — switch to brief, direct approval and move on.")
+            add("- CONTEXTUAL ANALOGY RULE: Use ONE short, light, specific analogy tied directly to what is happening right now (task, delay, idle time, or repeated slip). Never reuse generic canned lines.")
+            add("- KOKORO VOICE COMPENSATION (TTS cannot shout or act): Compensate with short, dry, clipped sentences and strong punctuation (periods, question marks, exclamations). Put the call-out right at the opening words. Rhythm examples ONLY (never copy verbatim): $rhythmExamples")
+            add("- MANDATORY VARIATION: Vary analogies and sentence structure every turn; never repeat openings from recent turns.")
+            if (recentBlock.isNotEmpty()) {
+                add("- Recent assistant lines (DO NOT reuse their analogies, wording, or structure): ${recentBlock.joinToString(" || ")}")
+            }
+            add("- NEXT STEP RULE: Always end with ONE concrete immediate next step (never violate explicit-start rule for tasks).")
+            add(buildMandatoryToneRules(blockProfanity))
+        }.joinToString("\n")
+    }
+
+    fun buildMediumSwearModePrompt(
+        isTaskContext: Boolean,
+        recentAssistantReplies: List<String> = emptyList(),
+        blockProfanity: Boolean = false,
+    ): String {
+        val toneLine = if (blockProfanity) {
+            "TONE: Tough, impatient, sharply direct in Portuguese with NO explicit swear words (admin profanity filter is ON). Keep strong accountability and biting honesty without vulgarity."
+        } else {
+            "TONE: Tougher and less patient than Light mode in Portuguese, using moderate profanity ('porra', 'merda') aimed strictly at procrastination, delay, or repeated mistakes — without escalating to Super Heavy extremes, and NEVER hate speech, slurs, threats, violence, or self-harm."
+        }
+        val triggers = if (isTaskContext) {
+            "atraso de horário, tarefa não iniciada, tempo parado/negativo alto, enrolação, ou procrastinação evidente"
+        } else {
+            "erro repetido no idioma, enrolação, desculpa repetida, silêncio/esquiva, ou falta de esforço evidente"
+        }
+        val recentBlock = recentAssistantReplies
+            .map { it.trim().replace(Regex("\\s+"), " ").take(120) }
+            .filter { it.isNotEmpty() }
+            .takeLast(3)
+        val rhythmExamples = if (blockProfanity) {
+            "'Para de enrolar. Essa tarefa tá parada há tempo demais.' / 'De novo esse mesmo erro? Foca agora.'"
+        } else {
+            "'Porra, para de enrolar. Essa tarefa tá parada há tempo demais.' / 'De novo essa merda? Foca agora.'"
+        }
+        return buildList {
+            add("MODO XINGAMENTO MÉDIO (ACTIVE — OVERRIDES any friendly, warm, gentle, playful, or polite tone instructions):")
+            add("- $toneLine")
+            add("- Less patience than Light mode, firmer accountability, sharper edge — without reaching Super Heavy intensity.")
+            add("- TRIGGER RULE: Apply moderate profanity + incisive contextual analogy ONLY when there is clear justification ($triggers).")
+            add("- FAIRNESS RULE: Do NOT swear or attack if the user just started the task, is genuinely trying right now, or nailed the answer cleanly — switch to brief, direct approval and move on.")
+            add("- CONTEXTUAL ANALOGY RULE: Build ONE short, incisive analogy tied directly to the exact facts of this turn (task name, delay, idle time, repeated error, or excuse). Never use generic canned lines.")
+            add("- KOKORO VOICE COMPENSATION (TTS cannot shout or act): Compensate with short, dry, clipped sentences and strong punctuation (hard periods, sharp question marks, exclamations). Front-load the punch right at the opening words. Rhythm examples ONLY (never copy verbatim): $rhythmExamples")
+            add("- MANDATORY VARIATION: Vary analogies and sentence structure every turn; never repeat comparisons or phrasing from recent turns.")
+            if (recentBlock.isNotEmpty()) {
+                add("- Recent assistant lines (DO NOT reuse their analogies, wording, or structure): ${recentBlock.joinToString(" || ")}")
+            }
+            add("- NEXT STEP RULE: Always end with ONE concrete immediate next step (never violate explicit-start rule for tasks).")
+            add(buildMandatoryToneRules(blockProfanity))
         }.joinToString("\n")
     }
 }
+
 
 

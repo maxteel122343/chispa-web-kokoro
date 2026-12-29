@@ -113,6 +113,7 @@ fun SettingsScreen(
     onSetVoiceSilenceProfile: (com.example.data.model.VoiceSilenceProfile) -> Unit = {},
     onSetShowVoiceLatencyDebug: (Boolean) -> Unit = {},
     onSetHeavySwearMode: (Boolean) -> Unit = {},
+    onSetHeavySwearLevel: (com.example.data.model.SwearModeLevel) -> Unit = {},
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
     onSetTutorKokoroVoiceId: (String) -> Unit,
@@ -742,27 +743,72 @@ fun SettingsScreen(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Modo Xingamento Super Pesado",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            )
-                            Text(
-                                "Tom impaciente com xingamentos e analogias duras do contexto quando houver atraso, enrolação ou erro repetido. Desligável por voz ou aqui.",
-                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Modo Xingamento",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                )
+                                Text(
+                                    "Tom impaciente com analogias do contexto quando houver atraso, enrolação ou erro repetido. Desligável por voz ou aqui.",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                                )
+                                if (preferences.heavySwearModeEnabled && preferences.adminFilterConfig.blockProfanityTerms) {
+                                    Text(
+                                        "Aviso: o filtro de palavrões do Admin está ativo (nenhum nível usa palavrão explícito).",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaSpark),
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = preferences.heavySwearModeEnabled,
+                                onCheckedChange = onSetHeavySwearMode,
+                                modifier = Modifier.testTag("settings_heavy_swear_mode_switch"),
+                                colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
                             )
                         }
-                        Switch(
-                            checked = preferences.heavySwearModeEnabled,
-                            onCheckedChange = onSetHeavySwearMode,
-                            modifier = Modifier.testTag("settings_heavy_swear_mode_switch"),
-                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
-                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            com.example.data.model.SwearModeLevel.entries.forEach { level ->
+                                val selected = preferences.heavySwearLevel == level
+                                Surface(
+                                    onClick = { onSetHeavySwearLevel(level) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) ChispaSpark else ChispaCream,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (selected) ChispaSpark else ChispaBorder,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_swear_level_${level.name.lowercase()}"),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Text(
+                                            text = level.label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (selected) Color.White else ChispaInk,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                 }

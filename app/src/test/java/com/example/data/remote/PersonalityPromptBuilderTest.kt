@@ -47,4 +47,103 @@ class PersonalityPromptBuilderTest {
         assertFalse(prompt.contains("merda", ignoreCase = true))
         assertFalse(prompt.contains("Recent assistant lines"))
     }
+
+    @Test
+    fun lightAndMediumModesRespectRulesAndProfanityFilter() {
+        val light = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.LIGHT,
+            isTaskContext = true,
+            recentAssistantReplies = listOf("Anterior A"),
+            blockProfanity = false,
+        )
+        assertTrue(light.contains("MODO XINGAMENTO LEVE"))
+        assertTrue(light.contains("tá de sacanagem"))
+        assertTrue(light.contains("KOKORO VOICE COMPENSATION"))
+        assertTrue(light.contains("MANDATORY IN-CHARACTER & NO-META RULES"))
+        assertTrue(light.contains("me xinga"))
+        assertTrue(light.contains("Anterior A"))
+        assertFalse(light.contains("caralho", ignoreCase = true))
+
+        val lightFiltered = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.LIGHT,
+            isTaskContext = false,
+            blockProfanity = true,
+        )
+        assertTrue(lightFiltered.contains("MANDATORY IN-CHARACTER & NO-META RULES"))
+        assertFalse(lightFiltered.contains("porra", ignoreCase = true))
+        assertFalse(lightFiltered.contains("merda", ignoreCase = true))
+
+        val medium = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.MEDIUM,
+            isTaskContext = true,
+            blockProfanity = false,
+        )
+        assertTrue(medium.contains("MODO XINGAMENTO MÉDIO"))
+        assertTrue(medium.contains("merda"))
+        assertTrue(medium.contains("NEXT STEP RULE"))
+        assertTrue(medium.contains("MANDATORY IN-CHARACTER & NO-META RULES"))
+        assertFalse(medium.contains("caralho", ignoreCase = true))
+
+        val mediumFiltered = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.MEDIUM,
+            isTaskContext = false,
+            blockProfanity = true,
+        )
+        assertTrue(mediumFiltered.contains("MANDATORY IN-CHARACTER & NO-META RULES"))
+        assertFalse(mediumFiltered.contains("porra", ignoreCase = true))
+        assertFalse(mediumFiltered.contains("merda", ignoreCase = true))
+    }
+
+    @Test
+    fun superHeavyDispatchMatchesExistingPromptAndAdminDefaultsOff() {
+        val dispatched = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,
+            isTaskContext = true,
+            recentAssistantReplies = listOf("Old line"),
+            blockProfanity = false,
+        )
+        val direct = PersonalityPromptBuilder.buildHeavySwearModePrompt(
+            isTaskContext = true,
+            recentAssistantReplies = listOf("Old line"),
+            blockProfanity = false,
+        )
+        assertTrue(dispatched == direct)
+        assertTrue(dispatched.contains("MANDATORY IN-CHARACTER & NO-META RULES"))
+
+        val defaultAdmin = com.example.data.model.AdminFilterConfig()
+        assertFalse(defaultAdmin.blockProfanityTerms)
+        assertFalse(defaultAdmin.hasActiveRestrictions())
+        assertTrue(
+            com.example.data.model.SwearModeLevel.fromName(null) ==
+                com.example.data.model.SwearModeLevel.SUPER_HEAVY,
+        )
+    }
+
+    @Test
+    fun explicitRoastRequestPrependsTopPriorityOverrideAndRespectsFilter() {
+        assertTrue(PersonalityPromptBuilder.isExplicitRoastRequest("me xinga"))
+        assertTrue(PersonalityPromptBuilder.isExplicitRoastRequest("Chispa, xinga eu agora!"))
+        assertTrue(PersonalityPromptBuilder.isExplicitRoastRequest("me esculacha"))
+        assertFalse(PersonalityPromptBuilder.isExplicitRoastRequest("qual minha próxima tarefa?"))
+
+        val prompt = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,
+            isTaskContext = false,
+            blockProfanity = false,
+            explicitRoastRequested = true,
+        )
+        assertTrue(prompt.startsWith("TOP-PRIORITY OVERRIDE"))
+        assertTrue(prompt.contains("DO NOT translate their request"))
+        assertTrue(prompt.contains("MODO XINGAMENTO SUPER PESADO"))
+
+        val filtered = PersonalityPromptBuilder.buildSwearModePrompt(
+            level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,
+            isTaskContext = false,
+            blockProfanity = true,
+            explicitRoastRequested = true,
+        )
+        assertTrue(filtered.startsWith("TOP-PRIORITY OVERRIDE"))
+        assertFalse(filtered.contains("porra", ignoreCase = true))
+        assertFalse(filtered.contains("merda", ignoreCase = true))
+    }
 }

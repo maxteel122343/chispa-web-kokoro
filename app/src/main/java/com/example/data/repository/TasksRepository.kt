@@ -93,6 +93,9 @@ class TasksRepository(
                 idleMinutes = idleMins,
                 agendaSummary = agendaSummary,
                 responseLanguageName = langName,
+                heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                heavySwearLevel = prefs.heavySwearLevel,
+                blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
             )
         },
         generateBacktimeReply = { singleFact, tone, shortTaskTitle, userActivity ->
@@ -104,6 +107,9 @@ class TasksRepository(
                 shortTaskTitle = shortTaskTitle,
                 userActivity = userActivity,
                 responseLanguageName = langName,
+                heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                heavySwearLevel = prefs.heavySwearLevel,
+                blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
             )
         },
     )
@@ -676,6 +682,9 @@ class TasksRepository(
                 session = guidedSession,
                 userText = clean,
                 responseLanguageName = langName,
+                heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                heavySwearLevel = prefs.heavySwearLevel,
+                blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
             )
         }?.takeIf { it.isNotBlank() } ?: buildGuidedFallbackMessage(guidedSession, nextTurn)
 
@@ -1095,6 +1104,7 @@ class TasksRepository(
                 dailyPacks = lousaSnap.dailyPacks,
                 activeDailyPackId = lousaSnap.activeDailyPackId,
                 heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                heavySwearLevel = prefs.heavySwearLevel,
                 blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
             )
 
@@ -1301,6 +1311,7 @@ class TasksRepository(
                 dailyPacks = lousaSnap.dailyPacks,
                 activeDailyPackId = lousaSnap.activeDailyPackId,
                 heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                heavySwearLevel = prefs.heavySwearLevel,
                 blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
                 onFirstToken = {
                     if (firstTokenMs == null) {

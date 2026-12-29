@@ -15,6 +15,7 @@ import com.example.data.model.ReaderBlockStats
 import com.example.data.model.ReaderContentDisplay
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.RoastIntensity
+import com.example.data.model.SwearModeLevel
 import com.example.data.model.TtsVoiceMode
 import com.example.data.model.UserPreferences
 import com.example.data.model.VoiceSilenceProfile
@@ -46,6 +47,7 @@ class PreferencesStore(private val context: Context) {
         val VOICE_SILENCE_PROFILE = stringPreferencesKey("voice_silence_profile")
         val SHOW_VOICE_LATENCY_DEBUG = booleanPreferencesKey("show_voice_latency_debug")
         val HEAVY_SWEAR_MODE = booleanPreferencesKey("heavy_swear_mode_enabled")
+        val HEAVY_SWEAR_LEVEL = stringPreferencesKey("heavy_swear_level")
         val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
         val KOKORO_VOICE_IDS = stringPreferencesKey("kokoro_voice_ids_json")
         val TUTOR_KOKORO_VOICE_ID = stringPreferencesKey("tutor_kokoro_voice_id")
@@ -115,6 +117,7 @@ class PreferencesStore(private val context: Context) {
             voiceSilenceProfile = VoiceSilenceProfile.fromName(prefs[Keys.VOICE_SILENCE_PROFILE]),
             showVoiceLatencyDebug = prefs[Keys.SHOW_VOICE_LATENCY_DEBUG] ?: false,
             heavySwearModeEnabled = prefs[Keys.HEAVY_SWEAR_MODE] ?: false,
+            heavySwearLevel = SwearModeLevel.fromName(prefs[Keys.HEAVY_SWEAR_LEVEL]),
             ttsVoiceMode = voiceMode,
             kokoroVoiceIds = parsedVoices,
             tutorKokoroVoiceId = prefs[Keys.TUTOR_KOKORO_VOICE_ID].orEmpty(),
@@ -179,6 +182,10 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setHeavySwearMode(enabled: Boolean) {
         context.chispaDataStore.edit { it[Keys.HEAVY_SWEAR_MODE] = enabled }
+    }
+
+    suspend fun setHeavySwearLevel(level: SwearModeLevel) {
+        context.chispaDataStore.edit { it[Keys.HEAVY_SWEAR_LEVEL] = level.name }
     }
 
     suspend fun setTtsVoiceMode(mode: TtsVoiceMode) {

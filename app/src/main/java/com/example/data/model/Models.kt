@@ -460,6 +460,18 @@ data class AdminFilterConfig(
             customFilterNote.isNotBlank()
 }
 
+enum class SwearModeLevel(val label: String) {
+    LIGHT("Leve"),
+    MEDIUM("Médio"),
+    SUPER_HEAVY("Super Pesado"),
+    ;
+
+    companion object {
+        fun fromName(raw: String?): SwearModeLevel =
+            entries.firstOrNull { it.name == raw } ?: SUPER_HEAVY
+    }
+}
+
 data class UserPreferences(
     val nativeLanguage: String = DEFAULT_MY_LANGUAGE_CODE,
     val explanationLanguage: String = "",
@@ -470,6 +482,7 @@ data class UserPreferences(
     val voiceSilenceProfile: VoiceSilenceProfile = VoiceSilenceProfile.BALANCED,
     val showVoiceLatencyDebug: Boolean = false,
     val heavySwearModeEnabled: Boolean = false,
+    val heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
     val tutorKokoroVoiceId: String = "",
