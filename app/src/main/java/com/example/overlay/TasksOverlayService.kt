@@ -814,7 +814,8 @@ class TasksOverlayService :
         _continuousVoiceActive.value = true
         _voiceError.value = null
         reopenAfterTts = false
-        // Pré-aquece e mantém servidor Kokoro acordado enquanto o modo voz contínuo estiver ativo
+        // Pré-aquece e mantém servidor Kokoro e API do Qwen acordados enquanto o modo voz contínuo estiver ativo
+        app.apiClient.startKeepAlive(serviceScope, owner = "overlay")
         serviceScope.launch {
             val prefs = app.preferencesStore.current()
             if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI) {
@@ -829,6 +830,7 @@ class TasksOverlayService :
         reopenAfterTts = false
         restartVoiceJob?.cancel()
         restartVoiceJob = null
+        app.apiClient.stopKeepAlive(owner = "overlay")
         ttsClient.stopKeepAlive()
         speechEngine.stopListening()
         ttsClient.stopAll()

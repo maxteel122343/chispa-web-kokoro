@@ -118,6 +118,8 @@ fun SettingsScreen(
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
     onSetTutorKokoroVoiceId: (String) -> Unit,
+    onSetDuoModeEnabled: (Boolean) -> Unit = {},
+    onSetDuoSecondaryKokoroVoiceId: (String) -> Unit = {},
     onLoadKokoroVoices: () -> Unit,
     onAddMemory: (String, MemoryCategory) -> Unit,
     onDeleteMemory: (Long) -> Unit,
@@ -142,6 +144,7 @@ fun SettingsScreen(
     var showExplanationMenu by remember { mutableStateOf(false) }
     var showKokoroMenu by remember { mutableStateOf(false) }
     var showTutorKokoroMenu by remember { mutableStateOf(false) }
+    var showDuoPartnerKokoroMenu by remember { mutableStateOf(false) }
     var showCategoryMenu by remember { mutableStateOf(false) }
     var newMemoryText by remember { mutableStateOf("") }
     var newMemoryCategory by remember { mutableStateOf(MemoryCategory.RECURRING_ERROR) }
@@ -170,6 +173,35 @@ fun SettingsScreen(
     }
     val pmSantaAvailable = remember(kokoroVoices) {
         kokoroVoices.any { it.id.equals(KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID, ignoreCase = true) }
+    }
+    val resolvedDuoPartnerVoiceId = remember(
+        preferences.duoSecondaryKokoroVoiceId,
+        resolvedTutorVoiceId,
+        preferences.explanationLanguage,
+        preferences.nativeLanguage,
+        kokoroVoices,
+    ) {
+        KokoroHelpers.resolveDefaultDuoPartnerVoice(
+            availableVoices = kokoroVoices,
+            explanationLanguageCode = preferences.effectiveExplanationLanguageCode(),
+            primaryTutorVoiceId = resolvedTutorVoiceId,
+            savedPartnerVoiceId = preferences.duoSecondaryKokoroVoiceId,
+        ).orEmpty()
+    }
+    val selectedDuoPartnerVoiceLabel = remember(resolvedDuoPartnerVoiceId, kokoroVoices, preferences.duoSecondaryKokoroVoiceId) {
+        when {
+            preferences.duoSecondaryKokoroVoiceId.isBlank() && resolvedDuoPartnerVoiceId.isNotBlank() -> {
+                val match = kokoroVoices.firstOrNull { it.id.equals(resolvedDuoPartnerVoiceId, ignoreCase = true) }
+                val suffix = match?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
+                    ?: "${KokoroHelpers.kokoroVoiceFlag(resolvedDuoPartnerVoiceId)} $resolvedDuoPartnerVoiceId"
+                "Automática (distinta) · $suffix"
+            }
+            resolvedDuoPartnerVoiceId.isNotBlank() ->
+                kokoroVoices.firstOrNull { it.id.equals(resolvedDuoPartnerVoiceId, ignoreCase = true) }
+                    ?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
+                    ?: "${KokoroHelpers.kokoroVoiceFlag(resolvedDuoPartnerVoiceId)} ${KokoroHelpers.kokoroLanguageName(resolvedDuoPartnerVoiceId)} · $resolvedDuoPartnerVoiceId"
+            else -> "Selecione a voz do 2º fogo"
+        }
     }
     val selectedTutorVoiceLabel = remember(resolvedTutorVoiceId, kokoroVoices, preferences.tutorKokoroVoiceId, pmSantaAvailable) {
         when {
@@ -804,6 +836,87 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    androidx.compose.material3.HorizontalDivider(color = ChispaBorder)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Modo Duo (2º fogo)",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                )
+                                Text(
+                                    "Quando a impaciência sobe, a Voz A chama um segundo fogo mais agressivo com outra voz Kokoro e troca rápida de falas.",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                                )
+                            }
+                            Switch(
+                                checked = preferences.duoModeEnabled,
+                                onCheckedChange = onSetDuoModeEnabled,
+                                modifier = Modifier.testTag("settings_duo_mode_switch"),
+                                colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                            )
+                        }
+
+                        if (preferences.duoModeEnabled) {
+                            Text(
+                                text = "Voz do 2º personagem (Voz B)",
+                                style = MaterialTheme.typography.labelMedium.copy(color = ChispaInk),
+                            )
+                            Surface(
+                                onClick = {
+                                    if (kokoroVoices.isEmpty()) onLoadKokoroVoices()
+                                    showDuoPartnerKokoroMenu = true
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_duo_voice_picker"),
+                                shape = RoundedCornerShape(12.dp),
+                                color = ChispaCream,
+                                border = BorderStroke(1.dp, ChispaBorder),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        selectedDuoPartnerVoiceLabel,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Icon(
+                                        Icons.Default.ExpandMore,
+                                        contentDescription = "Abrir seletor de voz do segundo personagem",
+                                    )
+                                }
+                            }
+                        }
+
+                        if (showDuoPartnerKokoroMenu) {
+                            KokoroVoicePickerSheet(
+                                title = "Voz do 2º fogo (Voz B)",
+                                subtitle = "Escolha uma voz Kokoro diferente da Voz A",
+                                voices = kokoroVoices,
+                                selectedVoiceId = resolvedDuoPartnerVoiceId,
+                                preferredLanguageCode = preferences.effectiveExplanationLanguageCode(),
+                                isLoading = isLoadingKokoroVoices,
+                                errorMessage = kokoroVoicesError,
+                                allowDefaultOption = true,
+                                isUsingDefault = preferences.duoSecondaryKokoroVoiceId.isBlank(),
+                                onSelectDefault = { onSetDuoSecondaryKokoroVoiceId("") },
+                                onSelectVoice = { voice -> onSetDuoSecondaryKokoroVoiceId(voice.id) },
+                                onRefresh = onLoadKokoroVoices,
+                                onDismiss = { showDuoPartnerKokoroMenu = false },
+                            )
                         }
                     }
 

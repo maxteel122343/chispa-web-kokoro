@@ -20,7 +20,12 @@ import com.example.data.model.TutorSpeechSection
 import com.example.data.reader.ReaderTranslationValidator
 import com.example.data.reader.ReaderWordEngine
 import com.example.data.reader.TranslationCompletion
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -37,7 +42,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 @Serializable
@@ -89,6 +96,13 @@ data class TutorRequestPayload(
     val waterHits: Int = 0,
     val woodFeeds: Int = 0,
     val recentPropContext: String = "",
+    val duoModeEnabled: Boolean = false,
+    val duoPartnerVisible: Boolean = false,
+    val duoPartnerFuelLevel: Float = 0.72f,
+    val duoPartnerWoodFeeds: Int = 0,
+    val duoPartnerWaterHits: Int = 0,
+    val duoPrimaryName: String = com.example.data.model.DUO_PRIMARY_NAME,
+    val duoPartnerName: String = com.example.data.model.DUO_PARTNER_NAME,
 )
 
 data class FlashcardsGenerationResult(
@@ -114,9 +128,25 @@ class ChispaApiClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val qwenBaseUrl = "https://api.uncensoredllm.ai/v1/chat/completions"
+    private val qwenModelsUrl = "https://api.uncensoredllm.ai/v1/models"
     private val qwenModel = "qwen4-35b-a3b-uncensored"
+    private val activeRequests = AtomicInteger(0)
+    @Volatile
+    private var lastRequestActivityMs = 0L
+    private val keepAliveJobs = ConcurrentHashMap<String, Job>()
+    private val warmupClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
 
     companion object {
+        const val DEFAULT_QWEN_KEEP_ALIVE_MS = 90_000L
+        private const val MAX_PROMPT_MEMORIES = 6
+        private const val MAX_PROMPT_EXPRESSIONS = 5
+        private const val MAX_LIVE_PROMPT_MEMORIES = 4
+        private const val MAX_LIVE_PROMPT_EXPRESSIONS = 3
         private val fillerWords = setOf("uh", "um", "er", "ah", "eh", "hmm", "tipo", "entao")
 
         /**
@@ -166,12 +196,67 @@ class ChispaApiClient(
             !trimmed.uppercase().startsWith("YOUR_")
     }
 
+    /**
+     * Ping HTTP leve no endpoint /v1/models usando o mesmo ConnectionPool para aquecer
+     * DNS+TCP+TLS da API do Qwen antes da primeira fala ou após ociosidade, sem gastar tokens.
+     */
+    suspend fun warmupPing() = withContext(Dispatchers.IO) {
+        val apiKey = BuildConfig.QWEN_API_KEY.trim()
+        if (!isConfiguredKey(apiKey)) return@withContext
+        val now = System.currentTimeMillis()
+        if (activeRequests.get() > 0 || (lastRequestActivityMs > 0L && now - lastRequestActivityMs < 30_000L)) {
+            return@withContext
+        }
+        runCatching {
+            val request = Request.Builder()
+                .url(qwenModelsUrl)
+                .addHeader("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+            warmupClient.newCall(request).execute().use { resp ->
+                resp.body?.close()
+            }
+            lastRequestActivityMs = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Mantém a conexão TLS/HTTP com o Qwen aquecida enquanto o modo voz (Foguinho ou Overlay)
+     * estiver ativo. Cada tela usa seu próprio [owner] para não cancelar o keep-alive da outra.
+     */
+    fun startKeepAlive(
+        scope: CoroutineScope,
+        owner: String = "default",
+        intervalMs: Long = DEFAULT_QWEN_KEEP_ALIVE_MS,
+    ) {
+        if (!isLiveAiEnabled()) return
+        keepAliveJobs.remove(owner)?.cancel()
+        val job = scope.launch(Dispatchers.IO) {
+            warmupPing()
+            while (isActive) {
+                delay(intervalMs)
+                if (!isActive) break
+                warmupPing()
+            }
+        }
+        keepAliveJobs[owner] = job
+    }
+
+    fun stopKeepAlive(owner: String = "default") {
+        keepAliveJobs.remove(owner)?.cancel()
+    }
+
     suspend fun requestTutorReply(payload: TutorRequestPayload): TutorReply =
         withContext(Dispatchers.IO) {
             val raw = callQwen(
                 messages = buildTutorMessages(payload),
                 temperature = tutorTemperature(payload),
-                maxTokens = if (payload.conversationMode) 145 else 235,
+                maxTokens = when {
+                    payload.duoModeEnabled && payload.conversationMode -> 225
+                    payload.duoModeEnabled -> 300
+                    payload.conversationMode -> 145
+                    else -> 235
+                },
             )
             if (raw.isNullOrBlank()) {
                 buildLocalFallbackReply(payload)
@@ -197,7 +282,7 @@ class ChispaApiClient(
         var latestWrong = ""
         var latestSuggested = ""
         val extractor = TutorReplyStreamExtractor(
-            minFirstSentenceChars = 10,
+            minFirstSentenceChars = 7,
             minSentenceChars = 16,
             onMetadata = { moodTag, wrong, suggested ->
                 latestWrong = wrong
@@ -215,7 +300,12 @@ class ChispaApiClient(
         val raw = callQwenStreaming(
             messages = buildTutorMessages(payload),
             temperature = tutorTemperature(payload),
-            maxTokens = if (payload.conversationMode) 145 else 235,
+            maxTokens = when {
+                payload.duoModeEnabled && payload.conversationMode -> 225
+                payload.duoModeEnabled -> 300
+                payload.conversationMode -> 145
+                else -> 235
+            },
             onDelta = { delta ->
                 if (!firstTokenSeen) {
                     firstTokenSeen = true
@@ -242,8 +332,10 @@ class ChispaApiClient(
 
     private fun buildTutorMessages(payload: TutorRequestPayload): List<ChatHistoryTurn> = buildList {
         add(ChatHistoryTurn("system", buildSystemPrompt(payload)))
-        payload.recentHistory.takeLast(if (payload.conversationMode) 6 else 8).forEach {
-            add(ChatHistoryTurn(it.role, it.content.take(300)))
+        val maxTurns = if (payload.conversationMode) 4 else 8
+        val maxChars = if (payload.conversationMode) 200 else 300
+        payload.recentHistory.takeLast(maxTurns).forEach {
+            add(ChatHistoryTurn(it.role, it.content.take(maxChars)))
         }
         add(
             ChatHistoryTurn(
@@ -450,24 +542,31 @@ class ChispaApiClient(
             .post(bodyJson.toString().toRequestBody(jsonMediaType))
             .build()
 
-        return runCatching {
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                val rawBody = response.body?.string() ?: return@use null
-                val root = json.parseToJsonElement(rawBody).jsonObject
-                root["choices"]
-                    ?.jsonArray
-                    ?.firstOrNull()
-                    ?.jsonObject
-                    ?.get("message")
-                    ?.jsonObject
-                    ?.get("content")
-                    ?.jsonPrimitive
-                    ?.contentOrNull
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-            }
-        }.getOrNull()
+        activeRequests.incrementAndGet()
+        lastRequestActivityMs = System.currentTimeMillis()
+        return try {
+            runCatching {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val rawBody = response.body?.string() ?: return@use null
+                    val root = json.parseToJsonElement(rawBody).jsonObject
+                    root["choices"]
+                        ?.jsonArray
+                        ?.firstOrNull()
+                        ?.jsonObject
+                        ?.get("message")
+                        ?.jsonObject
+                        ?.get("content")
+                        ?.jsonPrimitive
+                        ?.contentOrNull
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
+        } finally {
+            activeRequests.decrementAndGet()
+            lastRequestActivityMs = System.currentTimeMillis()
+        }
     }
 
     /**
@@ -510,30 +609,37 @@ class ChispaApiClient(
             .build()
 
         val accumulated = StringBuilder()
-        return runCatching {
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                val source = response.body?.source() ?: return@use null
-                while (!source.exhausted()) {
-                    val line = source.readUtf8Line() ?: break
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
-                    val payload = trimmed.removePrefix("data:").trim()
-                    if (payload == "[DONE]") break
-                    val delta = runCatching {
-                        val root = json.parseToJsonElement(payload).jsonObject
-                        val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-                        choice?.get("delta")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
-                            ?: choice?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
-                    }.getOrNull()
-                    if (!delta.isNullOrEmpty()) {
-                        accumulated.append(delta)
-                        onDelta(delta)
+        activeRequests.incrementAndGet()
+        lastRequestActivityMs = System.currentTimeMillis()
+        return try {
+            runCatching {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val source = response.body?.source() ?: return@use null
+                    while (!source.exhausted()) {
+                        val line = source.readUtf8Line() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
+                        val payload = trimmed.removePrefix("data:").trim()
+                        if (payload == "[DONE]") break
+                        val delta = runCatching {
+                            val root = json.parseToJsonElement(payload).jsonObject
+                            val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+                            choice?.get("delta")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                                ?: choice?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                        }.getOrNull()
+                        if (!delta.isNullOrEmpty()) {
+                            accumulated.append(delta)
+                            onDelta(delta)
+                        }
                     }
+                    accumulated.toString().trim().takeIf { it.isNotEmpty() }
                 }
-                accumulated.toString().trim().takeIf { it.isNotEmpty() }
-            }
-        }.getOrNull()
+            }.getOrNull()
+        } finally {
+            activeRequests.decrementAndGet()
+            lastRequestActivityMs = System.currentTimeMillis()
+        }
     }
 
     /**
@@ -645,7 +751,8 @@ class ChispaApiClient(
             """.trimIndent()
         } ?: "Active grammar voice continuation: None."
 
-        val recentMemories = p.memories.take(16)
+        val memLimit = if (p.conversationMode) MAX_LIVE_PROMPT_MEMORIES else MAX_PROMPT_MEMORIES
+        val recentMemories = selectRelevantMemories(p.memories, p.userText, memLimit)
         val memoriesSection = if (recentMemories.isNotEmpty()) {
             "ACTIVE TUTOR MEMORIES (weave naturally into your reaction or follow-up frequently — do NOT ignore them!):\n" +
                 recentMemories.joinToString("\n") { "- [${it.category}] ${it.content}" }
@@ -653,7 +760,8 @@ class ChispaApiClient(
             "Relevant tutor memories: None recorded yet."
         }
 
-        val recentExpressions = p.savedExpressions.take(12)
+        val exprLimit = if (p.conversationMode) MAX_LIVE_PROMPT_EXPRESSIONS else MAX_PROMPT_EXPRESSIONS
+        val recentExpressions = selectRelevantExpressions(p.savedExpressions, p.userText, exprLimit)
         val expressionsSection = if (recentExpressions.isNotEmpty()) {
             "EXPRESSION MEMORY BANK (expressions the learner practiced, got corrected on, or saved — ACTIVELY bring back 1 relevant expression inside [ROAST], [CORREÇÃO], or [DESAFIO] to reinforce real recall!):\n" +
                 recentExpressions.joinToString("\n") { "- $it" }
@@ -784,19 +892,36 @@ class ChispaApiClient(
             } else {
                 "No saved memories yet — call out stalling, wasted time, or asking for a roast instead of practicing ${p.targetLanguageName}."
             }
-            return listOf(
-                swearHeader,
-                memoriesBrief,
-                "- Explanation/response language: ${p.explanationLanguageName} (${p.explanationLanguageCode}).",
-                "- Never use asterisks (*), markdown bold/italics, emojis, or bullet symbols.",
-                "- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:",
-                "[HUMOR] angry",
-                "[ERRADO] none",
-                "[CERTO] none",
-                "[ROAST] Short, dry, clipped heavy call-out + sharp contextual analogy in ${p.explanationLanguageName} right from the very first words.",
-                "[CORREÇÃO] none",
-                "[DESAFIO] One dry, impatient, concrete next step in ${p.explanationLanguageName} pushing them to act right now (no meta comments, no playful tone).",
-            ).joinToString("\n")
+            return if (p.duoModeEnabled) {
+                listOf(
+                    swearHeader,
+                    memoriesBrief,
+                    "- Explanation/response language: ${p.explanationLanguageName} (${p.explanationLanguageCode}).",
+                    "- Never use asterisks (*), markdown bold/italics, emojis, or bullet symbols.",
+                    buildDuoModeSection(p),
+                    "- Output short alternating lines using ONLY [VOZ_A] and [VOZ_B] (plus [HUMOR] angry, [ERRADO] none, [CERTO] none):",
+                    "[VOZ_A] Short, dry call-out in ${p.explanationLanguageName} summoning Voz B right away.",
+                    "[VOZ_B] Even more aggressive short comeback in ${p.explanationLanguageName} — brief mutual roast allowed, then pressure the user.",
+                    "[VOZ_A] Short snap back and direct next step in ${p.explanationLanguageName}.",
+                    "[HUMOR] angry",
+                    "[ERRADO] none",
+                    "[CERTO] none",
+                ).joinToString("\n")
+            } else {
+                listOf(
+                    swearHeader,
+                    memoriesBrief,
+                    "- Explanation/response language: ${p.explanationLanguageName} (${p.explanationLanguageCode}).",
+                    "- Never use asterisks (*), markdown bold/italics, emojis, or bullet symbols.",
+                    "- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text (put [ROAST] FIRST so voice starts immediately):",
+                    "[ROAST] Short, dry, clipped heavy call-out + sharp contextual analogy in ${p.explanationLanguageName} right from the very first words.",
+                    "[HUMOR] angry",
+                    "[ERRADO] none",
+                    "[CERTO] none",
+                    "[CORREÇÃO] none",
+                    "[DESAFIO] One dry, impatient, concrete next step in ${p.explanationLanguageName} pushing them to act right now (no meta comments, no playful tone).",
+                ).joinToString("\n")
+            }
         }
 
         return buildList {
@@ -868,32 +993,153 @@ class ChispaApiClient(
                 add("- PRIORITY REMINDER: MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()} overrides any soft, warm, playful, or meta tutor cues. No comments about the mode or testing.")
             }
 
-            add("- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text:")
-            add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute (happy = nailed it/warm/excited, angry = fierce roast or persistent push, sad = silence/low fuel/hurt, disgust = very ugly painful error, curious = intrigued by an unexpected answer/wanting details, cute = pleading for wood/sweet effort/adorable teasing).")
-            add("[ERRADO] Exact short phrase in ${p.targetLanguageName} the learner said wrong (max 10 words), or none if they spoke well.")
-            add("[CERTO] Exact short natural corrected phrase in ${p.targetLanguageName} ONLY (max 12 words), or none if no fix needed.")
-            add(
-                if (p.heavySwearModeEnabled) {
-                    "[ROAST] SHORT, clipped, impatient reaction FIRST in ${p.explanationLanguageName} following MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()} — put the opening punch or contextual analogy RIGHT at the first words, using hard periods/exclamations."
-                } else {
-                    "[ROAST] Expressive personality reaction FIRST in ${p.explanationLanguageName} — react directly to what they actually answered, optionally blending a context-fitting surprise expression or analogy."
-                },
-            )
-            add(
-                if (p.heavySwearModeEnabled) {
-                    "[CORREÇÃO] Brief, direct, no-fluff explanation in ${p.explanationLanguageName} quoting the natural phrase in ${p.targetLanguageName} (or none if no error — NO warm praise or filler)."
-                } else {
-                    "[CORREÇÃO] THEN give clear, didactic spoken explanation in ${p.explanationLanguageName} saying why and quoting the natural phrase in ${p.targetLanguageName} (or if no error, briefly praise one strong point in ${p.explanationLanguageName})."
-                },
-            )
-            add(
-                if (p.heavySwearModeEnabled) {
-                    "[DESAFIO] If [CERTO] is NOT none, order them bluntly in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} now. If [CERTO] is none, drop ONE direct next step."
-                } else {
-                    "[DESAFIO] If [CERTO] is NOT none, ask the learner in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} out loud right now. If [CERTO] is none, drop a playful follow-up prompt keeping the practice sentence in ${p.targetLanguageName}."
-                },
-            )
+            if (p.duoModeEnabled) {
+                add(buildDuoModeSection(p))
+                add("- OUTPUT FORMAT FOR MODO DUO (rapid voice switching — start with [VOZ_A] so voice begins immediately):")
+                add("- If Voz B is NOT justified on this turn (no irritation, no error, no silence, no excuse, no stalling), output ONLY [VOZ_A] lines (do NOT emit [VOZ_B]).")
+                add("- When Voz B IS justified, emit 4-7 alternating [VOZ_A] and [VOZ_B] lines. Each line MUST be at most 1 short sentence (~5-15 words max) using clipped, dry wording and strong punctuation (periods, question marks, exclamation marks) so Kokoro conveys tension without yelling. Talk TO EACH OTHER for 2-4 lines without addressing the user, then ALWAYS finish turning back TO THE USER with a concrete ${p.targetLanguageName} phrase in double quotes.")
+                add("[VOZ_A] Short first line in ${p.explanationLanguageName} (reacting, losing patience, or calling ${p.duoPartnerName}).")
+                add("[VOZ_B] Short, MORE AGGRESSIVE line in ${p.explanationLanguageName} talking TO ${p.duoPrimaryName} (can snap back/roast ${p.duoPrimaryName}).")
+                add("[VOZ_A] Short reply talking TO ${p.duoPartnerName} about the user (do NOT address the user yet).")
+                add("[VOZ_B] Short reply back to ${p.duoPrimaryName} about the user (do NOT address the user yet).")
+                add("[VOZ_A] Final short line turning back TO THE USER with a concrete command quoting the phrase in ${p.targetLanguageName}.")
+                add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute.")
+                add("[ERRADO] Exact short phrase in ${p.targetLanguageName} the learner said wrong (max 10 words), or none.")
+                add("[CERTO] Exact short natural corrected phrase in ${p.targetLanguageName} ONLY (max 12 words), or none.")
+            } else {
+                add("- You MUST respond using EXACTLY these sections in order, with no extra preamble or closing text (start with [ROAST] so voice starts immediately):")
+                add(
+                    if (p.heavySwearModeEnabled) {
+                        "[ROAST] SHORT, clipped, impatient reaction FIRST in ${p.explanationLanguageName} following MODO XINGAMENTO ${p.heavySwearLevel.label.uppercase()} — put the opening punch or contextual analogy RIGHT at the first words, using hard periods/exclamations."
+                    } else {
+                        "[ROAST] Expressive personality reaction FIRST in ${p.explanationLanguageName} — react directly to what they actually answered, optionally blending a context-fitting surprise expression or analogy."
+                    },
+                )
+                add("[HUMOR] One word only: happy, angry, sad, disgust, curious, or cute (happy = nailed it/warm/excited, angry = fierce roast or persistent push, sad = silence/low fuel/hurt, disgust = very ugly painful error, curious = intrigued by an unexpected answer/wanting details, cute = pleading for wood/sweet effort/adorable teasing).")
+                add("[ERRADO] Exact short phrase in ${p.targetLanguageName} the learner said wrong (max 10 words), or none if they spoke well.")
+                add("[CERTO] Exact short natural corrected phrase in ${p.targetLanguageName} ONLY (max 12 words), or none if no fix needed.")
+                add(
+                    if (p.heavySwearModeEnabled) {
+                        "[CORREÇÃO] Brief, direct, no-fluff explanation in ${p.explanationLanguageName} quoting the natural phrase in ${p.targetLanguageName} (or none if no error — NO warm praise or filler)."
+                    } else {
+                        "[CORREÇÃO] THEN give clear, didactic spoken explanation in ${p.explanationLanguageName} saying why and quoting the natural phrase in ${p.targetLanguageName} (or if no error, briefly praise one strong point in ${p.explanationLanguageName})."
+                    },
+                )
+                add(
+                    if (p.heavySwearModeEnabled) {
+                        "[DESAFIO] If [CERTO] is NOT none, order them bluntly in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} now. If [CERTO] is none, drop ONE direct next step."
+                    } else {
+                        "[DESAFIO] If [CERTO] is NOT none, ask the learner in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} out loud right now. If [CERTO] is none, drop a playful follow-up prompt keeping the practice sentence in ${p.targetLanguageName}."
+                    },
+                )
+            }
         }.joinToString("\n")
+    }
+
+    private fun buildDuoModeSection(p: TutorRequestPayload): String {
+        val fuelAPct = (p.fuelLevel * 100).toInt()
+        val fuelBPct = (p.duoPartnerFuelLevel * 100).toInt()
+        val partnerMuchMoreFed = p.duoPartnerVisible &&
+            ((p.duoPartnerFuelLevel - p.fuelLevel) >= 0.12f || p.duoPartnerWoodFeeds > p.woodFeeds + 1)
+        val primaryMuchMoreFed = p.duoPartnerVisible &&
+            ((p.fuelLevel - p.duoPartnerFuelLevel) >= 0.12f || p.woodFeeds > p.duoPartnerWoodFeeds + 1)
+        val detectedCats = com.example.data.seed.DuoBanterBank.detectCategories(
+            userText = p.userText,
+            isNudge = p.isNudge,
+            consecutiveMistakes = p.consecutiveMistakes,
+            repeatAttemptCount = p.repeatAttemptCount,
+        )
+        val recentAssistantReplies = p.recentHistory
+            .filter { it.role.equals("assistant", ignoreCase = true) }
+            .map { it.content }
+        val summonJustified = p.isNudge ||
+            p.consecutiveMistakes >= 1 ||
+            p.repeatAttemptCount >= 1 ||
+            p.waterHits > p.woodFeeds ||
+            p.duoPartnerVisible ||
+            partnerMuchMoreFed ||
+            primaryMuchMoreFed ||
+            com.example.data.seed.DuoBanterBank.Category.DESCULPA_RECUSA in detectedCats ||
+            com.example.data.seed.DuoBanterBank.Category.ENROLACAO in detectedCats
+        val profanityRule = if (p.adminFilterConfig.blockProfanityTerms) {
+            "- Admin profanity filter is ON: keep the mutual roasting sharp and blunt WITHOUT explicit profanity."
+        } else {
+            "- Short, direct mutual insults/swearing between ${p.duoPrimaryName} and ${p.duoPartnerName} are allowed (e.g., calling each other chata, insuportável, folgado, porra) to heighten tension, while staying brief and immediately redirecting pressure onto the user."
+        }
+        val bankRef = com.example.data.seed.DuoBanterBank.buildPromptReference(
+            recentAssistantReplies = recentAssistantReplies,
+            userText = p.userText,
+            isNudge = p.isNudge,
+            consecutiveMistakes = p.consecutiveMistakes,
+            repeatAttemptCount = p.repeatAttemptCount,
+            blockProfanity = p.adminFilterConfig.blockProfanityTerms,
+            rotationSeed = recentAssistantReplies.size + p.consecutiveMistakes + p.repeatAttemptCount,
+        )
+        return buildList {
+            add("MODO DUO (TWO FLAME CHARACTERS — ${p.duoPrimaryName.uppercase()} & ${p.duoPartnerName.uppercase()}):")
+            add("- Voz A = ${p.duoPrimaryName} (primary flame, life=${fuelAPct}%, woodFeeds=${p.woodFeeds}): starts teaching, loses patience, complains.")
+            add("- Voz B = ${p.duoPartnerName} (second flame, visible=${p.duoPartnerVisible}, life=${fuelBPct}%, woodFeeds=${p.duoPartnerWoodFeeds}): sharper, MORE AGGRESSIVE, cuts in, snaps back, may swear at ${p.duoPrimaryName}.")
+            add("- SUMMON RULE: ONLY call [VOZ_B] when ${p.duoPrimaryName} is clearly irritated (repeated mistake, long silence, excuse/refusal, stalling, water splash, or fuel imbalance), or if ${p.duoPartnerName} is already visible. Current turn flag: ${if (summonJustified) "JUSTIFIED" else "HOLD_BACK_USE_VOZ_A_ONLY"}.")
+            add("- CONVERSATION-WITH-EACH-OTHER RULE: During the 2-4 alternating lines between ${p.duoPrimaryName} and ${p.duoPartnerName}, they talk ONLY TO EACH OTHER about the user (do NOT address the user during those lines), complaining, cursing, or blaming each other. Then ALWAYS snap back to pressuring the user directly.")
+            if (p.isNudge) {
+                add("- SILENCE TRIGGER (HIGH PRIORITY — COMEDIC-AGGRESSIVE BANTER): The user JUST went dead silent! You MUST include [VOZ_B] right away and make ${p.duoPrimaryName} and ${p.duoPartnerName} trade 4 rapid, comically aggressive lines talking ONLY TO EACH OTHER about the silent user (absurd disbelief, blaming each other, jokingly begging to be doused with water or quit), then end with 1 short sharp line turning back to poke the user to speak in ${p.targetLanguageName}.")
+            }
+            add("- LINE LENGTH & KOKORO COMPENSATION: Max 1 short sentence per [VOZ_A]/[VOZ_B] line (~5-15 words). Because TTS cannot shout, convey edge with dry, clipped phrasing and strong punctuation (., ?, !).")
+            add("- STAY IN SCENE: NEVER mention being in Duo mode, having two voices, or having a dialogue.")
+            add(profanityRule)
+            add("- Use Banco Duo as a TONE and vocabulary reference — adapt naturally to the current context instead of copying lines verbatim every turn.")
+            add(bankRef)
+            add("- After any brief spat between ${p.duoPrimaryName} and ${p.duoPartnerName}, ALWAYS return together to give the user a concrete ${p.targetLanguageName} task.")
+            if (partnerMuchMoreFed) {
+                add("- FUEL IMBALANCE (${p.duoPartnerName} has MORE life than ${p.duoPrimaryName}!): ${p.duoPartnerName} MUST call out ${p.duoPrimaryName} for nagging/complaining too much, and ${p.duoPrimaryName} snaps back calling ${p.duoPartnerName} soft or lazy before both push the user.")
+            } else if (primaryMuchMoreFed) {
+                add("- FUEL IMBALANCE (${p.duoPrimaryName} has MORE life than ${p.duoPartnerName}!): ${p.duoPrimaryName} can boast or complain that ${p.duoPartnerName} is weak/underfed and barely pulling weight, and ${p.duoPartnerName} snaps back aggressively before both push the user.")
+            }
+        }.joinToString("\n")
+    }
+
+    private fun selectRelevantMemories(
+        memories: List<MemoryNote>,
+        userText: String,
+        limit: Int,
+    ): List<MemoryNote> {
+        if (memories.size <= limit) return memories
+        val tokens = userText.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 4 }
+            .toSet()
+        if (tokens.isEmpty()) return memories.take(limit)
+        return memories
+            .withIndex()
+            .sortedByDescending { (idx, note) ->
+                val contentLower = note.content.lowercase()
+                val hits = tokens.count { it in contentLower }
+                hits * 100 - idx
+            }
+            .take(limit)
+            .map { it.value }
+    }
+
+    private fun selectRelevantExpressions(
+        expressions: List<String>,
+        userText: String,
+        limit: Int,
+    ): List<String> {
+        if (expressions.size <= limit) return expressions
+        val tokens = userText.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 3 }
+            .toSet()
+        if (tokens.isEmpty()) return expressions.take(limit)
+        return expressions
+            .withIndex()
+            .sortedByDescending { (idx, expr) ->
+                val lower = expr.lowercase()
+                val hits = tokens.count { it in lower }
+                hits * 100 - idx
+            }
+            .take(limit)
+            .map { it.value }
     }
 
 
@@ -960,12 +1206,14 @@ class ChispaApiClient(
 
     private fun parseTutorReply(rawContent: String, p: TutorRequestPayload): TutorReply {
         val cleaned = rawContent.trim()
+        val tagStop = "(?:CERTO|CORRECT|CORRE(?:ÇÃO|CAO|CTION)|ROAST|DESAFIO|CHALLENGE|HUMOR|MOOD|ERRADO|WRONG|VOZ[_\\s]?[AB]|VOICE[_\\s]?[AB])"
         val moodRegex = Regex("\\[(?:HUMOR|MOOD)]\\s*:?\\s*([a-zA-ZÀ-ÿ]+)", RegexOption.IGNORE_CASE)
-        val wrongRegex = Regex("\\[(?:ERRADO|WRONG)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[(?:CERTO|CORRECT|CORRE(?:ÇÃO|CAO|CTION)|ROAST|DESAFIO|CHALLENGE|HUMOR|MOOD)]|\\s*$)", RegexOption.IGNORE_CASE)
-        val rightRegex = Regex("\\[(?:CERTO|CORRECT)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[(?:ERRADO|WRONG|CORRE(?:ÇÃO|CAO|CTION)|ROAST|DESAFIO|CHALLENGE|HUMOR|MOOD)]|\\s*$)", RegexOption.IGNORE_CASE)
-        val corrRegex = Regex("\\[CORRE(?:ÇÃO|CAO|CTION)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[(?:ROAST|DESAFIO|CHALLENGE|HUMOR|MOOD|ERRADO|WRONG|CERTO|CORRECT)]|\\s*$)", RegexOption.IGNORE_CASE)
-        val roastRegex = Regex("\\[ROAST]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[(?:CORRE(?:ÇÃO|CAO|CTION)|DESAFIO|CHALLENGE|HUMOR|MOOD|ERRADO|WRONG|CERTO|CORRECT)]|\\s*$)", RegexOption.IGNORE_CASE)
-        val challRegex = Regex("\\[(?:DESAFIO|CHALLENGE)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[(?:CORRE(?:ÇÃO|CAO|CTION)|ROAST|HUMOR|MOOD|ERRADO|WRONG|CERTO|CORRECT)]|\\s*$)", RegexOption.IGNORE_CASE)
+        val wrongRegex = Regex("\\[(?:ERRADO|WRONG)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[$tagStop]|\\s*$)", RegexOption.IGNORE_CASE)
+        val rightRegex = Regex("\\[(?:CERTO|CORRECT)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[$tagStop]|\\s*$)", RegexOption.IGNORE_CASE)
+        val corrRegex = Regex("\\[CORRE(?:ÇÃO|CAO|CTION)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[$tagStop]|\\s*$)", RegexOption.IGNORE_CASE)
+        val roastRegex = Regex("\\[ROAST]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[$tagStop]|\\s*$)", RegexOption.IGNORE_CASE)
+        val challRegex = Regex("\\[(?:DESAFIO|CHALLENGE)]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[$tagStop]|\\s*$)", RegexOption.IGNORE_CASE)
+        val duoTurnRegex = Regex("\\[(VOZ[_\\s]?[AB]|VOICE[_\\s]?[AB])]\\s*:?\\s*([\\s\\S]*?)(?=\\s*\\[$tagStop]|\\s*$)", RegexOption.IGNORE_CASE)
 
         val explicitMoodTag = moodRegex.find(cleaned)?.groupValues?.get(1)?.trim()
         val strippedWithoutMoodTag = cleaned.replace(moodRegex, "").trim()
@@ -977,31 +1225,59 @@ class ChispaApiClient(
         val cleanWrong = rawWrong.takeUnless { it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-" }.orEmpty()
         val cleanRight = rawRight.takeUnless { it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-" }.orEmpty()
 
+        val duoTurns = duoTurnRegex.findAll(strippedWithoutMoodTag)
+            .mapNotNull { match ->
+                val tag = match.groupValues[1].uppercase()
+                val isPartner = tag.endsWith("B")
+                val line = stripMarkdownForSpeech(match.groupValues[2])
+                    .takeUnless { it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-" }
+                    .orEmpty()
+                if (line.isBlank()) null else com.example.data.model.DuoDialogueTurn(isPartner = isPartner, text = line)
+            }
+            .toList()
+
         val rawCorrection = stripMarkdownForSpeech(corrRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
         val extractedCorrection = rawCorrection.takeUnless {
             it.equals("none", ignoreCase = true) || it.equals("nenhum", ignoreCase = true) || it == "-"
         }.orEmpty()
         val extractedRoast = stripMarkdownForSpeech(roastRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
         val extractedChallenge = stripMarkdownForSpeech(challRegex.find(strippedWithoutMoodTag)?.groupValues?.get(1).orEmpty())
-        val hasTags = rawCorrection.isNotEmpty() || extractedRoast.isNotEmpty() || extractedChallenge.isNotEmpty()
+        val hasStandardTags = rawCorrection.isNotEmpty() || extractedRoast.isNotEmpty() || extractedChallenge.isNotEmpty()
+        val hasDuoTags = duoTurns.isNotEmpty()
 
-        val correction = if (hasTags) {
-            when {
-                extractedCorrection.isNotEmpty() -> extractedCorrection
+        val finalRoast: String
+        val correction: String
+        val finalChallenge: String
+        val spokenText: String
+        if (hasDuoTags && !hasStandardTags) {
+            finalRoast = duoTurns.first().text
+            finalChallenge = if (duoTurns.size >= 2) duoTurns.last().text else ""
+            correction = when {
+                duoTurns.size > 2 -> duoTurns.subList(1, duoTurns.lastIndex).joinToString(" ") { it.text }
                 cleanRight.isNotEmpty() -> cleanRight
-                p.heavySwearModeEnabled -> ""
-                else -> "Solid attempt — keep focusing on natural phrasing and rhythm."
+                else -> ""
             }
+            spokenText = stripMarkdownForSpeech(duoTurns.joinToString(" ") { it.text })
         } else {
-            stripMarkdownForSpeech(strippedWithoutMoodTag)
+            finalRoast = extractedRoast
+            finalChallenge = extractedChallenge
+            correction = if (hasStandardTags) {
+                when {
+                    extractedCorrection.isNotEmpty() -> extractedCorrection
+                    cleanRight.isNotEmpty() -> cleanRight
+                    p.heavySwearModeEnabled -> ""
+                    else -> "Solid attempt — keep focusing on natural phrasing and rhythm."
+                }
+            } else {
+                stripMarkdownForSpeech(strippedWithoutMoodTag.replace(duoTurnRegex, "$2"))
+            }
+            spokenText = stripMarkdownForSpeech(
+                listOf(finalRoast, correction, finalChallenge)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+                    .ifEmpty { strippedWithoutMoodTag.replace(Regex("\\[.*?]"), " ") },
+            )
         }
-        // Speak personality reaction FIRST, then didactic correction, then next challenge
-        val spokenText = stripMarkdownForSpeech(
-            listOf(extractedRoast, correction, extractedChallenge)
-                .filter { it.isNotBlank() }
-                .joinToString(" ")
-                .ifEmpty { strippedWithoutMoodTag },
-        )
 
         val wordCount = p.userText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
         val xpAwarded = if (p.isNudge) {
@@ -1013,14 +1289,14 @@ class ChispaApiClient(
         val mood = detectFlameMood(
             explicitTag = explicitMoodTag,
             correction = correction,
-            roast = extractedRoast,
+            roast = finalRoast,
             userText = p.userText,
             isNudge = p.isNudge,
         )
 
         // If the LLM didn't emit explicit [ERRADO]/[CERTO] but the learner made a slip, try quoted snippets
         val quotedParts = if (cleanRight.isEmpty()) {
-            Regex("[\"“]([^\"”]{2,64})[\"”]").findAll(correction).map { it.groupValues[1].trim() }.toList()
+            Regex("[\"“]([^\"”]{2,64})[\"”]").findAll("$correction $spokenText").map { it.groupValues[1].trim() }.toList()
         } else emptyList()
 
         val finalWrong = when {
@@ -1039,8 +1315,8 @@ class ChispaApiClient(
 
         return TutorReply(
             correction = correction,
-            roast = extractedRoast,
-            nextChallenge = extractedChallenge,
+            roast = finalRoast,
+            nextChallenge = finalChallenge,
             spokenText = spokenText,
             xpAwarded = xpAwarded,
             isPlaceholder = false,
@@ -1048,6 +1324,7 @@ class ChispaApiClient(
             mood = mood,
             wrongPhrase = finalWrong,
             suggestedPhrase = finalRight,
+            duoTurns = duoTurns,
         )
     }
 
@@ -1091,6 +1368,27 @@ class ChispaApiClient(
             }
             val roast = if (nudgeCue != null) "$roastBase $nudgeCue" else roastBase
             val nextChallenge = "Give me literally one honest sentence in ${p.targetLanguageName} about what's stopping you right now."
+            if (p.duoModeEnabled) {
+                val script = com.example.data.seed.DuoBanterBank.pickSilenceBanterScript(
+                    blockProfanity = p.adminFilterConfig.blockProfanityTerms,
+                    seed = p.recentHistory.size,
+                )
+                val finalPrompt = "Fala uma frase em ${p.targetLanguageName} agora."
+                val turns = script.map { (isPartner, line) ->
+                    com.example.data.model.DuoDialogueTurn(isPartner = isPartner, text = line)
+                } + com.example.data.model.DuoDialogueTurn(isPartner = false, text = finalPrompt)
+                val joinedBanter = script.joinToString(" ") { it.second }
+                return TutorReply(
+                    correction = correction,
+                    roast = joinedBanter,
+                    nextChallenge = finalPrompt,
+                    spokenText = stripMarkdownForSpeech("$joinedBanter $finalPrompt"),
+                    xpAwarded = 0,
+                    isPlaceholder = true,
+                    mood = FlameMood.ANGRY,
+                    duoTurns = turns,
+                )
+            }
             return TutorReply(
                 correction = correction,
                 roast = roast,
@@ -1730,12 +2028,21 @@ class ChispaApiClient(
     private fun buildCompactTasksBlock(
         currentTasks: List<com.example.data.local.TaskItemEntity>,
         taskMetadata: Map<String, com.example.lousa.model.FurnitureTaskState>,
+        includeIdleHint: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
     ): String {
         if (currentTasks.isEmpty()) return "(Nenhuma tarefa salva ainda.)"
-        return currentTasks.take(30).joinToString("\n") { t ->
+        val limit = if (includeIdleHint) 20 else 30
+        return currentTasks.take(limit).joinToString("\n") { t ->
             val meta = taskMetadata[t.id]
             val status = if (t.isCompleted) "OK" else "PEND"
-            val run = if (meta?.isTimerRunning == true) " [RODANDO]" else ""
+            val run = when {
+                meta?.isTimerRunning == true -> " [RODANDO]"
+                includeIdleHint && !t.isCompleted && meta != null -> {
+                    " [par=${com.example.lousa.model.formatNegativeIdleBadge(meta.idleDurationMs(nowMs), meta.negativeProportionalRatio(nowMs))}]"
+                }
+                else -> ""
+            }
             "- id=${t.id} | $status$run | \"${t.title}\""
         }
     }
@@ -1779,10 +2086,15 @@ class ChispaApiClient(
         val nowMs = System.currentTimeMillis()
         val nowTimeStr = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(nowMs))
         val nowDateStr = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.getDefault()).format(java.util.Date(nowMs))
-        val useFullContext = heavySwearModeEnabled || needsFullTaskContext(cleanInput)
+        val useFullContext = needsFullTaskContext(cleanInput)
         val likelyAction = isLikelyActionRequest(cleanInput)
 
-        val compactTasks = buildCompactTasksBlock(currentTasks, taskMetadata)
+        val compactTasks = buildCompactTasksBlock(
+            currentTasks = currentTasks,
+            taskMetadata = taskMetadata,
+            includeIdleHint = heavySwearModeEnabled,
+            nowMs = nowMs,
+        )
         val systemPrompt = if (!useFullContext) {
             val activePack = activeDailyPackId?.let { id -> dailyPacks.firstOrNull { it.id == id } }
             val modeLine = buildString {
@@ -1882,7 +2194,7 @@ class ChispaApiClient(
         var firstTokenSeen = false
         var streamedAnySentence = false
         val splitter = SentenceStreamSplitter(
-            minFirstSentenceChars = 10,
+            minFirstSentenceChars = 7,
             minSentenceChars = 16,
             onSentence = { sent ->
                 val cleaned = stripMarkdownForSpeech(sent).trim()

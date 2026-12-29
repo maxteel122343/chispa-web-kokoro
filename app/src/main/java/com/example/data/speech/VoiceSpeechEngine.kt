@@ -818,6 +818,8 @@ class VoiceSpeechEngine(private val context: Context) {
         val wpm = (wordCount / elapsedSec) * 60.0
 
         var target = baseSilenceMs.toDouble()
+        val isShortComplete = isQuickCompleteUtterance(trimmed, wordCount) ||
+            (endsWithFinalPunct && wordCount >= 2)
         if (isFastProfile) {
             if (partialUpdateCount >= 2) {
                 target = (smoothedPauseMs * 1.35).coerceIn(700.0, 1200.0)
@@ -826,8 +828,8 @@ class VoiceSpeechEngine(private val context: Context) {
                 wpm < 85.0 && wordCount >= 2 -> target += 180.0
                 wpm > 145.0 && wordCount >= 4 && !looksIncomplete -> target -= 180.0
             }
-            if (looksIncomplete) target += 240.0
-            if (earlyShortPartialDetected && wordCount < 3) target += 200.0
+            if (looksIncomplete && !isShortComplete) target += 240.0
+            if (earlyShortPartialDetected && wordCount < 3 && !isShortComplete) target += 180.0
             if (endsWithFinalPunct && wordCount >= 2) target -= 220.0
             return target.toLong().coerceIn(700L, 1350L)
         }
@@ -840,16 +842,16 @@ class VoiceSpeechEngine(private val context: Context) {
             wpm < 85.0 && wordCount >= 2 -> target += 260.0
             wpm > 150.0 && wordCount >= 5 && !looksIncomplete && !earlyShortPartialDetected -> target -= 160.0
         }
-        if (looksIncomplete) {
-            target += 420.0
-        } else if (!endsWithFinalPunct && wordCount in 2..6) {
+        if (looksIncomplete && !isShortComplete) {
+            target += 380.0
+        } else if (!endsWithFinalPunct && !isShortComplete && wordCount in 2..6) {
             // Allow a slightly longer natural breath mid-sentence before finalizing.
-            target += 180.0
+            target += 160.0
         }
-        if (earlyShortPartialDetected && wordCount < 4) {
-            target += 420.0
+        if (earlyShortPartialDetected && wordCount < 4 && !isShortComplete) {
+            target += 260.0
         }
-        if (endsWithFinalPunct && wordCount >= 3 && !looksIncomplete && !earlyShortPartialDetected) {
+        if (endsWithFinalPunct && wordCount >= 2 && !looksIncomplete) {
             target -= 220.0
         }
 
@@ -874,13 +876,20 @@ class VoiceSpeechEngine(private val context: Context) {
                     mainHandler.postDelayed(this, 260L)
                     return
                 }
+                val trimmedTranscript = transcript.trim()
+                val transcriptWords = countWords(trimmedTranscript)
+                val transcriptComplete = trimmedTranscript.endsWith(".") ||
+                    trimmedTranscript.endsWith("!") ||
+                    trimmedTranscript.endsWith("?") ||
+                    isQuickCompleteUtterance(trimmedTranscript, transcriptWords)
                 if (earlyShortPartialDetected &&
-                    countWords(transcript) < 4 &&
+                    transcriptWords < 4 &&
+                    !transcriptComplete &&
                     firstPartialAfterReadyMs > 0L &&
                     (now - firstPartialAfterReadyMs) < EARLY_SHORT_PARTIAL_HOLD_MS
                 ) {
                     val holdRemaining = (EARLY_SHORT_PARTIAL_HOLD_MS - (now - firstPartialAfterReadyMs))
-                        .coerceIn(180L, 520L)
+                        .coerceIn(120L, 320L)
                     mainHandler.postDelayed(this, holdRemaining)
                     return
                 }
@@ -910,7 +919,7 @@ class VoiceSpeechEngine(private val context: Context) {
                         }
                     }
                     silenceRunnable = fallbackRunnable
-                    mainHandler.postDelayed(fallbackRunnable, 420L)
+                    mainHandler.postDelayed(fallbackRunnable, 220L)
                     return
                 }
                 val captured = buildFullTranscript().ifBlank { transcript.trim() }
@@ -994,10 +1003,12 @@ class VoiceSpeechEngine(private val context: Context) {
         val words = countWords(trimmed)
         if (isQuickCompleteUtterance(trimmed, words)) return false
 
-        val incomplete = looksLikeIncompletePhrase(trimmed)
+        val hasTrailingCue = hasTrailingIncompleteCue(trimmed)
         val sinceReady = if (firstReadyForSpeechMs > 0L) nowMs - firstReadyForSpeechMs else Long.MAX_VALUE
-        return (words in 1..3 && (sinceReady < SHORT_SEGMENT_RETRY_SINCE_READY_MS || incomplete)) ||
-            (words in 4..5 && incomplete)
+        // Only hold short phrases when they genuinely look cut off (dangling connector/comma/ellipsis)
+        // or are a lone non-command word right after mic open.
+        return hasTrailingCue ||
+            (words == 1 && sinceReady < SHORT_SEGMENT_RETRY_SINCE_READY_MS)
     }
 
     private fun isQuickCompleteUtterance(text: String, wordCount: Int): Boolean {
@@ -1010,17 +1021,23 @@ class VoiceSpeechEngine(private val context: Context) {
         return normalizedPhrase in QUICK_COMPLETE_SHORT_PHRASES
     }
 
+    private fun hasTrailingIncompleteCue(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val lastWord = normalizeToken(words.lastOrNull().orEmpty())
+        return trimmed.endsWith(",") ||
+            trimmed.endsWith("…") ||
+            trimmed.endsWith("...") ||
+            lastWord in TRAILING_CONNECTORS
+    }
+
     private fun looksLikeIncompletePhrase(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
         val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
         val wordCount = words.size
-        val lastWord = normalizeToken(words.lastOrNull().orEmpty())
-        return wordCount <= 2 ||
-            trimmed.endsWith(",") ||
-            trimmed.endsWith("…") ||
-            trimmed.endsWith("...") ||
-            lastWord in TRAILING_CONNECTORS
+        return wordCount <= 2 || hasTrailingIncompleteCue(trimmed)
     }
 
     private fun countWords(text: String): Int =
@@ -1073,10 +1090,10 @@ class VoiceSpeechEngine(private val context: Context) {
         val elapsedSec = if (speechStartMs > 0L) ((nowMs - speechStartMs) / 1000.0).coerceAtLeast(0.6) else 1.0
         val wpm = (wordCount / elapsedSec) * 60.0
 
-        var target = baseSilenceMs.coerceAtLeast(2600L).toDouble()
+        var target = baseSilenceMs.coerceAtLeast(2200L).toDouble()
         if (partialUpdateCount >= 3 && smoothedPauseMs > 650.0) {
             // Respect speakers who naturally pause longer between phrases.
-            target = maxOf(target, (smoothedPauseMs * 1.9).coerceIn(2600.0, 4400.0))
+            target = maxOf(target, (smoothedPauseMs * 1.9).coerceIn(2200.0, 4400.0))
         }
         when {
             wpm < 95.0 && wordCount >= 2 -> target += 850.0
@@ -1559,11 +1576,11 @@ class VoiceSpeechEngine(private val context: Context) {
         private const val START_RMS_TOLERANCE_WINDOW_MS = 900L
         private const val START_RMS_TOLERANCE_DELTA = 0.06f
         private const val FAST_FIRST_PARTIAL_WINDOW_MS = 950L
-        private const val EARLY_SHORT_PARTIAL_HOLD_MS = 1400L
+        private const val EARLY_SHORT_PARTIAL_HOLD_MS = 750L
         private const val MAX_SHORT_SEGMENT_RETRIES = 1
-        private const val SHORT_SEGMENT_RETRY_SINCE_READY_MS = 2600L
-        private const val SHORT_SEGMENT_MERGE_WAIT_MS = 950L
-        private const val SHORT_SEGMENT_MERGE_WAIT_INCOMPLETE_MS = 1150L
+        private const val SHORT_SEGMENT_RETRY_SINCE_READY_MS = 1800L
+        private const val SHORT_SEGMENT_MERGE_WAIT_MS = 650L
+        private const val SHORT_SEGMENT_MERGE_WAIT_INCOMPLETE_MS = 900L
 
         private val TRAILING_CONNECTORS = setOf(
             "to", "the", "a", "an", "and", "or", "but", "because", "if", "when", "that", "with",

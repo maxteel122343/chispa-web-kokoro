@@ -44,6 +44,48 @@ object KokoroHelpers {
         return recommendedKokoroVoice(explanationLanguageCode)
     }
 
+    /**
+     * Resolves a secondary Kokoro voice for Modo Duo (Voz B) that differs from [primaryTutorVoiceId].
+     */
+    fun resolveDefaultDuoPartnerVoice(
+        availableVoices: List<KokoroVoice>,
+        explanationLanguageCode: String,
+        primaryTutorVoiceId: String?,
+        savedPartnerVoiceId: String,
+    ): String? {
+        val explicit = savedPartnerVoiceId.trim()
+        if (explicit.isNotEmpty()) {
+            val catalogMatch = availableVoices.firstOrNull { it.id.equals(explicit, ignoreCase = true) }
+            return catalogMatch?.id ?: explicit
+        }
+        val primary = primaryTutorVoiceId?.trim().orEmpty()
+        val langKey = languageKeyForLocale(explanationLanguageCode)
+
+        // Prefer a contrasting voice in the same explanation language (e.g. pf_dora vs pm_santa)
+        val sameLangCandidates = availableVoices.filter {
+            kokoroLanguageKey(it.id) == langKey && !it.id.equals(primary, ignoreCase = true)
+        }
+        if (sameLangCandidates.isNotEmpty()) {
+            val primaryGender = primary.lowercase().getOrNull(1)
+            val oppositeGender = sameLangCandidates.firstOrNull {
+                val g = it.id.lowercase().getOrNull(1)
+                g != null && g != primaryGender
+            }
+            return (oppositeGender ?: sameLangCandidates.first()).id
+        }
+
+        val fallbackId = when {
+            langKey == "pt" && !primary.equals("pf_dora", ignoreCase = true) -> "pf_dora"
+            langKey == "pt" -> "pm_alex"
+            else -> availableVoices.firstOrNull { !it.id.equals(primary, ignoreCase = true) }?.id
+                ?: recommendedKokoroVoice(explanationLanguageCode)
+                    ?.takeUnless { it.equals(primary, ignoreCase = true) }
+                ?: "pf_dora".takeUnless { it.equals(primary, ignoreCase = true) }
+                ?: "pm_santa"
+        }
+        return fallbackId
+    }
+
     data class KokoroVoiceGroup(
         val key: String,
         val flagEmoji: String,

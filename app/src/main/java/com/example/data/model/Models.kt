@@ -234,6 +234,12 @@ enum class CorrectionStage {
 }
 
 @Serializable
+data class DuoDialogueTurn(
+    val isPartner: Boolean,
+    val text: String,
+)
+
+@Serializable
 data class TutorReply(
     val correction: String,
     val roast: String,
@@ -245,6 +251,7 @@ data class TutorReply(
     val mood: FlameMood = FlameMood.NEUTRAL,
     val wrongPhrase: String = "",
     val suggestedPhrase: String = "",
+    val duoTurns: List<DuoDialogueTurn> = emptyList(),
 )
 
 @Serializable
@@ -478,6 +485,7 @@ data class UserPreferences(
     val roastIntensity: RoastIntensity = RoastIntensity.SPICY,
     val autoSpeakEnabled: Boolean = true,
     val conversationModeEnabled: Boolean = true,
+    val alwaysOpenMicEnabled: Boolean = false,
     val muteVoiceCueSounds: Boolean = true,
     val voiceSilenceProfile: VoiceSilenceProfile = VoiceSilenceProfile.BALANCED,
     val showVoiceLatencyDebug: Boolean = false,
@@ -486,6 +494,8 @@ data class UserPreferences(
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
     val tutorKokoroVoiceId: String = "",
+    val duoModeEnabled: Boolean = false,
+    val duoSecondaryKokoroVoiceId: String = "",
     val onboardingCompleted: Boolean = false,
     val globalPersonality: GlobalTutorPersonality = GlobalTutorPersonality(),
     val adminFilterConfig: AdminFilterConfig = AdminFilterConfig(),
@@ -494,6 +504,14 @@ data class UserPreferences(
         explanationLanguage.trim().ifEmpty { nativeLanguage.trim().ifEmpty { DEFAULT_MY_LANGUAGE_CODE } }
 }
 
+enum class DuoSpeaker {
+    NONE,
+    VOICE_A,
+    VOICE_B,
+}
+
+const val DUO_PRIMARY_NAME = "Chispa"
+const val DUO_PARTNER_NAME = "Brasa"
 
 data class VoiceInteractionState(
     val phase: VoicePhase = VoicePhase.IDLE,
@@ -527,6 +545,16 @@ data class VoiceInteractionState(
     val propCaption: String = "",
     val micUsesNativeLanguage: Boolean = false,
     val lastVoiceMetrics: VoiceTurnMetrics? = null,
+    val duoPartnerVisible: Boolean = false,
+    val duoPartnerMood: FlameMood = FlameMood.ANGRY,
+    val duoPartnerFuelLevel: Float = 0.72f,
+    val duoPartnerEnergy: Float = 0.88f,
+    val duoPartnerSparkBurstToken: Int = 0,
+    val duoPartnerSplashEffectToken: Int = 0,
+    val duoPartnerWoodFeeds: Int = 0,
+    val duoPartnerWaterHits: Int = 0,
+    val duoActiveSpeaker: DuoSpeaker = DuoSpeaker.NONE,
+    val duoTalkingToEachOther: Boolean = false,
 )
 
 data class AuthUser(

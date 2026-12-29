@@ -60,6 +60,8 @@ import com.example.data.speech.VoiceSpeechEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -71,6 +73,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -305,11 +308,17 @@ class ChispaViewModel(
                     glanceCountdownMs = 2400L
                     false
                 }
-                if (drainedFuel != snap.fuelLevel || shouldGlance != snap.glancingAtFuel) {
+                if (drainedFuel != snap.fuelLevel || shouldGlance != snap.glancingAtFuel || snap.duoPartnerVisible) {
+                    val nextPartnerFuel = if (snap.duoPartnerVisible) {
+                        (snap.duoPartnerFuelLevel - 0.005f).coerceIn(0.06f, 1f)
+                    } else {
+                        snap.duoPartnerFuelLevel
+                    }
                     _voiceState.update {
                         it.copy(
                             fuelLevel = drainedFuel,
                             glancingAtFuel = shouldGlance,
+                            duoPartnerFuelLevel = nextPartnerFuel,
                         )
                     }
                 }
@@ -415,6 +424,162 @@ class ChispaViewModel(
         triggerPropReaction(eventKey, speakAllowed = canSpeak)
     }
 
+    fun onSplashWaterOnPartner() {
+        val now = System.currentTimeMillis()
+        val snap = _voiceState.updateAndGet { prev ->
+            val nextHits = prev.duoPartnerWaterHits + 1
+            val nextFuel = (prev.duoPartnerFuelLevel - 0.28f).coerceIn(0.06f, 1f)
+            val note = "The learner just splashed cold water on the second flame (${com.example.data.model.DUO_PARTNER_NAME}, Voz B, hit #$nextHits, Voz B fuel=${(nextFuel * 100).toInt()}%, ${com.example.data.model.DUO_PRIMARY_NAME} fuel=${(prev.fuelLevel * 100).toInt()}%)."
+            prev.copy(
+                duoPartnerFuelLevel = nextFuel,
+                duoPartnerEnergy = (prev.duoPartnerEnergy - 0.22f).coerceIn(0.28f, 1.45f),
+                duoPartnerSplashEffectToken = prev.duoPartnerSplashEffectToken + 1,
+                duoPartnerWaterHits = nextHits,
+                duoPartnerMood = if (nextHits % 2 == 1) FlameMood.ANGRY else FlameMood.DISGUST,
+                psychologicalIntensity = (prev.psychologicalIntensity + 0.18f).coerceIn(0f, 1f),
+                recentPropContext = note,
+                propCaption = "${com.example.data.model.DUO_PARTNER_NAME} chiou! Agora vai sobrar pra você.",
+            )
+        }
+        propCaptionClearJob?.cancel()
+        propCaptionClearJob = viewModelScope.launch {
+            delay(3200L)
+            _voiceState.update { it.copy(propCaption = "") }
+        }
+        if (snap.phase == VoicePhase.IDLE && now - lastPropSpeechMs >= 1800L) {
+            lastPropSpeechMs = now
+            val partnerVoice = resolvedDuoPartnerVoice()
+            val explanationLang = preferences.value.effectiveExplanationLanguageCode()
+            if (partnerVoice != null) {
+                ttsClient.speak(
+                    scope = viewModelScope,
+                    text = "Água em mim, seu idiota? Agora eu vou pegar mais pesado!",
+                    languageCode = explanationLang,
+                    voiceMode = preferences.value.ttsVoiceMode,
+                    kokoroVoiceId = partnerVoice,
+                    onStarted = {
+                        _voiceState.update {
+                            it.copy(
+                                phase = VoicePhase.SPEAKING,
+                                audioLevel = 0.5f,
+                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.VOICE_B,
+                                duoTalkingToEachOther = false,
+                            )
+                        }
+                    },
+                    onFinished = {
+                        _voiceState.update {
+                            it.copy(
+                                phase = VoicePhase.IDLE,
+                                audioLevel = 0f,
+                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                duoTalkingToEachOther = false,
+                            )
+                        }
+                    },
+                    onError = {
+                        _voiceState.update {
+                            it.copy(
+                                phase = VoicePhase.IDLE,
+                                audioLevel = 0f,
+                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                duoTalkingToEachOther = false,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    fun onFeedFuelToPartner(kind: FuelDropKind) {
+        val now = System.currentTimeMillis()
+        val snap = _voiceState.updateAndGet { prev ->
+            val nextFeeds = prev.duoPartnerWoodFeeds + 1
+            val nextFuel = (prev.duoPartnerFuelLevel + kind.fuelGain).coerceIn(0f, 1f)
+            val partnerAhead = nextFuel > prev.fuelLevel + 0.10f
+            val note = if (partnerAhead) {
+                "The learner just fed ${kind.label} to the second flame (${com.example.data.model.DUO_PARTNER_NAME}, Voz B, fuel=${(nextFuel * 100).toInt()}%) so Voz B is now BETTER FED than ${com.example.data.model.DUO_PRIMARY_NAME} (Voz A, fuel=${(prev.fuelLevel * 100).toInt()}%)! Next turn Voz B can complain that Voz A keeps nagging too much."
+            } else {
+                "The learner just fed ${kind.label} to the second flame (${com.example.data.model.DUO_PARTNER_NAME}, Voz B, feed #$nextFeeds, fuel=${(nextFuel * 100).toInt()}% vs ${com.example.data.model.DUO_PRIMARY_NAME} ${(prev.fuelLevel * 100).toInt()}%)."
+            }
+            prev.copy(
+                duoPartnerFuelLevel = nextFuel,
+                duoPartnerEnergy = (prev.duoPartnerEnergy + kind.energyGain).coerceIn(0.28f, 1.45f),
+                duoPartnerSparkBurstToken = prev.duoPartnerSparkBurstToken + 1,
+                duoPartnerWoodFeeds = nextFeeds,
+                duoPartnerMood = if (partnerAhead) FlameMood.HAPPY else FlameMood.CURIOUS,
+                mood = if (partnerAhead) FlameMood.ANGRY else prev.mood,
+                recentPropContext = note,
+                propCaption = if (partnerAhead) {
+                    "${com.example.data.model.DUO_PARTNER_NAME} cresceu mais que ${com.example.data.model.DUO_PRIMARY_NAME}!"
+                } else {
+                    "${com.example.data.model.DUO_PARTNER_NAME} recebeu ${kind.label.lowercase()}."
+                },
+            )
+        }
+        propCaptionClearJob?.cancel()
+        propCaptionClearJob = viewModelScope.launch {
+            delay(3200L)
+            _voiceState.update { it.copy(propCaption = "") }
+        }
+        val partnerAhead = snap.duoPartnerFuelLevel > snap.fuelLevel + 0.10f
+        if (partnerAhead && snap.phase == VoicePhase.IDLE && now - lastPropSpeechMs >= 2200L) {
+            lastPropSpeechMs = now
+            val partnerVoice = resolvedDuoPartnerVoice()
+            val tutorVoice = resolvedTutorExplanationVoice()
+            val explanationLang = preferences.value.effectiveExplanationLanguageCode()
+            if (partnerVoice != null && tutorVoice != null) {
+                val banter = listOf(
+                    SpeechChunk("Para de xingar o cara o tempo todo, sua insuportável.", explanationLang, partnerVoice, com.example.data.model.DuoSpeaker.VOICE_B),
+                    SpeechChunk("Você que tá mole, seu folgado.", explanationLang, tutorVoice, com.example.data.model.DuoSpeaker.VOICE_A),
+                )
+                val session = ttsClient.openProgressiveSession(
+                    scope = viewModelScope,
+                    languageCode = explanationLang,
+                    voiceMode = preferences.value.ttsVoiceMode,
+                    kokoroVoiceId = partnerVoice,
+                    onStarted = {
+                        _voiceState.update {
+                            it.copy(
+                                phase = VoicePhase.SPEAKING,
+                                audioLevel = 0.5f,
+                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.VOICE_B,
+                                duoTalkingToEachOther = true,
+                            )
+                        }
+                    },
+                    onSegmentStarted = { idx ->
+                        val sp = banter.getOrNull(idx)?.speaker ?: com.example.data.model.DuoSpeaker.VOICE_A
+                        _voiceState.update { it.copy(duoActiveSpeaker = sp, duoTalkingToEachOther = true) }
+                    },
+                    onFinished = {
+                        _voiceState.update {
+                            it.copy(
+                                phase = VoicePhase.IDLE,
+                                audioLevel = 0f,
+                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                duoTalkingToEachOther = false,
+                            )
+                        }
+                    },
+                    onError = {
+                        _voiceState.update {
+                            it.copy(
+                                phase = VoicePhase.IDLE,
+                                audioLevel = 0f,
+                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                duoTalkingToEachOther = false,
+                            )
+                        }
+                    },
+                )
+                banter.forEach { session.enqueueSegment(it.text, it.voiceId, it.langCode) }
+                session.markInputComplete()
+            }
+        }
+    }
+
     private fun triggerPropReaction(eventKey: String, speakAllowed: Boolean) {
         propReactionJob?.cancel()
         propCaptionClearJob?.cancel()
@@ -504,10 +669,15 @@ class ChispaViewModel(
     }
 
     private fun syncFoguinhoKeepAlive() {
-        val shouldWarm = isAppForeground &&
-            _currentRoute.value == AppRoute.SPEAK &&
+        val isSpeakForeground = isAppForeground && _currentRoute.value == AppRoute.SPEAK
+        if (isSpeakForeground) {
+            apiClient.startKeepAlive(viewModelScope, owner = "foguinho")
+        } else {
+            apiClient.stopKeepAlive(owner = "foguinho")
+        }
+        val shouldWarmTts = isSpeakForeground &&
             preferences.value.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI
-        if (shouldWarm) {
+        if (shouldWarmTts) {
             ttsClient.startKeepAlive(viewModelScope)
         } else {
             ttsClient.stopKeepAlive()
@@ -787,6 +957,26 @@ class ChispaViewModel(
         viewModelScope.launch { repository.preferencesStore.setTutorKokoroVoiceId(voiceId) }
     }
 
+    fun setDuoModeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setDuoModeEnabled(enabled)
+            if (!enabled) {
+                _voiceState.update {
+                    it.copy(
+                        duoPartnerVisible = false,
+                        duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                        duoTalkingToEachOther = false,
+                    )
+                }
+            }
+            showBanner(if (enabled) "Modo Duo ativado." else "Modo Duo desativado.")
+        }
+    }
+
+    fun setDuoSecondaryKokoroVoiceId(voiceId: String) {
+        viewModelScope.launch { repository.preferencesStore.setDuoSecondaryKokoroVoiceId(voiceId) }
+    }
+
     /** Strictly for target study language pronunciation (flashcards, phrasebook, games, drills). */
     fun resolvedKokoroVoiceFor(languageCode: String): String? =
         preferences.value.kokoroVoiceIds[languageCode]?.takeIf { it.isNotBlank() }
@@ -800,6 +990,18 @@ class ChispaViewModel(
             availableVoices = _kokoroVoices.value,
             explanationLanguageCode = explanationLang,
             savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+        )
+    }
+
+    /** Distinct secondary Kokoro voice for Modo Duo (Voz B). */
+    fun resolvedDuoPartnerVoice(): String? {
+        val prefs = preferences.value
+        val explanationLang = prefs.effectiveExplanationLanguageCode()
+        return KokoroHelpers.resolveDefaultDuoPartnerVoice(
+            availableVoices = _kokoroVoices.value,
+            explanationLanguageCode = explanationLang,
+            primaryTutorVoiceId = resolvedTutorExplanationVoice(),
+            savedPartnerVoiceId = prefs.duoSecondaryKokoroVoiceId,
         )
     }
 
@@ -823,11 +1025,27 @@ class ChispaViewModel(
     fun setConversationModeEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.preferencesStore.setConversationMode(enabled)
-            if (!enabled) {
+            if (!enabled && !preferences.value.alwaysOpenMicEnabled) {
                 endConversationLoop()
-            } else {
+            } else if (enabled) {
                 nudgeCount = 0
                 showBanner("Modo Conversa ligado — toque no orbe para começar.")
+            }
+        }
+    }
+
+    fun setAlwaysOpenMicEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setAlwaysOpenMic(enabled)
+            if (enabled) {
+                conversationSessionActive = true
+                nudgeCount = 0
+                emptyListenRetries = 0
+                _voiceState.update { it.copy(errorMessage = null, conversationSessionActive = true) }
+                showBanner("Mic sempre aberto ativado — fale sem precisar clicar.")
+            } else {
+                endConversationLoop()
+                showBanner("Mic sempre aberto desativado.")
             }
         }
     }
@@ -913,13 +1131,15 @@ class ChispaViewModel(
                 partialTranscript = "",
                 audioLevel = 0f,
                 conversationSessionActive = false,
+                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                duoTalkingToEachOther = false,
             )
         }
     }
 
     fun startVoiceListening() {
         emptyListenRetries = 0
-        if (preferences.value.conversationModeEnabled) {
+        if (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled) {
             conversationSessionActive = true
             nudgeCount = 0
         }
@@ -991,7 +1211,7 @@ class ChispaViewModel(
         } else {
             target.bcp47
         }
-        val liveMode = prefs.conversationModeEnabled && conversationSessionActive
+        val liveMode = (prefs.conversationModeEnabled || prefs.alwaysOpenMicEnabled) && conversationSessionActive
 
         _voiceState.update {
             it.copy(
@@ -1089,8 +1309,8 @@ class ChispaViewModel(
             nudgeJob = viewModelScope.launch {
                 delay(7_500L)
                 if (conversationSessionActive && _voiceState.value.phase == VoicePhase.LISTENING) {
-                    if (nudgeCount < 2) {
-                        nudgeCount += 1
+                    if (nudgeCount < 2 || preferences.value.alwaysOpenMicEnabled) {
+                        nudgeCount = if (nudgeCount < 2) nudgeCount + 1 else 1
                         emptyListenRetries = 0
                         speechEngine.stopListening()
                         sendProactiveNudge()
@@ -1104,7 +1324,8 @@ class ChispaViewModel(
     }
 
     private fun scheduleSilenceOrIdle() {
-        val liveMode = preferences.value.conversationModeEnabled && conversationSessionActive
+        val prefs = preferences.value
+        val liveMode = (prefs.conversationModeEnabled || prefs.alwaysOpenMicEnabled) && conversationSessionActive
         if (!liveMode) {
             emptyListenRetries = 0
             _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
@@ -1113,8 +1334,8 @@ class ChispaViewModel(
         emptyListenRetries += 1
         if (emptyListenRetries >= 2) {
             emptyListenRetries = 0
-            if (nudgeCount < 2) {
-                nudgeCount += 1
+            if (nudgeCount < 2 || prefs.alwaysOpenMicEnabled) {
+                nudgeCount = if (nudgeCount < 2) nudgeCount + 1 else 1
                 speechEngine.stopListening()
                 sendProactiveNudge()
             } else {
@@ -1177,7 +1398,7 @@ class ChispaViewModel(
         val target = getTargetLanguage(activeLang.code)
         val situation = _voiceState.value.activeSituation
         val grammarContext = _voiceState.value.activeGrammarContext
-        val liveMode = prefs.conversationModeEnabled && conversationSessionActive
+        val liveMode = (prefs.conversationModeEnabled || prefs.alwaysOpenMicEnabled) && conversationSessionActive
 
         val thinkStartedMs = System.currentTimeMillis()
         val targetEtaMs = estimatedThinkMs.coerceIn(1000L, 12_000L)
@@ -1206,15 +1427,25 @@ class ChispaViewModel(
         val explanationLang = prefs.effectiveExplanationLanguageCode()
         val targetVoice = resolvedKokoroVoiceFor(activeLang.code)
         val tutorKokoroVoice = resolvedTutorExplanationVoice() ?: targetVoice
+        val duoPartnerVoice = resolvedDuoPartnerVoice() ?: tutorKokoroVoice
 
         pendingVoiceSubmitJob = viewModelScope.launch {
             var activeSession: KokoroTtsClient.ProgressiveSpeechSession? = null
             try {
-                val recent = voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
-                    .map { ChatHistoryTurn(it.role, it.content) }
-                val recentMemories = repository.getRecentMemories(16)
-                    .map { MemoryNote(it.category, it.content) }
-                val savedExpressions = repository.getExpressionMemories(activeLang.code, 12)
+                val (recent, recentMemories, savedExpressions) = coroutineScope {
+                    val recentDeferred = async {
+                        voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
+                            .map { ChatHistoryTurn(it.role, it.content) }
+                    }
+                    val memoriesDeferred = async {
+                        repository.getRecentMemories(6)
+                            .map { MemoryNote(it.category, it.content) }
+                    }
+                    val expressionsDeferred = async {
+                        repository.getExpressionMemories(activeLang.code, 5)
+                    }
+                    Triple(recentDeferred.await(), memoriesDeferred.await(), expressionsDeferred.await())
+                }
 
                 val currentPendingRepeat = _voiceState.value.pendingRepeatPhrase.trim()
                 val currentRepeatAttempts = _voiceState.value.repeatAttempts
@@ -1270,6 +1501,11 @@ class ChispaViewModel(
                     waterHits = _voiceState.value.waterHits,
                     woodFeeds = _voiceState.value.woodFeeds,
                     recentPropContext = _voiceState.value.recentPropContext,
+                    duoModeEnabled = prefs.duoModeEnabled,
+                    duoPartnerVisible = _voiceState.value.duoPartnerVisible,
+                    duoPartnerFuelLevel = _voiceState.value.duoPartnerFuelLevel,
+                    duoPartnerWoodFeeds = _voiceState.value.duoPartnerWoodFeeds,
+                    duoPartnerWaterHits = _voiceState.value.duoPartnerWaterHits,
                 )
 
                 val rawReply: TutorReply
@@ -1283,6 +1519,7 @@ class ChispaViewModel(
                     val initialHasSuggestion = currentPendingRepeat.isNotEmpty() && !matchedRepeat && !reachedLimit
                     val streamHasSuggestionRef = java.util.concurrent.atomic.AtomicBoolean(initialHasSuggestion)
                     val finalHasSuggestionRef = java.util.concurrent.atomic.AtomicBoolean(initialHasSuggestion)
+                    val streamInputCompleteRef = java.util.concurrent.atomic.AtomicBoolean(false)
 
                     speechEngine.releaseMediaMuteNow()
                     fun schedulePostSpeechOrIdle() {
@@ -1290,7 +1527,7 @@ class ChispaViewModel(
                             conversationSessionActive &&
                             isAppForeground &&
                             _currentRoute.value == AppRoute.SPEAK &&
-                            preferences.value.conversationModeEnabled
+                            (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled)
                         ) {
                             restartListenJob?.cancel()
                             restartListenJob = viewModelScope.launch {
@@ -1298,7 +1535,7 @@ class ChispaViewModel(
                                 if (isAppForeground &&
                                     _currentRoute.value == AppRoute.SPEAK &&
                                     conversationSessionActive &&
-                                    preferences.value.conversationModeEnabled
+                                    (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled)
                                 ) {
                                     reopenAfterTts = true
                                     startListeningInternal()
@@ -1309,6 +1546,8 @@ class ChispaViewModel(
                                 it.copy(
                                     phase = VoicePhase.IDLE,
                                     audioLevel = 0f,
+                                    duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                    duoTalkingToEachOther = false,
                                     thinkingCountdownSec = 0,
                                     thinkingProgress = 0f,
                                     correctionStage = if (finalHasSuggestionRef.get()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
@@ -1374,9 +1613,30 @@ class ChispaViewModel(
                         },
                         onSegmentStarted = { segmentIndex ->
                             val corrIdx = firstCorrectionChunkIdxRef.get()
+                            val (activeSpeaker, hasDuoPartner, isFinalSegment) = synchronized(enqueuedChunks) {
+                                val sp = enqueuedChunks.getOrNull(segmentIndex)?.speaker
+                                    ?: com.example.data.model.DuoSpeaker.VOICE_A
+                                val hasB = enqueuedChunks.any { it.speaker == com.example.data.model.DuoSpeaker.VOICE_B }
+                                val isLast = streamInputCompleteRef.get() && segmentIndex >= enqueuedChunks.lastIndex
+                                Triple(sp, hasB, isLast)
+                            }
+                            val talkingMutual = prefs.duoModeEnabled &&
+                                !isFinalSegment &&
+                                (activeSpeaker == com.example.data.model.DuoSpeaker.VOICE_B || hasDuoPartner)
+                            _voiceState.update { prev ->
+                                prev.copy(
+                                    duoActiveSpeaker = activeSpeaker,
+                                    duoPartnerVisible = prev.duoPartnerVisible || activeSpeaker == com.example.data.model.DuoSpeaker.VOICE_B,
+                                    duoTalkingToEachOther = talkingMutual,
+                                    correctionStage = if (corrIdx >= 0 && segmentIndex >= corrIdx && (streamHasSuggestionRef.get() || finalHasSuggestionRef.get())) {
+                                        CorrectionStage.SHOW_CORRECT
+                                    } else {
+                                        prev.correctionStage
+                                    },
+                                )
+                            }
                             if (corrIdx >= 0 && segmentIndex >= corrIdx && (streamHasSuggestionRef.get() || finalHasSuggestionRef.get())) {
                                 correctionSyncJob?.cancel()
-                                _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
                             }
                         },
                         onFinished = { segCount ->
@@ -1450,6 +1710,8 @@ class ChispaViewModel(
                                             it.copy(
                                                 phase = VoicePhase.IDLE,
                                                 audioLevel = 0f,
+                                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                                duoTalkingToEachOther = false,
                                                 thinkingCountdownSec = 0,
                                                 thinkingProgress = 0f,
                                             )
@@ -1463,6 +1725,8 @@ class ChispaViewModel(
                                     it.copy(
                                         phase = VoicePhase.IDLE,
                                         audioLevel = 0f,
+                                        duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                        duoTalkingToEachOther = false,
                                         thinkingCountdownSec = 0,
                                         thinkingProgress = 0f,
                                     )
@@ -1487,22 +1751,39 @@ class ChispaViewModel(
                             if (suggested.isNotBlank()) streamHasSuggestionRef.set(true)
                             if (mood != null) {
                                 _voiceState.update { prev ->
-                                    if (prev.phase == VoicePhase.THINKING) prev.copy(mood = mood) else prev
+                                    if (prev.phase == VoicePhase.THINKING || prev.phase == VoicePhase.SPEAKING) {
+                                        prev.copy(mood = mood)
+                                    } else {
+                                        prev
+                                    }
                                 }
                             }
                         },
                         onSentence = { section, sentence, suggestedPhrase, wrongPhrase ->
                             firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
-                            if (section != TutorSpeechSection.ROAST) {
+                            if (section != TutorSpeechSection.ROAST && section != TutorSpeechSection.VOICE_A && section != TutorSpeechSection.VOICE_B) {
                                 firstCorrectionChunkIdxRef.compareAndSet(-1, enqueuedChunks.size)
                             }
+                            val isPartnerLine = section == TutorSpeechSection.VOICE_B && prefs.duoModeEnabled
+                            val lineSpeaker = if (isPartnerLine) {
+                                com.example.data.model.DuoSpeaker.VOICE_B
+                            } else {
+                                com.example.data.model.DuoSpeaker.VOICE_A
+                            }
+                            if (isPartnerLine) {
+                                _voiceState.update { prev ->
+                                    if (prev.duoPartnerVisible) prev else prev.copy(duoPartnerVisible = true, duoPartnerMood = FlameMood.ANGRY)
+                                }
+                            }
+                            val lineVoice = if (isPartnerLine) duoPartnerVoice else tutorKokoroVoice
                             val chunks = splitTextByTargetLanguage(
                                 rawText = sentence,
                                 explanationLang = explanationLang,
-                                explanationVoice = tutorKokoroVoice,
+                                explanationVoice = lineVoice,
                                 targetLang = activeLang.code,
                                 targetVoice = targetVoice,
                                 extraTargetPhrases = listOf(suggestedPhrase, wrongPhrase, currentPendingRepeat),
+                                speaker = lineSpeaker,
                             )
                             chunks.forEach { chunk ->
                                 enqueuedChunks.add(chunk)
@@ -1518,12 +1799,16 @@ class ChispaViewModel(
                             targetLang = activeLang.code,
                             tutorVoice = tutorKokoroVoice,
                             targetVoice = targetVoice,
+                            duoPartnerVoice = if (prefs.duoModeEnabled) duoPartnerVoice else null,
                         )
                         if (corrIdx > 0 && corrIdx < chunks.size) {
                             firstCorrectionChunkIdxRef.set(corrIdx)
                         }
                         if (chunks.isNotEmpty()) {
                             firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
+                        }
+                        if (prefs.duoModeEnabled && chunks.any { it.speaker == com.example.data.model.DuoSpeaker.VOICE_B }) {
+                            _voiceState.update { it.copy(duoPartnerVisible = true, duoPartnerMood = FlameMood.ANGRY) }
                         }
                         chunks.forEach { chunk ->
                             enqueuedChunks.add(chunk)
@@ -1541,6 +1826,7 @@ class ChispaViewModel(
                     streamHasWrongRef.set(rawReply.wrongPhrase.isNotBlank())
                     streamHasSuggestionRef.set(resolvedSuggestion)
                     finalHasSuggestionRef.set(resolvedSuggestion)
+                    streamInputCompleteRef.set(true)
                     session.markInputComplete()
                 } else {
                     rawReply = apiClient.requestTutorReply(payload)
@@ -1690,6 +1976,8 @@ class ChispaViewModel(
                 partialTranscript = "",
                 audioLevel = 0.2f,
                 glancingAtFuel = false,
+                duoPartnerVisible = it.duoPartnerVisible || prefs.duoModeEnabled,
+                duoTalkingToEachOther = prefs.duoModeEnabled,
                 thinkingCountdownSec = ((estimatedThinkMs + 999L) / 1000L).toInt().coerceAtLeast(1),
                 thinkingProgress = 0.08f,
                 thinkingStageLabel = "Analisando…",
@@ -1699,12 +1987,25 @@ class ChispaViewModel(
         pendingVoiceSubmitJob = viewModelScope.launch {
             var activeSession: KokoroTtsClient.ProgressiveSpeechSession? = null
             try {
-                val recent = voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
-                    .map { ChatHistoryTurn(it.role, it.content) }
+                val (recent, nudgeMemories, nudgeExpressions) = coroutineScope {
+                    val recentDeferred = async {
+                        voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
+                            .map { ChatHistoryTurn(it.role, it.content) }
+                    }
+                    val memoriesDeferred = async {
+                        repository.getRecentMemories(6)
+                            .map { MemoryNote(it.category, it.content) }
+                    }
+                    val expressionsDeferred = async {
+                        repository.getExpressionMemories(activeLang.code, 5)
+                    }
+                    Triple(recentDeferred.await(), memoriesDeferred.await(), expressionsDeferred.await())
+                }
                 val pendingRepeat = _voiceState.value.pendingRepeatPhrase.trim()
                 val explanationLang = prefs.effectiveExplanationLanguageCode()
                 val targetVoice = resolvedKokoroVoiceFor(activeLang.code)
                 val tutorKokoroVoice = resolvedTutorExplanationVoice() ?: targetVoice
+                val duoPartnerVoice = resolvedDuoPartnerVoice() ?: tutorKokoroVoice
                 val payload = TutorRequestPayload(
                     userText = "",
                     targetLanguageCode = target.code,
@@ -1722,8 +2023,8 @@ class ChispaViewModel(
                     recentHistory = recent,
                     activeSituation = _voiceState.value.activeSituation,
                     grammarContext = _voiceState.value.activeGrammarContext,
-                    memories = repository.getRecentMemories(16).map { MemoryNote(it.category, it.content) },
-                    savedExpressions = repository.getExpressionMemories(activeLang.code, 12),
+                    memories = nudgeMemories,
+                    savedExpressions = nudgeExpressions,
                     globalPersonality = prefs.globalPersonality,
                     adminFilterConfig = prefs.adminFilterConfig,
                     consecutiveMistakes = _voiceState.value.consecutiveMistakes,
@@ -1735,6 +2036,11 @@ class ChispaViewModel(
                     waterHits = _voiceState.value.waterHits,
                     woodFeeds = _voiceState.value.woodFeeds,
                     recentPropContext = _voiceState.value.recentPropContext,
+                    duoModeEnabled = prefs.duoModeEnabled,
+                    duoPartnerVisible = _voiceState.value.duoPartnerVisible,
+                    duoPartnerFuelLevel = _voiceState.value.duoPartnerFuelLevel,
+                    duoPartnerWoodFeeds = _voiceState.value.duoPartnerWoodFeeds,
+                    duoPartnerWaterHits = _voiceState.value.duoPartnerWaterHits,
                 )
 
                 val shouldStream = isAppForeground && _currentRoute.value == AppRoute.SPEAK
@@ -1746,6 +2052,7 @@ class ChispaViewModel(
                     val firstAudioStartedMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
                     val firstCorrectionChunkIdxRef = java.util.concurrent.atomic.AtomicInteger(-1)
                     val hasSuggestionRef = java.util.concurrent.atomic.AtomicBoolean(pendingRepeat.isNotEmpty())
+                    val streamInputCompleteRef = java.util.concurrent.atomic.AtomicBoolean(false)
                     val isLiveTurn = conversationSessionActive
 
                     speechEngine.releaseMediaMuteNow()
@@ -1754,7 +2061,7 @@ class ChispaViewModel(
                             conversationSessionActive &&
                             isAppForeground &&
                             _currentRoute.value == AppRoute.SPEAK &&
-                            preferences.value.conversationModeEnabled
+                            (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled)
                         ) {
                             restartListenJob?.cancel()
                             restartListenJob = viewModelScope.launch {
@@ -1762,7 +2069,7 @@ class ChispaViewModel(
                                 if (isAppForeground &&
                                     _currentRoute.value == AppRoute.SPEAK &&
                                     conversationSessionActive &&
-                                    preferences.value.conversationModeEnabled
+                                    (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled)
                                 ) {
                                     reopenAfterTts = true
                                     startListeningInternal()
@@ -1773,6 +2080,8 @@ class ChispaViewModel(
                                 it.copy(
                                     phase = VoicePhase.IDLE,
                                     audioLevel = 0f,
+                                    duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                    duoTalkingToEachOther = false,
                                     thinkingCountdownSec = 0,
                                     thinkingProgress = 0f,
                                     correctionStage = if (hasSuggestionRef.get()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
@@ -1834,9 +2143,30 @@ class ChispaViewModel(
                         },
                         onSegmentStarted = { segmentIndex ->
                             val corrIdx = firstCorrectionChunkIdxRef.get()
+                            val (activeSpeaker, hasDuoPartner, isFinalSegment) = synchronized(enqueuedChunks) {
+                                val sp = enqueuedChunks.getOrNull(segmentIndex)?.speaker
+                                    ?: com.example.data.model.DuoSpeaker.VOICE_A
+                                val hasB = enqueuedChunks.any { it.speaker == com.example.data.model.DuoSpeaker.VOICE_B }
+                                val isLast = streamInputCompleteRef.get() && segmentIndex >= enqueuedChunks.lastIndex
+                                Triple(sp, hasB, isLast)
+                            }
+                            val talkingMutual = prefs.duoModeEnabled &&
+                                !isFinalSegment &&
+                                (activeSpeaker == com.example.data.model.DuoSpeaker.VOICE_B || hasDuoPartner)
+                            _voiceState.update { prev ->
+                                prev.copy(
+                                    duoActiveSpeaker = activeSpeaker,
+                                    duoPartnerVisible = prev.duoPartnerVisible || activeSpeaker == com.example.data.model.DuoSpeaker.VOICE_B,
+                                    duoTalkingToEachOther = talkingMutual,
+                                    correctionStage = if (corrIdx >= 0 && segmentIndex >= corrIdx && hasSuggestionRef.get()) {
+                                        CorrectionStage.SHOW_CORRECT
+                                    } else {
+                                        prev.correctionStage
+                                    },
+                                )
+                            }
                             if (corrIdx >= 0 && segmentIndex >= corrIdx && hasSuggestionRef.get()) {
                                 correctionSyncJob?.cancel()
-                                _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
                             }
                         },
                         onFinished = { segCount ->
@@ -1901,7 +2231,14 @@ class ChispaViewModel(
                                         _isSpeakingText.value = false
                                         _speakingKey.value = null
                                         _voiceState.update {
-                                            it.copy(phase = VoicePhase.IDLE, audioLevel = 0f, thinkingCountdownSec = 0, thinkingProgress = 0f)
+                                            it.copy(
+                                                phase = VoicePhase.IDLE,
+                                                audioLevel = 0f,
+                                                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                                duoTalkingToEachOther = false,
+                                                thinkingCountdownSec = 0,
+                                                thinkingProgress = 0f,
+                                            )
                                         }
                                     },
                                 )
@@ -1911,7 +2248,14 @@ class ChispaViewModel(
                                 _isSpeakingText.value = false
                                 _speakingKey.value = null
                                 _voiceState.update {
-                                    it.copy(phase = VoicePhase.IDLE, audioLevel = 0f, thinkingCountdownSec = 0, thinkingProgress = 0f)
+                                    it.copy(
+                                        phase = VoicePhase.IDLE,
+                                        audioLevel = 0f,
+                                        duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                        duoTalkingToEachOther = false,
+                                        thinkingCountdownSec = 0,
+                                        thinkingProgress = 0f,
+                                    )
                                 }
                             }
                         },
@@ -1932,22 +2276,39 @@ class ChispaViewModel(
                             if (suggested.isNotBlank()) hasSuggestionRef.set(true)
                             if (mood != null) {
                                 _voiceState.update { prev ->
-                                    if (prev.phase == VoicePhase.THINKING) prev.copy(mood = mood) else prev
+                                    if (prev.phase == VoicePhase.THINKING || prev.phase == VoicePhase.SPEAKING) {
+                                        prev.copy(mood = mood)
+                                    } else {
+                                        prev
+                                    }
                                 }
                             }
                         },
                         onSentence = { section, sentence, suggestedPhrase, wrongPhrase ->
                             firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
-                            if (section != TutorSpeechSection.ROAST) {
+                            if (section != TutorSpeechSection.ROAST && section != TutorSpeechSection.VOICE_A && section != TutorSpeechSection.VOICE_B) {
                                 firstCorrectionChunkIdxRef.compareAndSet(-1, enqueuedChunks.size)
                             }
+                            val isPartnerLine = section == TutorSpeechSection.VOICE_B && prefs.duoModeEnabled
+                            val lineSpeaker = if (isPartnerLine) {
+                                com.example.data.model.DuoSpeaker.VOICE_B
+                            } else {
+                                com.example.data.model.DuoSpeaker.VOICE_A
+                            }
+                            if (isPartnerLine) {
+                                _voiceState.update { prev ->
+                                    if (prev.duoPartnerVisible) prev else prev.copy(duoPartnerVisible = true, duoPartnerMood = FlameMood.ANGRY)
+                                }
+                            }
+                            val lineVoice = if (isPartnerLine) duoPartnerVoice else tutorKokoroVoice
                             val chunks = splitTextByTargetLanguage(
                                 rawText = sentence,
                                 explanationLang = explanationLang,
-                                explanationVoice = tutorKokoroVoice,
+                                explanationVoice = lineVoice,
                                 targetLang = activeLang.code,
                                 targetVoice = targetVoice,
                                 extraTargetPhrases = listOf(suggestedPhrase, wrongPhrase, pendingRepeat),
+                                speaker = lineSpeaker,
                             )
                             chunks.forEach { chunk ->
                                 enqueuedChunks.add(chunk)
@@ -1963,15 +2324,20 @@ class ChispaViewModel(
                             targetLang = activeLang.code,
                             tutorVoice = tutorKokoroVoice,
                             targetVoice = targetVoice,
+                            duoPartnerVoice = if (prefs.duoModeEnabled) duoPartnerVoice else null,
                         )
                         if (corrIdx > 0 && corrIdx < chunks.size) firstCorrectionChunkIdxRef.set(corrIdx)
                         if (chunks.isNotEmpty()) firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
+                        if (prefs.duoModeEnabled && chunks.any { it.speaker == com.example.data.model.DuoSpeaker.VOICE_B }) {
+                            _voiceState.update { it.copy(duoPartnerVisible = true, duoPartnerMood = FlameMood.ANGRY) }
+                        }
                         chunks.forEach { chunk ->
                             enqueuedChunks.add(chunk)
                             session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
                         }
                     }
                     hasSuggestionRef.set(pendingRepeat.isNotEmpty() || reply.suggestedPhrase.isNotBlank())
+                    streamInputCompleteRef.set(true)
                     session.markInputComplete()
                 } else {
                     reply = apiClient.requestTutorReply(payload)
@@ -2076,6 +2442,7 @@ class ChispaViewModel(
         val text: String,
         val langCode: String,
         val voiceId: String?,
+        val speaker: com.example.data.model.DuoSpeaker = com.example.data.model.DuoSpeaker.VOICE_A,
     )
 
     private fun baseLanguage(code: String): String =
@@ -2088,11 +2455,12 @@ class ChispaViewModel(
         targetLang: String,
         targetVoice: String?,
         extraTargetPhrases: List<String>,
+        speaker: com.example.data.model.DuoSpeaker = com.example.data.model.DuoSpeaker.VOICE_A,
     ): List<SpeechChunk> {
         val text = rawText.trim()
         if (text.isEmpty()) return emptyList()
         if (baseLanguage(targetLang) == baseLanguage(explanationLang)) {
-            return listOf(SpeechChunk(text, explanationLang, explanationVoice))
+            return listOf(SpeechChunk(text, explanationLang, explanationVoice, speaker))
         }
 
         // Identify non-overlapping ranges that belong to the target study language:
@@ -2126,7 +2494,7 @@ class ChispaViewModel(
         }
 
         if (ranges.isEmpty()) {
-            return listOf(SpeechChunk(text, explanationLang, explanationVoice))
+            return listOf(SpeechChunk(text, explanationLang, explanationVoice, speaker))
         }
 
         val sortedRanges = ranges.sortedBy { it.first }
@@ -2136,28 +2504,28 @@ class ChispaViewModel(
             if (range.first > cursor) {
                 val before = text.substring(cursor, range.first).trim()
                 if (before.any { it.isLetterOrDigit() }) {
-                    rawChunks.add(SpeechChunk(before, explanationLang, explanationVoice))
+                    rawChunks.add(SpeechChunk(before, explanationLang, explanationVoice, speaker))
                 }
             }
             val targetSlice = text.substring(range.first, range.last + 1)
                 .trim('"', '“', '”', ' ')
             if (targetSlice.any { it.isLetterOrDigit() }) {
-                rawChunks.add(SpeechChunk(targetSlice, targetLang, targetVoice))
+                rawChunks.add(SpeechChunk(targetSlice, targetLang, targetVoice, speaker))
             }
             cursor = range.last + 1
         }
         if (cursor < text.length) {
             val after = text.substring(cursor).trim()
             if (after.any { it.isLetterOrDigit() }) {
-                rawChunks.add(SpeechChunk(after, explanationLang, explanationVoice))
+                rawChunks.add(SpeechChunk(after, explanationLang, explanationVoice, speaker))
             }
         }
 
-        // Merge consecutive chunks using the same (langCode, voiceId) to minimize TTS round-trips
+        // Merge consecutive chunks using the same (langCode, voiceId, speaker) to minimize TTS round-trips
         val merged = mutableListOf<SpeechChunk>()
         for (chunk in rawChunks) {
             val last = merged.lastOrNull()
-            if (last != null && last.langCode == chunk.langCode && last.voiceId == chunk.voiceId) {
+            if (last != null && last.langCode == chunk.langCode && last.voiceId == chunk.voiceId && last.speaker == chunk.speaker) {
                 merged[merged.lastIndex] = last.copy(text = "${last.text} ${chunk.text}")
             } else {
                 merged.add(chunk)
@@ -2172,8 +2540,27 @@ class ChispaViewModel(
         targetLang: String,
         tutorVoice: String?,
         targetVoice: String?,
+        duoPartnerVoice: String? = null,
     ): Pair<List<SpeechChunk>, Int> {
         val extraTargets = listOf(reply.suggestedPhrase, reply.wrongPhrase)
+        if (duoPartnerVoice != null && reply.duoTurns.isNotEmpty()) {
+            val duoChunks = reply.duoTurns.flatMap { turn ->
+                val sp = if (turn.isPartner) com.example.data.model.DuoSpeaker.VOICE_B else com.example.data.model.DuoSpeaker.VOICE_A
+                val voice = if (turn.isPartner) duoPartnerVoice else tutorVoice
+                splitTextByTargetLanguage(
+                    rawText = turn.text,
+                    explanationLang = explanationLang,
+                    explanationVoice = voice,
+                    targetLang = targetLang,
+                    targetVoice = targetVoice,
+                    extraTargetPhrases = extraTargets,
+                    speaker = sp,
+                )
+            }
+            if (duoChunks.isNotEmpty()) {
+                return duoChunks to 0
+            }
+        }
         val reactionChunks = splitTextByTargetLanguage(
             rawText = reply.roast,
             explanationLang = explanationLang,
@@ -2213,13 +2600,18 @@ class ChispaViewModel(
         val explanationLang = prefs.effectiveExplanationLanguageCode()
         val targetVoice = resolvedKokoroVoiceFor(languageCode)
         val tutorKokoroVoice = resolvedTutorExplanationVoice() ?: targetVoice
+        val duoPartnerVoice = if (prefs.duoModeEnabled) resolvedDuoPartnerVoice() else null
         val (chunks, correctionStartChunkIdx) = buildSpeechChunks(
             reply = reply,
             explanationLang = explanationLang,
             targetLang = languageCode,
             tutorVoice = tutorKokoroVoice,
             targetVoice = targetVoice,
+            duoPartnerVoice = duoPartnerVoice,
         )
+        if (prefs.duoModeEnabled && chunks.any { it.speaker == com.example.data.model.DuoSpeaker.VOICE_B }) {
+            _voiceState.update { it.copy(duoPartnerVisible = true, duoPartnerMood = FlameMood.ANGRY) }
+        }
         val segments = chunks.map { it.text }
         val segmentVoices = chunks.map { it.voiceId }
         val segmentLanguages = chunks.map { it.langCode }
@@ -2234,7 +2626,7 @@ class ChispaViewModel(
                 conversationSessionActive &&
                 isAppForeground &&
                 _currentRoute.value == AppRoute.SPEAK &&
-                preferences.value.conversationModeEnabled
+                (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled)
             ) {
                 restartListenJob?.cancel()
                 restartListenJob = viewModelScope.launch {
@@ -2242,7 +2634,7 @@ class ChispaViewModel(
                     if (isAppForeground &&
                         _currentRoute.value == AppRoute.SPEAK &&
                         conversationSessionActive &&
-                        preferences.value.conversationModeEnabled
+                        (preferences.value.conversationModeEnabled || preferences.value.alwaysOpenMicEnabled)
                     ) {
                         reopenAfterTts = true
                         startListeningInternal()
@@ -2253,6 +2645,8 @@ class ChispaViewModel(
                     it.copy(
                         phase = VoicePhase.IDLE,
                         audioLevel = 0f,
+                        duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                        duoTalkingToEachOther = false,
                         thinkingCountdownSec = 0,
                         thinkingProgress = 0f,
                         correctionStage = if (hasSuggestion) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
@@ -2315,10 +2709,24 @@ class ChispaViewModel(
                 }
             },
             onSegmentStarted = { segmentIndex ->
+                val activeSpeaker = chunks.getOrNull(segmentIndex)?.speaker ?: com.example.data.model.DuoSpeaker.VOICE_A
+                val hasDuoPair = prefs.duoModeEnabled && chunks.any { it.speaker == com.example.data.model.DuoSpeaker.VOICE_B }
+                val talkingMutual = hasDuoPair && segmentIndex < chunks.lastIndex
+                _voiceState.update { prev ->
+                    prev.copy(
+                        duoActiveSpeaker = activeSpeaker,
+                        duoPartnerVisible = prev.duoPartnerVisible || activeSpeaker == com.example.data.model.DuoSpeaker.VOICE_B,
+                        duoTalkingToEachOther = talkingMutual,
+                        correctionStage = if (hasReactionFirst && segmentIndex >= correctionStartChunkIdx && hasSuggestion) {
+                            CorrectionStage.SHOW_CORRECT
+                        } else {
+                            prev.correctionStage
+                        },
+                    )
+                }
                 // Switch from wrong/hidden to SHOW_CORRECT precisely when didactic correction chunks begin
                 if (hasReactionFirst && segmentIndex >= correctionStartChunkIdx && hasSuggestion) {
                     correctionSyncJob?.cancel()
-                    _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
                 }
             },
             onFinished = {
@@ -2369,6 +2777,8 @@ class ChispaViewModel(
                                 it.copy(
                                     phase = VoicePhase.IDLE,
                                     audioLevel = 0f,
+                                    duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                                    duoTalkingToEachOther = false,
                                     thinkingCountdownSec = 0,
                                     thinkingProgress = 0f,
                                 )
@@ -2384,6 +2794,8 @@ class ChispaViewModel(
                         it.copy(
                             phase = VoicePhase.IDLE,
                             audioLevel = 0f,
+                            duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                            duoTalkingToEachOther = false,
                             thinkingCountdownSec = 0,
                             thinkingProgress = 0f,
                         )
@@ -2509,11 +2921,20 @@ class ChispaViewModel(
 
         viewModelScope.launch {
             try {
-                val recent = convId?.let { repository.getRecentMessages(it, 8) }.orEmpty()
-                    .map { ChatHistoryTurn(it.role, it.content) }
-                val recentMemories = repository.getRecentMemories(16)
-                    .map { MemoryNote(it.category, it.content) }
-                val savedExpressions = repository.getExpressionMemories(activeLang.code, 12)
+                val (recent, recentMemories, savedExpressions) = coroutineScope {
+                    val recentDeferred = async {
+                        convId?.let { repository.getRecentMessages(it, 8) }.orEmpty()
+                            .map { ChatHistoryTurn(it.role, it.content) }
+                    }
+                    val memoriesDeferred = async {
+                        repository.getRecentMemories(10)
+                            .map { MemoryNote(it.category, it.content) }
+                    }
+                    val expressionsDeferred = async {
+                        repository.getExpressionMemories(activeLang.code, 8)
+                    }
+                    Triple(recentDeferred.await(), memoriesDeferred.await(), expressionsDeferred.await())
+                }
                 val currentPendingRepeat = chatPendingRepeatPhrase.trim()
                 val currentRepeatAttempts = chatRepeatAttempts
                 val matchedRepeat = currentPendingRepeat.isNotEmpty() &&
@@ -2868,6 +3289,7 @@ class ChispaViewModel(
     }
 
     override fun onCleared() {
+        apiClient.stopKeepAlive(owner = "foguinho")
         ttsClient.stopKeepAlive()
         endConversationLoop()
         readerController.release()

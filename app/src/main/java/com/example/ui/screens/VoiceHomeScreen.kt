@@ -12,10 +12,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -98,6 +100,9 @@ import androidx.core.content.ContextCompat
 import com.example.data.local.UserLanguageEntity
 import com.example.data.model.AppRoute
 import com.example.data.model.CorrectionStage
+import com.example.data.model.DUO_PARTNER_NAME
+import com.example.data.model.DUO_PRIMARY_NAME
+import com.example.data.model.DuoSpeaker
 import com.example.data.model.FlameMood
 import com.example.data.model.FuelDropKind
 import com.example.data.model.UserPreferences
@@ -110,6 +115,7 @@ import com.example.ui.components.ExpressiveFlameMascot
 import com.example.ui.components.FallingFuelArt
 import com.example.ui.components.FallingFuelInstance
 import com.example.ui.components.FirewoodPropArt
+import com.example.ui.components.FlameCharacterVariant
 import com.example.ui.components.InlineErrorBanner
 import com.example.ui.components.LanguageFlagButton
 import com.example.ui.components.LanguagePickerDialog
@@ -144,6 +150,7 @@ fun VoiceHomeScreen(
     onSwitchLanguage: (String) -> Unit,
     onCycleRoast: () -> Unit,
     onToggleConversationMode: (Boolean) -> Unit,
+    onToggleAlwaysOpenMic: (Boolean) -> Unit = {},
     onToggleMuteVoiceCueSounds: (Boolean) -> Unit = {},
     onToggleMicLanguage: () -> Unit,
     onStartListening: () -> Unit,
@@ -157,6 +164,8 @@ fun VoiceHomeScreen(
     onClearGrammarContext: () -> Unit,
     onSplashWater: () -> Unit,
     onFeedFuel: (FuelDropKind) -> Unit,
+    onSplashWaterOnPartner: () -> Unit = {},
+    onFeedFuelToPartner: (FuelDropKind) -> Unit = {},
     onWaterThreatChanged: (Boolean) -> Unit,
     onWaterThreatHeldLong: () -> Unit,
     onPermissionDenied: () -> Unit,
@@ -176,8 +185,11 @@ fun VoiceHomeScreen(
     var waterDragging by remember { mutableStateOf(false) }
     var waterDragDelta by remember { mutableStateOf(Offset.Zero) }
     var isWaterInThreatZone by remember { mutableStateOf(false) }
+    var isWaterNearPartner by remember { mutableStateOf(false) }
     var isWoodNearFlame by remember { mutableStateOf(false) }
+    var isWoodNearPartner by remember { mutableStateOf(false) }
     var dragEyeTarget by remember { mutableStateOf<Offset?>(null) }
+    val showDuoPair = preferences.duoModeEnabled && voiceState.duoPartnerVisible
 
     // Sky-dropped fuel items when fuel runs low (paper, twig, log)
     val fallingItems = remember { mutableStateListOf<FallingFuelInstance>() }
@@ -203,14 +215,15 @@ fun VoiceHomeScreen(
         }
     }
 
-    // Spawn and animate falling sky fuel items whenever fuel runs low while idle
-    LaunchedEffect(voiceState.fuelLevel <= 0.44f, voiceState.phase) {
-        if (voiceState.fuelLevel > 0.44f || voiceState.phase != VoicePhase.IDLE) {
+    // Spawn and animate falling sky fuel items whenever either active flame runs low while idle
+    val anyFlameLow = voiceState.fuelLevel <= 0.44f || (showDuoPair && voiceState.duoPartnerFuelLevel <= 0.44f)
+    LaunchedEffect(anyFlameLow, voiceState.phase) {
+        if (!anyFlameLow || voiceState.phase != VoicePhase.IDLE) {
             return@LaunchedEffect
         }
         var spawnTimerMs = 900L
         val frameMs = 48L
-        while (voiceState.fuelLevel <= 0.44f && voiceState.phase == VoicePhase.IDLE) {
+        while (anyFlameLow && voiceState.phase == VoicePhase.IDLE) {
             spawnTimerMs -= frameMs
             if (spawnTimerMs <= 0L && fallingItems.size < 2) {
                 val pick = Random.nextFloat()
@@ -341,6 +354,34 @@ fun VoiceHomeScreen(
         }
     }
 
+    // Hands-free auto-open mic when the always-open toggle is enabled (no tap required).
+    var triedAutoMicPerm by remember(preferences.alwaysOpenMicEnabled) { mutableStateOf(false) }
+    LaunchedEffect(
+        preferences.alwaysOpenMicEnabled,
+        voiceState.phase,
+        showTypeBox,
+        showControlsSheet,
+        showLanguagePicker,
+        voiceState.errorMessage,
+    ) {
+        if (!preferences.alwaysOpenMicEnabled) return@LaunchedEffect
+        if (voiceState.phase != VoicePhase.IDLE) return@LaunchedEffect
+        if (showTypeBox || showControlsSheet || showLanguagePicker) return@LaunchedEffect
+        if (voiceState.errorMessage != null) return@LaunchedEffect
+        delay(220L)
+        if (!preferences.alwaysOpenMicEnabled || voiceState.phase != VoicePhase.IDLE) return@LaunchedEffect
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            startVoiceWithFallback()
+        } else if (!triedAutoMicPerm) {
+            triedAutoMicPerm = true
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     val onFlameTap: () -> Unit = {
         when (voiceState.phase) {
             VoicePhase.IDLE -> requestStartVoice()
@@ -367,7 +408,9 @@ fun VoiceHomeScreen(
         val stageW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val stageH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val flameCenter = Offset(stageW / 2f, stageH / 2f)
-        val dropRadiusPx = minOf(stageW, stageH) * 0.29f
+        val flameACenter = if (showDuoPair) Offset(stageW * 0.30f, stageH / 2f) else flameCenter
+        val flameBCenter = Offset(stageW * 0.70f, stageH / 2f)
+        val dropRadiusPx = minOf(stageW, stageH) * if (showDuoPair) 0.27f else 0.29f
         val threatRadiusPx = minOf(stageW, stageH) * 0.45f
         val propSizeDp = 54.dp
         val propSizePx = with(density) { propSizeDp.toPx() }
@@ -391,6 +434,28 @@ fun VoiceHomeScreen(
             (effectiveStage != CorrectionStage.HIDDEN) &&
             (voiceState.phase != VoicePhase.LISTENING || hasPendingRepeat)
 
+        // Top Duo life bars (Chispa & Brasa) cleanly framed between corner props
+        if (showDuoPair) {
+            val partnerSpeakingTop = voiceState.phase == VoicePhase.SPEAKING &&
+                voiceState.duoActiveSpeaker == DuoSpeaker.VOICE_B
+            val primarySpeakingTop = voiceState.phase == VoicePhase.SPEAKING &&
+                voiceState.duoActiveSpeaker == DuoSpeaker.VOICE_A
+            DuoTopHealthBars(
+                primaryName = DUO_PRIMARY_NAME,
+                primaryFuel = voiceState.fuelLevel,
+                primarySpeaking = primarySpeakingTop,
+                partnerName = DUO_PARTNER_NAME,
+                partnerFuel = voiceState.duoPartnerFuelLevel,
+                partnerSpeaking = partnerSpeakingTop,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp)
+                    .padding(top = 18.dp, start = 80.dp, end = 80.dp)
+                    .testTag("duo_top_health_bars"),
+            )
+        }
+
         AnimatedVisibility(
             visible = showSpotlight,
             enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { -it / 4 },
@@ -400,7 +465,7 @@ fun VoiceHomeScreen(
                 .fillMaxWidth()
                 .widthIn(max = 520.dp)
                 .padding(horizontal = 24.dp)
-                .padding(top = 42.dp),
+                .padding(top = if (showDuoPair) 82.dp else 42.dp),
         ) {
             CorrectionSpotlight(
                 wrongPhrase = displayWrong,
@@ -415,33 +480,117 @@ fun VoiceHomeScreen(
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
-                .padding(horizontal = 24.dp),
+                .padding(horizontal = if (showDuoPair) 10.dp else 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ExpressiveFlameMascot(
-                phase = voiceState.phase,
-                mood = voiceState.mood,
-                audioLevel = voiceState.audioLevel,
-                flameEnergy = voiceState.flameEnergy,
-                fuelLevel = voiceState.fuelLevel,
-                glancingAtFuel = voiceState.glancingAtFuel,
-                sparkBurstToken = voiceState.sparkBurstToken,
-                splashEffectToken = voiceState.splashEffectToken,
-                waterThreatMode = voiceState.waterThreatMode,
-                woodHoverActive = isWoodNearFlame,
-                dragTargetOffset = dragEyeTarget,
-                size = 290.dp,
-                onClick = onFlameTap,
-                modifier = Modifier.testTag("voice_orb_button"),
-            )
+            if (showDuoPair) {
+                val fuelDiff = voiceState.fuelLevel - voiceState.duoPartnerFuelLevel
+                val sizeA by animateDpAsState(
+                    targetValue = (212f + (voiceState.fuelLevel - 0.5f) * 38f + fuelDiff * 28f).coerceIn(138f, 256f).dp,
+                    animationSpec = spring(dampingRatio = 0.65f, stiffness = 140f),
+                    label = "duo_size_a",
+                )
+                val sizeB by animateDpAsState(
+                    targetValue = (212f + (voiceState.duoPartnerFuelLevel - 0.5f) * 38f - fuelDiff * 28f).coerceIn(138f, 256f).dp,
+                    animationSpec = spring(dampingRatio = 0.65f, stiffness = 140f),
+                    label = "duo_size_b",
+                )
+                val partnerSpeaking = voiceState.phase == VoicePhase.SPEAKING &&
+                    voiceState.duoActiveSpeaker == DuoSpeaker.VOICE_B
+                val primaryPhase = if (partnerSpeaking) VoicePhase.IDLE else voiceState.phase
+                val primaryAudio = if (partnerSpeaking) 0.04f else voiceState.audioLevel
+                val partnerPhase = if (partnerSpeaking) VoicePhase.SPEAKING else VoicePhase.IDLE
+                val partnerAudio = if (partnerSpeaking) voiceState.audioLevel else 0.03f
 
-            // Small fuel bar directly underneath the flame so anxious glances point right at it!
-            FlameFuelBar(
-                fuelLevel = voiceState.fuelLevel,
-                glancingAtFuel = voiceState.glancingAtFuel,
-                modifier = Modifier.testTag("flame_fuel_bar"),
-            )
+                val isTalkingToEachOther = voiceState.phase == VoicePhase.SPEAKING &&
+                    voiceState.duoTalkingToEachOther &&
+                    dragEyeTarget == null
+                val gazeAX by animateFloatAsState(
+                    targetValue = if (isTalkingToEachOther) 0.94f else 0f,
+                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 180f),
+                    label = "duo_gaze_a",
+                )
+                val gazeBX by animateFloatAsState(
+                    targetValue = if (isTalkingToEachOther) -0.94f else 0f,
+                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 180f),
+                    label = "duo_gaze_b",
+                )
+                val primaryEyeTarget = dragEyeTarget ?: if (gazeAX != 0f) Offset(gazeAX, -0.02f) else null
+                val partnerEyeTarget = dragEyeTarget ?: if (gazeBX != 0f) Offset(gazeBX, -0.02f) else null
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("duo_flames_row"),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    ExpressiveFlameMascot(
+                        phase = primaryPhase,
+                        mood = voiceState.mood,
+                        audioLevel = primaryAudio,
+                        flameEnergy = voiceState.flameEnergy,
+                        fuelLevel = voiceState.fuelLevel,
+                        glancingAtFuel = voiceState.glancingAtFuel && !isTalkingToEachOther,
+                        sparkBurstToken = voiceState.sparkBurstToken,
+                        splashEffectToken = voiceState.splashEffectToken,
+                        waterThreatMode = if (!isWaterNearPartner) voiceState.waterThreatMode else WaterThreatMode.NONE,
+                        woodHoverActive = isWoodNearFlame && !isWoodNearPartner,
+                        dragTargetOffset = primaryEyeTarget,
+                        size = sizeA,
+                        variant = FlameCharacterVariant.PRIMARY,
+                        onClick = onFlameTap,
+                        modifier = Modifier
+                            .offset(x = 18.dp)
+                            .testTag("voice_orb_button"),
+                    )
+
+                    ExpressiveFlameMascot(
+                        phase = partnerPhase,
+                        mood = voiceState.duoPartnerMood,
+                        audioLevel = partnerAudio,
+                        flameEnergy = voiceState.duoPartnerEnergy,
+                        fuelLevel = voiceState.duoPartnerFuelLevel,
+                        glancingAtFuel = voiceState.duoPartnerFuelLevel <= 0.36f && !partnerSpeaking && !isTalkingToEachOther,
+                        sparkBurstToken = voiceState.duoPartnerSparkBurstToken,
+                        splashEffectToken = voiceState.duoPartnerSplashEffectToken,
+                        waterThreatMode = if (isWaterNearPartner && isWaterInThreatZone) WaterThreatMode.DEFIANT else WaterThreatMode.NONE,
+                        woodHoverActive = isWoodNearPartner,
+                        dragTargetOffset = partnerEyeTarget,
+                        size = sizeB,
+                        variant = FlameCharacterVariant.PARTNER,
+                        onClick = onFlameTap,
+                        modifier = Modifier
+                            .offset(x = (-18).dp)
+                            .testTag("voice_partner_orb_button"),
+                    )
+                }
+            } else {
+                ExpressiveFlameMascot(
+                    phase = voiceState.phase,
+                    mood = voiceState.mood,
+                    audioLevel = voiceState.audioLevel,
+                    flameEnergy = voiceState.flameEnergy,
+                    fuelLevel = voiceState.fuelLevel,
+                    glancingAtFuel = voiceState.glancingAtFuel,
+                    sparkBurstToken = voiceState.sparkBurstToken,
+                    splashEffectToken = voiceState.splashEffectToken,
+                    waterThreatMode = voiceState.waterThreatMode,
+                    woodHoverActive = isWoodNearFlame,
+                    dragTargetOffset = dragEyeTarget,
+                    size = 290.dp,
+                    onClick = onFlameTap,
+                    modifier = Modifier.testTag("voice_orb_button"),
+                )
+
+                // Small fuel bar directly underneath the flame so anxious glances point right at it!
+                FlameFuelBar(
+                    fuelLevel = voiceState.fuelLevel,
+                    glancingAtFuel = voiceState.glancingAtFuel,
+                    modifier = Modifier.testTag("flame_fuel_bar"),
+                )
+            }
 
             // Instant cheeky reaction caption when interacting with water, firewood, or low fuel
             AnimatedVisibility(
@@ -481,7 +630,8 @@ fun VoiceHomeScreen(
                             voiceState.waterThreatMode == WaterThreatMode.SCARED -> "Ei… não joga água!"
                             voiceState.waterThreatMode == WaterThreatMode.DEFIANT -> "Acha que tenho medo?"
                             isWoodNearFlame -> "Isso! Solta a lenha aqui!"
-                            voiceState.fuelLevel < 0.25f -> "Fogo apagando… arraste lenha ou toque para falar"
+                            voiceState.fuelLevel < 0.25f -> "Fogo apagando… arraste lenha ou fale"
+                            preferences.alwaysOpenMicEnabled -> "Mic sempre aberto — fale direto"
                             voiceState.mood == FlameMood.HAPPY -> "Toque no fogo para continuar"
                             voiceState.mood == FlameMood.ANGRY -> "Toque no fogo e tente de novo"
                             voiceState.mood == FlameMood.SAD -> "Toque no fogo quando estiver pronto"
@@ -549,17 +699,26 @@ fun VoiceHomeScreen(
                                 change.consume()
                                 activeFallingDragDelta += dragAmount
                                 val pos = Offset(baseX + activeFallingDragDelta.x, baseY + activeFallingDragDelta.y)
-                                val dx = pos.x - flameCenter.x
-                                val dy = pos.y - flameCenter.y
-                                val dist = hypot(dx, dy)
-                                isWoodNearFlame = dist <= threatRadiusPx
-                                dragEyeTarget = Offset((dx / (stageW * 0.45f)).coerceIn(-1f, 1f), (dy / (stageH * 0.45f)).coerceIn(-1f, 1f))
+                                val distA = hypot(pos.x - flameACenter.x, pos.y - flameACenter.y)
+                                val distB = if (showDuoPair) hypot(pos.x - flameBCenter.x, pos.y - flameBCenter.y) else Float.MAX_VALUE
+                                val targetPartner = showDuoPair && distB < distA
+                                val nearestCenter = if (targetPartner) flameBCenter else flameACenter
+                                val nearestDist = if (targetPartner) distB else distA
+                                isWoodNearFlame = nearestDist <= threatRadiusPx && !targetPartner
+                                isWoodNearPartner = nearestDist <= threatRadiusPx && targetPartner
+                                dragEyeTarget = Offset(
+                                    ((pos.x - nearestCenter.x) / (stageW * 0.45f)).coerceIn(-1f, 1f),
+                                    ((pos.y - nearestCenter.y) / (stageH * 0.45f)).coerceIn(-1f, 1f),
+                                )
                             },
                             onDragEnd = {
                                 val pos = Offset(baseX + activeFallingDragDelta.x, baseY + activeFallingDragDelta.y)
-                                val dist = hypot(pos.x - flameCenter.x, pos.y - flameCenter.y)
-                                if (dist <= dropRadiusPx) {
-                                    onFeedFuel(item.kind)
+                                val distA = hypot(pos.x - flameACenter.x, pos.y - flameACenter.y)
+                                val distB = if (showDuoPair) hypot(pos.x - flameBCenter.x, pos.y - flameBCenter.y) else Float.MAX_VALUE
+                                val targetPartner = showDuoPair && distB < distA
+                                val nearestDist = if (targetPartner) distB else distA
+                                if (nearestDist <= dropRadiusPx) {
+                                    if (targetPartner) onFeedFuelToPartner(item.kind) else onFeedFuel(item.kind)
                                     fallingItems.removeAll { it.id == item.id }
                                 } else {
                                     val idx = fallingItems.indexOfFirst { it.id == item.id }
@@ -568,6 +727,7 @@ fun VoiceHomeScreen(
                                 activeFallingDragId = null
                                 activeFallingDragDelta = Offset.Zero
                                 isWoodNearFlame = false
+                                isWoodNearPartner = false
                                 dragEyeTarget = null
                             },
                             onDragCancel = {
@@ -576,6 +736,7 @@ fun VoiceHomeScreen(
                                 activeFallingDragId = null
                                 activeFallingDragDelta = Offset.Zero
                                 isWoodNearFlame = false
+                                isWoodNearPartner = false
                                 dragEyeTarget = null
                             },
                         )
@@ -599,7 +760,7 @@ fun VoiceHomeScreen(
                 .padding(start = 18.dp, top = 16.dp)
                 .offset { IntOffset(woodDragDelta.x.roundToInt(), woodDragDelta.y.roundToInt()) }
                 .testTag("firewood_prop")
-                .pointerInput(stageW, stageH) {
+                .pointerInput(stageW, stageH, showDuoPair) {
                     detectDragGestures(
                         onDragStart = {
                             woodDragging = true
@@ -609,27 +770,38 @@ fun VoiceHomeScreen(
                             change.consume()
                             woodDragDelta += dragAmount
                             val pos = woodHomeCenter + woodDragDelta
-                            val dx = pos.x - flameCenter.x
-                            val dy = pos.y - flameCenter.y
-                            val dist = hypot(dx, dy)
-                            isWoodNearFlame = dist <= threatRadiusPx
-                            dragEyeTarget = Offset((dx / (stageW * 0.45f)).coerceIn(-1f, 1f), (dy / (stageH * 0.45f)).coerceIn(-1f, 1f))
+                            val distA = hypot(pos.x - flameACenter.x, pos.y - flameACenter.y)
+                            val distB = if (showDuoPair) hypot(pos.x - flameBCenter.x, pos.y - flameBCenter.y) else Float.MAX_VALUE
+                            val targetPartner = showDuoPair && distB < distA
+                            val nearestCenter = if (targetPartner) flameBCenter else flameACenter
+                            val nearestDist = if (targetPartner) distB else distA
+                            isWoodNearFlame = nearestDist <= threatRadiusPx && !targetPartner
+                            isWoodNearPartner = nearestDist <= threatRadiusPx && targetPartner
+                            dragEyeTarget = Offset(
+                                ((pos.x - nearestCenter.x) / (stageW * 0.45f)).coerceIn(-1f, 1f),
+                                ((pos.y - nearestCenter.y) / (stageH * 0.45f)).coerceIn(-1f, 1f),
+                            )
                         },
                         onDragEnd = {
                             val pos = woodHomeCenter + woodDragDelta
-                            val dist = hypot(pos.x - flameCenter.x, pos.y - flameCenter.y)
-                            if (dist <= dropRadiusPx) {
-                                onFeedFuel(FuelDropKind.LOG)
+                            val distA = hypot(pos.x - flameACenter.x, pos.y - flameACenter.y)
+                            val distB = if (showDuoPair) hypot(pos.x - flameBCenter.x, pos.y - flameBCenter.y) else Float.MAX_VALUE
+                            val targetPartner = showDuoPair && distB < distA
+                            val nearestDist = if (targetPartner) distB else distA
+                            if (nearestDist <= dropRadiusPx) {
+                                if (targetPartner) onFeedFuelToPartner(FuelDropKind.LOG) else onFeedFuel(FuelDropKind.LOG)
                             }
                             woodDragging = false
                             woodDragDelta = Offset.Zero
                             isWoodNearFlame = false
+                            isWoodNearPartner = false
                             dragEyeTarget = null
                         },
                         onDragCancel = {
                             woodDragging = false
                             woodDragDelta = Offset.Zero
                             isWoodNearFlame = false
+                            isWoodNearPartner = false
                             dragEyeTarget = null
                         },
                     )
@@ -648,7 +820,7 @@ fun VoiceHomeScreen(
                 .padding(end = 18.dp, top = 16.dp)
                 .offset { IntOffset(waterDragDelta.x.roundToInt(), waterDragDelta.y.roundToInt()) }
                 .testTag("water_cup_prop")
-                .pointerInput(stageW, stageH) {
+                .pointerInput(stageW, stageH, showDuoPair) {
                     detectDragGestures(
                         onDragStart = {
                             waterDragging = true
@@ -658,27 +830,38 @@ fun VoiceHomeScreen(
                             change.consume()
                             waterDragDelta += dragAmount
                             val pos = waterHomeCenter + waterDragDelta
-                            val dx = pos.x - flameCenter.x
-                            val dy = pos.y - flameCenter.y
-                            val dist = hypot(dx, dy)
-                            isWaterInThreatZone = dist <= threatRadiusPx
-                            dragEyeTarget = Offset((dx / (stageW * 0.45f)).coerceIn(-1f, 1f), (dy / (stageH * 0.45f)).coerceIn(-1f, 1f))
+                            val distA = hypot(pos.x - flameACenter.x, pos.y - flameACenter.y)
+                            val distB = if (showDuoPair) hypot(pos.x - flameBCenter.x, pos.y - flameBCenter.y) else Float.MAX_VALUE
+                            val targetPartner = showDuoPair && distB < distA
+                            val nearestCenter = if (targetPartner) flameBCenter else flameACenter
+                            val nearestDist = if (targetPartner) distB else distA
+                            isWaterInThreatZone = nearestDist <= threatRadiusPx
+                            isWaterNearPartner = targetPartner && nearestDist <= threatRadiusPx
+                            dragEyeTarget = Offset(
+                                ((pos.x - nearestCenter.x) / (stageW * 0.45f)).coerceIn(-1f, 1f),
+                                ((pos.y - nearestCenter.y) / (stageH * 0.45f)).coerceIn(-1f, 1f),
+                            )
                         },
                         onDragEnd = {
                             val pos = waterHomeCenter + waterDragDelta
-                            val dist = hypot(pos.x - flameCenter.x, pos.y - flameCenter.y)
-                            if (dist <= dropRadiusPx) {
-                                onSplashWater()
+                            val distA = hypot(pos.x - flameACenter.x, pos.y - flameACenter.y)
+                            val distB = if (showDuoPair) hypot(pos.x - flameBCenter.x, pos.y - flameBCenter.y) else Float.MAX_VALUE
+                            val targetPartner = showDuoPair && distB < distA
+                            val nearestDist = if (targetPartner) distB else distA
+                            if (nearestDist <= dropRadiusPx) {
+                                if (targetPartner) onSplashWaterOnPartner() else onSplashWater()
                             }
                             waterDragging = false
                             waterDragDelta = Offset.Zero
                             isWaterInThreatZone = false
+                            isWaterNearPartner = false
                             dragEyeTarget = null
                         },
                         onDragCancel = {
                             waterDragging = false
                             waterDragDelta = Offset.Zero
                             isWaterInThreatZone = false
+                            isWaterNearPartner = false
                             dragEyeTarget = null
                         },
                     )
@@ -693,6 +876,52 @@ fun VoiceHomeScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Surface(
+                onClick = { onToggleAlwaysOpenMic(!preferences.alwaysOpenMicEnabled) },
+                shape = RoundedCornerShape(999.dp),
+                color = if (preferences.alwaysOpenMicEnabled) {
+                    ChispaSpark.copy(alpha = 0.28f)
+                } else {
+                    Color.White.copy(alpha = 0.08f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (preferences.alwaysOpenMicEnabled) {
+                        ChispaSpark.copy(alpha = 0.85f)
+                    } else {
+                        Color.White.copy(alpha = 0.14f)
+                    },
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("always_open_mic_pill"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        Icons.Default.GraphicEq,
+                        contentDescription = if (preferences.alwaysOpenMicEnabled) {
+                            "Desativar microfone sempre aberto"
+                        } else {
+                            "Ativar microfone sempre aberto"
+                        },
+                        tint = if (preferences.alwaysOpenMicEnabled) Color(0xFFFFD099) else Color.White.copy(alpha = 0.72f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = if (preferences.alwaysOpenMicEnabled) "Aberto" else "Auto",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            color = if (preferences.alwaysOpenMicEnabled) Color(0xFFFFE4C4) else Color.White.copy(alpha = 0.78f),
+                        ),
+                    )
+                }
+            }
+
             Surface(
                 onClick = onToggleMicLanguage,
                 shape = RoundedCornerShape(999.dp),
@@ -985,6 +1214,46 @@ fun VoiceHomeScreen(
                             checked = preferences.conversationModeEnabled,
                             onCheckedChange = onToggleConversationMode,
                             modifier = Modifier.testTag("conversation_mode_switch"),
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                        )
+                    }
+                }
+
+                // Mic sempre aberto (hands-free) toggle
+                ChispaCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = if (preferences.alwaysOpenMicEnabled) ChispaSpark else ChispaInkSecondary,
+                            )
+                            Column {
+                                Text("Mic sempre aberto", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = if (preferences.alwaysOpenMicEnabled) {
+                                        "Abre sozinho e escuta sem precisar clicar"
+                                    } else {
+                                        "Clique no fogo para começar a falar"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = preferences.alwaysOpenMicEnabled,
+                            onCheckedChange = onToggleAlwaysOpenMic,
+                            modifier = Modifier.testTag("always_open_mic_switch"),
                             colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
                         )
                     }
@@ -1351,6 +1620,150 @@ private fun FlameFuelBar(
                         ),
                     ),
             )
+        }
+    }
+}
+
+@Composable
+private fun DuoTopHealthBars(
+    primaryName: String,
+    primaryFuel: Float,
+    primarySpeaking: Boolean,
+    partnerName: String,
+    partnerFuel: Float,
+    partnerSpeaking: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DuoCharacterLifeBar(
+            name = primaryName,
+            fuelLevel = primaryFuel,
+            isSpeaking = primarySpeaking,
+            baseAccent = Color(0xFFFF9A40),
+            isPartner = false,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("duo_primary_life_bar"),
+        )
+        DuoCharacterLifeBar(
+            name = partnerName,
+            fuelLevel = partnerFuel,
+            isSpeaking = partnerSpeaking,
+            baseAccent = Color(0xFFC084FC),
+            isPartner = true,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("duo_partner_life_bar"),
+        )
+    }
+}
+
+@Composable
+private fun DuoCharacterLifeBar(
+    name: String,
+    fuelLevel: Float,
+    isSpeaking: Boolean,
+    baseAccent: Color,
+    isPartner: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val clamped = fuelLevel.coerceIn(0f, 1f)
+    val percent = (clamped * 100f).toInt()
+    val smoothFuel by animateFloatAsState(
+        targetValue = clamped,
+        animationSpec = tween(durationMillis = 420),
+        label = "duo_life_fill_$name",
+    )
+    val fillColor by animateColorAsState(
+        targetValue = when {
+            clamped < 0.25f -> Color(0xFFFF5A52)
+            isPartner && clamped > 0.65f -> Color(0xFFE879F9)
+            !isPartner && clamped > 0.65f -> Color(0xFF4ADE80)
+            else -> baseAccent
+        },
+        animationSpec = tween(durationMillis = 360),
+        label = "duo_life_color_$name",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isSpeaking) fillColor.copy(alpha = 0.92f) else Color.White.copy(alpha = 0.14f),
+        animationSpec = tween(durationMillis = 220),
+        label = "duo_life_border_$name",
+    )
+    val bgAlpha = if (isSpeaking) 0.78f else 0.56f
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF0E141B).copy(alpha = bgAlpha),
+        border = BorderStroke(if (isSpeaking) 1.5.dp else 1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LocalFireDepartment,
+                        contentDescription = "Vida de $name",
+                        tint = fillColor,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = if (isSpeaking) Color.White else Color.White.copy(alpha = 0.88f),
+                            fontWeight = if (isSpeaking) FontWeight.Bold else FontWeight.SemiBold,
+                            letterSpacing = 0.2.sp,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "$percent%",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = MonoFontFamily,
+                        color = fillColor.copy(alpha = 0.95f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.White.copy(alpha = 0.12f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(smoothFuel.coerceAtLeast(0.03f))
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(
+                                    fillColor.copy(alpha = 0.78f),
+                                    fillColor,
+                                ),
+                            ),
+                        ),
+                )
+            }
         }
     }
 }

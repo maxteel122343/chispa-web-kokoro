@@ -27,6 +27,8 @@ import com.example.data.model.UserPreferences
 import com.example.data.model.formatUtcDate
 import com.example.data.seed.PracticeCatalog
 import com.example.data.seed.SeedCatalog
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 
 class ChispaRepository(
@@ -221,19 +223,24 @@ class ChispaRepository(
     suspend fun getRecentMemories(limit: Int = 16): List<TutorMemoryEntity> =
         db.tutorMemoryDao().getRecent(limit)
 
-    suspend fun getExpressionMemories(languageCode: String, limit: Int = 12): List<String> {
-        val phrases = db.phrasebookDao().getRecent(languageCode, limit)
-            .map { entry ->
-                if (entry.translation.isNotBlank()) "\"${entry.phrase}\" (${entry.translation})" else "\"${entry.phrase}\""
+    suspend fun getExpressionMemories(languageCode: String, limit: Int = 12): List<String> =
+        coroutineScope {
+            val phrasesDeferred = async {
+                db.phrasebookDao().getRecent(languageCode, limit)
+                    .map { entry ->
+                        if (entry.translation.isNotBlank()) "\"${entry.phrase}\" (${entry.translation})" else "\"${entry.phrase}\""
+                    }
             }
-        val cards = db.flashcardDao().getRecent(languageCode, limit)
-            .map { card ->
-                val label = card.word.trim()
-                val hint = card.translation.trim().takeIf { it.isNotEmpty() && !it.equals("Salvo do tutor", ignoreCase = true) }
-                if (hint != null) "\"$label\" ($hint)" else "\"$label\""
+            val cardsDeferred = async {
+                db.flashcardDao().getRecent(languageCode, limit)
+                    .map { card ->
+                        val label = card.word.trim()
+                        val hint = card.translation.trim().takeIf { it.isNotEmpty() && !it.equals("Salvo do tutor", ignoreCase = true) }
+                        if (hint != null) "\"$label\" ($hint)" else "\"$label\""
+                    }
             }
-        return (phrases + cards).distinctBy { it.lowercase() }.take(limit)
-    }
+            (phrasesDeferred.await() + cardsDeferred.await()).distinctBy { it.lowercase() }.take(limit)
+        }
 
     suspend fun persistTutorTurn(
         conversationId: Long?,

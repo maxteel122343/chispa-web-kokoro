@@ -149,5 +149,153 @@ class VoiceLatencyModelsTest {
             emitted,
         )
     }
+
+    @Test
+    fun tutorReplyStreamExtractorSupportsRoastFirstAndDeliversSubsequentMetadata() {
+        var latestMood: String? = null
+        var latestWrong = ""
+        var latestSuggested = ""
+        val emitted = mutableListOf<Pair<TutorSpeechSection, String>>()
+
+        val extractor = TutorReplyStreamExtractor(
+            minFirstSentenceChars = 7,
+            minSentenceChars = 16,
+            onMetadata = { m, w, s ->
+                latestMood = m
+                latestWrong = w
+                latestSuggested = s
+            },
+            onSentence = { section, sentence ->
+                emitted.add(section to sentence)
+            },
+        )
+
+        extractor.feed("[ROAST] De novo? Esse erro tá virando rotina! ")
+        assertEquals(
+            listOf(
+                TutorSpeechSection.ROAST to "De novo?",
+                TutorSpeechSection.ROAST to "Esse erro tá virando rotina!",
+            ),
+            emitted,
+        )
+        assertEquals(null, latestMood)
+
+        extractor.feed("\n[HUMOR] disgust\n[ERRADO] \"He go home\"\n[CERTO] \"He went home\"\n")
+        assertEquals("disgust", latestMood)
+        assertEquals("He go home", latestWrong)
+        assertEquals("He went home", latestSuggested)
+
+        extractor.feed("[CORREÇÃO] Usa o passado \"He went home\".\n[DESAFIO] Repete \"He went home\" agora.")
+        extractor.finish()
+
+        assertEquals(4, emitted.size)
+        assertEquals(TutorSpeechSection.CORRECAO, emitted[2].first)
+        assertEquals(TutorSpeechSection.DESAFIO, emitted[3].first)
+    }
+
+    @Test
+    fun sentenceSplitterUsesLowerFirstThresholdAndSoftBreaksLongClausesSafely() {
+        val shortFirst = mutableListOf<String>()
+        val shortSplitter = SentenceStreamSplitter { shortFirst.add(it) }
+        shortSplitter.append("De novo! Agora vai.")
+        assertEquals(listOf("De novo!"), shortFirst)
+
+        val softEmitted = mutableListOf<String>()
+        val softSplitter = SentenceStreamSplitter { softEmitted.add(it) }
+        softSplitter.append("Você errou feio de novo nessa frase, e agora precisa ")
+        assertEquals(listOf("Você errou feio de novo nessa frase,"), softEmitted)
+
+        val dashEmitted = mutableListOf<String>()
+        val dashSplitter = SentenceStreamSplitter { dashEmitted.add(it) }
+        dashSplitter.append("Escuta bem o que eu falei — e não enrola mais agora")
+        assertEquals(listOf("Escuta bem o que eu falei —"), dashEmitted)
+
+        val quoteEmitted = mutableListOf<String>()
+        val quoteSplitter = SentenceStreamSplitter { quoteEmitted.add(it) }
+        quoteSplitter.append("Repita exatamente \"one, two, three, four\" sem ")
+        assertTrue(quoteEmitted.isEmpty())
+        quoteSplitter.finish()
+        assertEquals(1, quoteEmitted.size)
+    }
+
+    @Test
+    fun duoVoiceStreamExtractorSwitchesRapidlyAndPreservesMetadata() {
+        val emitted = mutableListOf<Pair<TutorSpeechSection, String>>()
+        var latestMood: String? = null
+        var latestWrong = ""
+        var latestSuggested = ""
+        val extractor = TutorReplyStreamExtractor(
+            minFirstSentenceChars = 7,
+            minSentenceChars = 16,
+            onMetadata = { m, w, s ->
+                latestMood = m
+                latestWrong = w
+                latestSuggested = s
+            },
+            onSentence = { section, sentence ->
+                emitted.add(section to sentence)
+            },
+        )
+
+        extractor.feed("[VOZ_A] Não aguento mais. ")
+        extractor.feed("Vem cá.\n[VOZ_B] O que foi, sua chata?\n")
+        extractor.feed("[VOZ_A] Esse idiota não acerta nada.\n")
+        extractor.feed("[VOZ_B] Fala \"how are you\", seu burro.\n")
+        extractor.feed("[VOZ_A] Direito.\n")
+        extractor.feed("[HUMOR] angry\n[ERRADO] \"how you\"\n[CERTO] \"how are you\"\n")
+        extractor.finish()
+
+        assertEquals(
+            listOf(
+                TutorSpeechSection.VOICE_A to "Não aguento mais.",
+                TutorSpeechSection.VOICE_A to "Vem cá.",
+                TutorSpeechSection.VOICE_B to "O que foi, sua chata?",
+                TutorSpeechSection.VOICE_A to "Esse idiota não acerta nada.",
+                TutorSpeechSection.VOICE_B to "Fala \"how are you\", seu burro.",
+                TutorSpeechSection.VOICE_A to "Direito.",
+            ),
+            emitted,
+        )
+        assertTrue(emitted.none { it.second.contains("VOZ_A") || it.second.contains("VOZ_B") })
+        assertEquals("angry", latestMood)
+        assertEquals("how you", latestWrong)
+        assertEquals("how are you", latestSuggested)
+    }
+
+    @Test
+    fun resolveDefaultDuoPartnerVoicePicksDistinctVoice() {
+        val catalog = listOf(
+            KokoroVoice(id = "pm_santa", name = "pm_santa"),
+            KokoroVoice(id = "pf_dora", name = "pf_dora"),
+            KokoroVoice(id = "pm_alex", name = "pm_alex"),
+        )
+        assertEquals(
+            "pf_dora",
+            KokoroHelpers.resolveDefaultDuoPartnerVoice(
+                availableVoices = catalog,
+                explanationLanguageCode = "pt-BR",
+                primaryTutorVoiceId = "pm_santa",
+                savedPartnerVoiceId = "",
+            ),
+        )
+        assertEquals(
+            "pm_santa",
+            KokoroHelpers.resolveDefaultDuoPartnerVoice(
+                availableVoices = catalog,
+                explanationLanguageCode = "pt-BR",
+                primaryTutorVoiceId = "pf_dora",
+                savedPartnerVoiceId = "",
+            ),
+        )
+        assertEquals(
+            "pm_alex",
+            KokoroHelpers.resolveDefaultDuoPartnerVoice(
+                availableVoices = catalog,
+                explanationLanguageCode = "pt-BR",
+                primaryTutorVoiceId = "pm_santa",
+                savedPartnerVoiceId = "pm_alex",
+            ),
+        )
+    }
 }
 

@@ -83,8 +83,11 @@ data class VoiceTurnMetrics(
  * assim que pontuação final (. ! ?) aparece, sem picotar falas curtíssimas.
  */
 class SentenceStreamSplitter(
-    private val minFirstSentenceChars: Int = 10,
+    private val minFirstSentenceChars: Int = 7,
     private val minSentenceChars: Int = 16,
+    private val softBreakFirstTriggerChars: Int = 38,
+    private val softBreakTriggerChars: Int = 62,
+    private val minSoftClauseChars: Int = 18,
     private val onSentence: (String) -> Unit,
 ) {
     private val buffer = StringBuilder()
@@ -118,7 +121,10 @@ class SentenceStreamSplitter(
             }
 
             val minChars = if (emittedCount == 0) minFirstSentenceChars else minSentenceChars
+            val isFirst = emittedCount == 0
             val splitIdx = findSentenceEndIndex(text, minChars)
+                .takeIf { it >= 0 }
+                ?: findSoftClauseBreakIndex(text, minChars, isFirst)
             if (splitIdx < 0) return
 
             val sentence = text.substring(0, splitIdx + 1).trim()
@@ -145,6 +151,40 @@ class SentenceStreamSplitter(
                 return i
             }
         }
+        return -1
+    }
+
+    private fun findSoftClauseBreakIndex(text: String, minChars: Int, isFirst: Boolean): Int {
+        val trimmedLen = text.trim().length
+        val triggerChars = if (isFirst) softBreakFirstTriggerChars else softBreakTriggerChars
+        if (trimmedLen < triggerChars) return -1
+
+        var inQuotes = false
+        var bestPreferredIdx = -1
+        var bestFallbackIdx = -1
+        for (i in 0 until text.length) {
+            val c = text[i]
+            if (c == '"' || c == '“' || c == '”') {
+                inQuotes = if (c == '“') true else if (c == '”') false else !inQuotes
+                continue
+            }
+            if (inQuotes) continue
+            val isSoftBreak = c == ',' || c == ';' || c == '—' || c == '–'
+            if (!isSoftBreak) continue
+            val prev = text.getOrNull(i - 1)
+            val next = text.getOrNull(i + 1) ?: continue
+            if (!next.isWhitespace()) continue
+            if (c == ',' && (prev == null || prev.isDigit())) continue
+            val candidateLen = text.substring(0, i + 1).trim().length
+            if (candidateLen >= minSoftClauseChars) {
+                bestPreferredIdx = i
+            } else if (candidateLen >= minChars) {
+                bestFallbackIdx = i
+            }
+        }
+        if (bestPreferredIdx >= 0) return bestPreferredIdx
+        // If no ideal clause boundary was found and text kept growing, allow shorter opening break
+        if (trimmedLen >= triggerChars + 14 && bestFallbackIdx >= 0) return bestFallbackIdx
         return -1
     }
 }
@@ -266,25 +306,28 @@ enum class TutorSpeechSection {
     ROAST,
     CORRECAO,
     DESAFIO,
+    VOICE_A,
+    VOICE_B,
 }
 
 /**
- * Extrai incrementalmente seções faláveis ([ROAST], [CORREÇÃO], [DESAFIO])
+ * Extrai incrementalmente seções faláveis ([ROAST], [CORREÇÃO], [DESAFIO], [VOZ_A], [VOZ_B])
  * e metadados ([HUMOR], [ERRADO], [CERTO]) do streaming do tutor (tela do foguinho).
  * Mantém tags fechadas ou divididas entre chunks fora da fala e ignora valores "none".
  */
 class TutorReplyStreamExtractor(
-    private val minFirstSentenceChars: Int = 10,
+    private val minFirstSentenceChars: Int = 7,
     private val minSentenceChars: Int = 16,
     private val onMetadata: (moodTag: String?, wrongPhrase: String, suggestedPhrase: String) -> Unit = { _, _, _ -> },
     private val onSentence: (section: TutorSpeechSection, sentence: String) -> Unit,
 ) {
-    private enum class SectionTag { NONE, HUMOR, ERRADO, CERTO, ROAST, CORRECAO, DESAFIO }
+    private enum class SectionTag { NONE, HUMOR, ERRADO, CERTO, ROAST, CORRECAO, DESAFIO, VOICE_A, VOICE_B }
 
     private val raw = StringBuilder()
     private var cursor = 0
     private var currentTag = SectionTag.NONE
     private var decidedPlainText = false
+    private var sawAnyTag = false
     private var metadataEmitted = false
     private var emittedAnySentence = false
 
@@ -292,6 +335,9 @@ class TutorReplyStreamExtractor(
     private var moodTag: String? = null
     private var wrongPhrase: String = ""
     private var suggestedPhrase: String = ""
+    private var emittedMoodTag: String? = null
+    private var emittedWrongPhrase: String = ""
+    private var emittedSuggestedPhrase: String = ""
 
     private val spokenHoldBuf = StringBuilder()
     private var spokenConfirmedNotNone = false
@@ -306,9 +352,8 @@ class TutorReplyStreamExtractor(
     fun finish(): String {
         process(isFinal = true)
         flushCurrentSection(isFinalStream = true)
-        if (!metadataEmitted) {
-            metadataEmitted = true
-            onMetadata(moodTag, wrongPhrase, suggestedPhrase)
+        if (!metadataEmitted || hasMetadataChanged()) {
+            emitMetadataNow()
         }
         return raw.toString()
     }
@@ -317,7 +362,7 @@ class TutorReplyStreamExtractor(
 
     private fun process(isFinal: Boolean) {
         while (cursor < raw.length) {
-            if (currentTag == SectionTag.NONE && !decidedPlainText) {
+            if (currentTag == SectionTag.NONE && !decidedPlainText && !sawAnyTag) {
                 while (cursor < raw.length && raw[cursor].isWhitespace()) cursor++
                 if (cursor >= raw.length) return
                 if (raw[cursor] != '[') {
@@ -348,10 +393,10 @@ class TutorReplyStreamExtractor(
                     val inside = raw.substring(bracketIdx + 1, closeIdx)
                     val matched = matchTag(inside)
                     if (matched != null) {
+                        sawAnyTag = true
                         flushCurrentSection(isFinalStream = false)
-                        if (matched.isSpoken() && !metadataEmitted) {
-                            metadataEmitted = true
-                            onMetadata(moodTag, wrongPhrase, suggestedPhrase)
+                        if (matched.isSpoken() && (!metadataEmitted && hasAnyMetadata())) {
+                            emitMetadataNow()
                         }
                         cursor = closeIdx + 1
                         // Consome ':' e espaços logo após a tag
@@ -401,8 +446,14 @@ class TutorReplyStreamExtractor(
         if (chunk.isEmpty()) return
         when (currentTag) {
             SectionTag.NONE -> Unit
-            SectionTag.HUMOR, SectionTag.ERRADO, SectionTag.CERTO -> metaBuf.append(chunk)
-            SectionTag.ROAST, SectionTag.CORRECAO, SectionTag.DESAFIO -> {
+            SectionTag.HUMOR, SectionTag.ERRADO, SectionTag.CERTO -> {
+                metaBuf.append(chunk)
+                if ('\n' in chunk) {
+                    flushCurrentSection(isFinalStream = false)
+                    currentTag = SectionTag.NONE
+                }
+            }
+            SectionTag.ROAST, SectionTag.CORRECAO, SectionTag.DESAFIO, SectionTag.VOICE_A, SectionTag.VOICE_B -> {
                 if (!spokenConfirmedNotNone) {
                     spokenHoldBuf.append(chunk)
                     val trimmed = spokenHoldBuf.toString().trim()
@@ -424,24 +475,43 @@ class TutorReplyStreamExtractor(
         }
     }
 
+    private fun hasAnyMetadata(): Boolean =
+        moodTag != null || wrongPhrase.isNotEmpty() || suggestedPhrase.isNotEmpty()
+
+    private fun hasMetadataChanged(): Boolean =
+        moodTag != emittedMoodTag ||
+            wrongPhrase != emittedWrongPhrase ||
+            suggestedPhrase != emittedSuggestedPhrase
+
+    private fun emitMetadataNow() {
+        emittedMoodTag = moodTag
+        emittedWrongPhrase = wrongPhrase
+        emittedSuggestedPhrase = suggestedPhrase
+        metadataEmitted = true
+        onMetadata(moodTag, wrongPhrase, suggestedPhrase)
+    }
+
     private fun flushCurrentSection(isFinalStream: Boolean) {
         when (currentTag) {
             SectionTag.HUMOR -> {
                 val value = metaBuf.toString().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
                 if (value.isNotEmpty()) moodTag = value
                 metaBuf.clear()
+                if (hasMetadataChanged()) emitMetadataNow()
             }
             SectionTag.ERRADO -> {
                 val value = metaBuf.toString().trim().trim('"', '\'', '“', '”')
                 if (value.isNotEmpty() && !isSkipToken(value)) wrongPhrase = value
                 metaBuf.clear()
+                if (hasMetadataChanged()) emitMetadataNow()
             }
             SectionTag.CERTO -> {
                 val value = metaBuf.toString().trim().trim('"', '\'', '“', '”')
                 if (value.isNotEmpty() && !isSkipToken(value)) suggestedPhrase = value
                 metaBuf.clear()
+                if (hasMetadataChanged()) emitMetadataNow()
             }
-            SectionTag.ROAST, SectionTag.CORRECAO, SectionTag.DESAFIO -> {
+            SectionTag.ROAST, SectionTag.CORRECAO, SectionTag.DESAFIO, SectionTag.VOICE_A, SectionTag.VOICE_B -> {
                 if (!spokenConfirmedNotNone && spokenHoldBuf.isNotEmpty()) {
                     val trimmed = spokenHoldBuf.toString().trim()
                     if (trimmed.isNotEmpty() && !isSkipToken(trimmed)) {
@@ -461,12 +531,18 @@ class TutorReplyStreamExtractor(
     }
 
     private fun SectionTag.isSpoken(): Boolean =
-        this == SectionTag.ROAST || this == SectionTag.CORRECAO || this == SectionTag.DESAFIO
+        this == SectionTag.ROAST ||
+            this == SectionTag.CORRECAO ||
+            this == SectionTag.DESAFIO ||
+            this == SectionTag.VOICE_A ||
+            this == SectionTag.VOICE_B
 
     private fun SectionTag.toSpeechSection(): TutorSpeechSection? = when (this) {
         SectionTag.ROAST -> TutorSpeechSection.ROAST
         SectionTag.CORRECAO -> TutorSpeechSection.CORRECAO
         SectionTag.DESAFIO -> TutorSpeechSection.DESAFIO
+        SectionTag.VOICE_A -> TutorSpeechSection.VOICE_A
+        SectionTag.VOICE_B -> TutorSpeechSection.VOICE_B
         else -> null
     }
 
@@ -479,6 +555,8 @@ class TutorReplyStreamExtractor(
             "ROAST" -> SectionTag.ROAST
             "CORREÇÃO", "CORRECAO", "CORRECTION" -> SectionTag.CORRECAO
             "DESAFIO", "CHALLENGE" -> SectionTag.DESAFIO
+            "VOZ_A", "VOZA", "VOZ A", "VOICE_A", "VOICEA", "VOICE A" -> SectionTag.VOICE_A
+            "VOZ_B", "VOZB", "VOZ B", "VOICE_B", "VOICEB", "VOICE B" -> SectionTag.VOICE_B
             else -> null
         }
     }

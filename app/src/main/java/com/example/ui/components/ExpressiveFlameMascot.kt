@@ -48,6 +48,11 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+enum class FlameCharacterVariant {
+    PRIMARY,
+    PARTNER,
+}
+
 data class FlamePalette(
     val outer: Color,
     val mid: Color,
@@ -57,7 +62,12 @@ data class FlamePalette(
     val bgTint: Color,
 )
 
-fun flamePaletteForMood(mood: FlameMood): FlamePalette = when (mood) {
+fun flamePaletteForMood(
+    mood: FlameMood,
+    variant: FlameCharacterVariant = FlameCharacterVariant.PRIMARY,
+): FlamePalette = if (variant == FlameCharacterVariant.PARTNER) {
+    partnerFlamePaletteForMood(mood)
+} else when (mood) {
     FlameMood.HAPPY -> FlamePalette(
         outer = Color(0xFF15803D),
         mid = Color(0xFF4ADE80),
@@ -116,6 +126,65 @@ fun flamePaletteForMood(mood: FlameMood): FlamePalette = when (mood) {
     )
 }
 
+fun partnerFlamePaletteForMood(mood: FlameMood): FlamePalette = when (mood) {
+    FlameMood.HAPPY -> FlamePalette(
+        outer = Color(0xFF115E59),
+        mid = Color(0xFF2DD4BF),
+        core = Color(0xFFCCFBF1),
+        glow = Color(0xFF14B8A6),
+        spark = Color(0xFFE879F9),
+        bgTint = Color(0xFF0A2426),
+    )
+    FlameMood.ANGRY -> FlamePalette(
+        outer = Color(0xFF581C87),
+        mid = Color(0xFFD946EF),
+        core = Color(0xFFFFE8FA),
+        glow = Color(0xFFC026D3),
+        spark = Color(0xFFFDE047),
+        bgTint = Color(0xFF240B2D),
+    )
+    FlameMood.SAD -> FlamePalette(
+        outer = Color(0xFF1E1B4B),
+        mid = Color(0xFF6366F1),
+        core = Color(0xFFE0E7FF),
+        glow = Color(0xFF4F46E5),
+        spark = Color(0xFFA5B4FC),
+        bgTint = Color(0xFF100E2A),
+    )
+    FlameMood.DISGUST -> FlamePalette(
+        outer = Color(0xFF4A044E),
+        mid = Color(0xFFA855F7),
+        core = Color(0xFFFAF5FF),
+        glow = Color(0xFF9333EA),
+        spark = Color(0xFFBEF264),
+        bgTint = Color(0xFF1E0A24),
+    )
+    FlameMood.CURIOUS -> FlamePalette(
+        outer = Color(0xFF312E81),
+        mid = Color(0xFF818CF8),
+        core = Color(0xFFEEF2FF),
+        glow = Color(0xFF6366F1),
+        spark = Color(0xFFC4B5FD),
+        bgTint = Color(0xFF141330),
+    )
+    FlameMood.CUTE -> FlamePalette(
+        outer = Color(0xFF701A75),
+        mid = Color(0xFFE879F9),
+        core = Color(0xFFFDF4FF),
+        glow = Color(0xFFD946EF),
+        spark = Color(0xFFF5D0FE),
+        bgTint = Color(0xFF280D2B),
+    )
+    FlameMood.NEUTRAL -> FlamePalette(
+        outer = Color(0xFF3B0764),
+        mid = Color(0xFF9333EA),
+        core = Color(0xFFF3E8FF),
+        glow = Color(0xFFA855F7),
+        spark = Color(0xFFF0ABFC),
+        bgTint = Color(0xFF1B0A2B),
+    )
+}
+
 private data class SparkSeed(
     val angleRad: Float,
     val speed: Float,
@@ -159,6 +228,7 @@ fun ExpressiveFlameMascot(
     woodHoverActive: Boolean = false,
     dragTargetOffset: Offset? = null,
     size: Dp = 300.dp,
+    variant: FlameCharacterVariant = FlameCharacterVariant.PRIMARY,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -168,7 +238,7 @@ fun ExpressiveFlameMascot(
         woodHoverActive -> FlameMood.HAPPY
         else -> mood
     }
-    val targetPalette = remember(effectiveMood) { flamePaletteForMood(effectiveMood) }
+    val targetPalette = remember(effectiveMood, variant) { flamePaletteForMood(effectiveMood, variant) }
     val outerColor by animateColorAsState(targetPalette.outer, tween(420), label = "flame_outer")
     val midColor by animateColorAsState(targetPalette.mid, tween(420), label = "flame_mid")
     val coreColor by animateColorAsState(targetPalette.core, tween(420), label = "flame_core")
@@ -575,6 +645,7 @@ fun ExpressiveFlameMascot(
                 waterThreatMode = waterThreatMode,
                 woodHoverActive = woodHoverActive,
                 emberPhase = emberPhase,
+                variant = variant,
             )
         }
     }
@@ -668,8 +739,9 @@ private fun DrawScope.drawFlameFace(
     waterThreatMode: WaterThreatMode = WaterThreatMode.NONE,
     woodHoverActive: Boolean = false,
     emberPhase: Float = 0f,
+    variant: FlameCharacterVariant = FlameCharacterVariant.PRIMARY,
 ) {
-    val ink = Color(0xFF1A1210)
+    val ink = if (variant == FlameCharacterVariant.PARTNER) Color(0xFF14091E) else Color(0xFF1A1210)
     val eyeOffsetX = faceW * 0.29f
     val eyeY = faceCy - faceW * 0.11f
     val eyeW = faceW * when {
@@ -688,7 +760,7 @@ private fun DrawScope.drawFlameFace(
         else -> faceW * 0.245f
     }
     val lookX = when {
-        dragTargetOffset != null -> (dragTargetOffset.x.coerceIn(-1f, 1f)) * faceW * 0.12f
+        dragTargetOffset != null -> (dragTargetOffset.x.coerceIn(-1f, 1f)) * faceW * 0.16f
         mood == FlameMood.CURIOUS -> faceW * 0.06f + thinkLookX * faceW * 0.5f
         else -> thinkLookX * faceW
     }
@@ -771,40 +843,90 @@ private fun DrawScope.drawFlameFace(
         else -> {
             for (side in 0..1) {
                 val ex = if (side == 0) cx - eyeOffsetX else cx + eyeOffsetX
-                drawRoundRect(
-                    color = ink,
-                    topLeft = Offset(ex - eyeW / 2f + lookX, eyeY - eyeH / 2f + lookY),
-                    size = Size(eyeW, eyeH),
-                    cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f),
-                )
-                if (!blink) {
-                    val isSparkly = mood == FlameMood.CUTE || woodHoverActive
-                    drawCircle(
-                        color = Color.White,
-                        radius = eyeW * when {
-                            isSparkly -> 0.30f
-                            mood == FlameMood.ANGRY && flameEnergy > 1.05f -> 0.25f
-                            else -> 0.21f
-                        },
-                        center = Offset(ex - eyeW * 0.14f + lookX, eyeY - eyeH * 0.18f + lookY),
+                if (variant == FlameCharacterVariant.PARTNER) {
+                    // Distinct sharp slanted almond/cat-slit eyes for the second flame (Voz B)
+                    val dir = if (side == 0) -1f else 1f
+                    val pEyeH = if (blink) faceW * 0.035f else eyeH * 0.72f
+                    val pEyeW = eyeW * 1.16f
+                    val centerX = ex + lookX
+                    val centerY = eyeY + lookY
+                    val innerX = centerX - dir * pEyeW * 0.48f
+                    val outerX = centerX + dir * pEyeW * 0.56f
+                    val outerLift = if (blink) 0f else -pEyeH * 0.28f
+                    val innerDrop = if (blink) 0f else pEyeH * 0.14f
+                    val almond = scratch.eye.apply {
+                        reset()
+                        moveTo(innerX, centerY + innerDrop)
+                        quadraticTo(
+                            centerX,
+                            centerY - pEyeH * 0.68f,
+                            outerX,
+                            centerY + outerLift,
+                        )
+                        quadraticTo(
+                            centerX + dir * pEyeW * 0.06f,
+                            centerY + pEyeH * 0.58f,
+                            innerX,
+                            centerY + innerDrop,
+                        )
+                        close()
+                    }
+                    drawPath(almond, color = ink)
+                    if (!blink) {
+                        // Crisp diamond glowing highlight + vertical slit accent
+                        val glintR = eyeW * 0.16f
+                        val gx = centerX - dir * eyeW * 0.06f
+                        val gy = centerY - pEyeH * 0.08f
+                        val diamond = Path().apply {
+                            moveTo(gx, gy - glintR * 1.25f)
+                            lineTo(gx + glintR * 0.78f, gy)
+                            lineTo(gx, gy + glintR * 1.25f)
+                            lineTo(gx - glintR * 0.78f, gy)
+                            close()
+                        }
+                        drawPath(diamond, color = Color(0xFFFAF5FF))
+                        drawCircle(
+                            color = glowColor.copy(alpha = 0.90f),
+                            radius = eyeW * 0.09f,
+                            center = Offset(centerX + dir * eyeW * 0.18f, centerY + pEyeH * 0.08f),
+                        )
+                    }
+                } else {
+                    drawRoundRect(
+                        color = ink,
+                        topLeft = Offset(ex - eyeW / 2f + lookX, eyeY - eyeH / 2f + lookY),
+                        size = Size(eyeW, eyeH),
+                        cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f),
                     )
-                    drawCircle(
-                        color = Color.White.copy(alpha = if (isSparkly) 0.92f else 0.72f),
-                        radius = eyeW * if (isSparkly) 0.15f else 0.10f,
-                        center = Offset(ex + eyeW * 0.18f + lookX, eyeY + eyeH * 0.18f + lookY),
-                    )
-                    if (isSparkly) {
-                        // Tiny third sparkle dot for irresistible puppy/cute eyes!
+                    if (!blink) {
+                        val isSparkly = mood == FlameMood.CUTE || woodHoverActive
                         drawCircle(
                             color = Color.White,
-                            radius = eyeW * 0.07f,
-                            center = Offset(ex + eyeW * 0.18f + lookX, eyeY - eyeH * 0.22f + lookY),
+                            radius = eyeW * when {
+                                isSparkly -> 0.30f
+                                mood == FlameMood.ANGRY && flameEnergy > 1.05f -> 0.25f
+                                else -> 0.21f
+                            },
+                            center = Offset(ex - eyeW * 0.14f + lookX, eyeY - eyeH * 0.18f + lookY),
                         )
+                        drawCircle(
+                            color = Color.White.copy(alpha = if (isSparkly) 0.92f else 0.72f),
+                            radius = eyeW * if (isSparkly) 0.15f else 0.10f,
+                            center = Offset(ex + eyeW * 0.18f + lookX, eyeY + eyeH * 0.18f + lookY),
+                        )
+                        if (isSparkly) {
+                            // Tiny third sparkle dot for irresistible puppy/cute eyes!
+                            drawCircle(
+                                color = Color.White,
+                                radius = eyeW * 0.07f,
+                                center = Offset(ex + eyeW * 0.18f + lookX, eyeY - eyeH * 0.22f + lookY),
+                            )
+                        }
                     }
                 }
             }
 
-            val browStroke = (faceW * 0.072f).coerceAtLeast(3.5f)
+            val browStroke = (faceW * if (variant == FlameCharacterVariant.PARTNER) 0.088f else 0.072f).coerceAtLeast(3.5f)
             when {
                 showAnxiousFuelLook || waterThreatMode == WaterThreatMode.SCARED -> {
                     // Worried, pleading eyebrows tilted upward in the center
