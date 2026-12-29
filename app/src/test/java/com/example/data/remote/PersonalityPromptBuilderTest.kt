@@ -155,6 +155,9 @@ class PersonalityPromptBuilderTest {
         assertTrue(com.example.data.seed.SuperHeavySwearBank.CHAMADA_DE_ACAO.isNotEmpty())
         assertTrue(com.example.data.seed.SuperHeavySwearBank.AMEACA_LEVE_CONSEQUENCIA.isNotEmpty())
         assertTrue(com.example.data.seed.SuperHeavySwearBank.ANALOGIA.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.FUGA_DE_ASSUNTO.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.SILENCIO.isNotEmpty())
+        assertTrue(com.example.data.seed.SuperHeavySwearBank.DESCULPA_RECUSA.isNotEmpty())
 
         assertTrue(
             com.example.data.seed.SuperHeavySwearBank.SURPRESA.any {
@@ -177,6 +180,15 @@ class PersonalityPromptBuilderTest {
                 it.contains("esporro de uma IA")
             },
         )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.FUGA_DE_ASSUNTO.contains("Tu ouviu o que eu pedi ou tá surdo?"),
+        )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.SILENCIO.contains("Vai ficar calado até quando, porra?"),
+        )
+        assertTrue(
+            com.example.data.seed.SuperHeavySwearBank.DESCULPA_RECUSA.contains("Tá cansado? Então dorme. Mas não enrola."),
+        )
 
         val superHeavy = PersonalityPromptBuilder.buildSwearModePrompt(
             level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,
@@ -190,6 +202,9 @@ class PersonalityPromptBuilderTest {
         assertTrue(superHeavy.contains("Chamada de ação:"))
         assertTrue(superHeavy.contains("Ameaça leve / consequência"))
         assertTrue(superHeavy.contains("Analogia"))
+        assertTrue(superHeavy.contains("Fuga de assunto"))
+        assertTrue(superHeavy.contains("Silêncio"))
+        assertTrue(superHeavy.contains("Desculpa / recusa"))
 
         val superHeavyFiltered = PersonalityPromptBuilder.buildSwearModePrompt(
             level = com.example.data.model.SwearModeLevel.SUPER_HEAVY,

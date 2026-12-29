@@ -505,6 +505,24 @@ fun VoiceHomeScreen(
                     textAlign = TextAlign.Center,
                 )
             }
+
+            if (preferences.showVoiceLatencyDebug) {
+                voiceState.lastVoiceMetrics?.let { metrics ->
+                    Text(
+                        text = metrics.toCompactBadge(),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = palette.spark.copy(alpha = 0.72f),
+                            fontFamily = MonoFontFamily,
+                        ),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.35f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("foguinho_latency_badge"),
+                    )
+                }
+            }
         }
 
         // Falling sky fuel items (paper, twig, log) when fuel is low — drag any item onto the flame!

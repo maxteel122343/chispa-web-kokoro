@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.TutorMemoryEntity
 import com.example.data.local.UserLanguageEntity
+import com.example.ui.components.KokoroVoicePickerSheet
 import com.example.data.model.AuthUiState
 import com.example.data.model.KokoroHelpers
 import com.example.data.model.KokoroVoice
@@ -151,8 +152,9 @@ fun SettingsScreen(
         ?: KokoroHelpers.recommendedKokoroVoice(activeLanguage.code)
         ?: ""
     val selectedVoiceLabel = remember(selectedVoiceId, kokoroVoices) {
-        kokoroVoices.firstOrNull { it.id == selectedVoiceId }?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
-            ?: selectedVoiceId.ifBlank { "Select a target pronunciation voice" }
+        kokoroVoices.firstOrNull { it.id.equals(selectedVoiceId, ignoreCase = true) }?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
+            ?: selectedVoiceId.takeIf { it.isNotBlank() }?.let { "${KokoroHelpers.kokoroVoiceFlag(it)} ${KokoroHelpers.kokoroLanguageName(it)} · $it" }
+            ?: "Selecione uma voz de pronúncia"
     }
     val resolvedTutorVoiceId = remember(
         preferences.tutorKokoroVoiceId,
@@ -174,14 +176,14 @@ fun SettingsScreen(
             resolvedTutorVoiceId.isNotBlank() -> {
                 val base = kokoroVoices.firstOrNull { it.id.equals(resolvedTutorVoiceId, ignoreCase = true) }
                     ?.let { KokoroHelpers.formatKokoroVoiceDisplay(it) }
-                    ?: resolvedTutorVoiceId
+                    ?: "${KokoroHelpers.kokoroVoiceFlag(resolvedTutorVoiceId)} ${KokoroHelpers.kokoroLanguageName(resolvedTutorVoiceId)} · $resolvedTutorVoiceId"
                 if (preferences.tutorKokoroVoiceId.isBlank() && resolvedTutorVoiceId.equals(KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID, ignoreCase = true)) {
                     "$base · padrão"
                 } else {
                     base
                 }
             }
-            else -> "Padrão (pm_santa · PT-BR, se disponível no catálogo)"
+            else -> "\uD83C\uDDE7\uD83C\uDDF7 Padrão (pm_santa · Português Brasil)"
         }
     }
 
@@ -550,22 +552,7 @@ fun SettingsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Text(selectedVoiceLabel, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                                        Icon(Icons.Default.ExpandMore, contentDescription = null)
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = showKokoroMenu,
-                                    onDismissRequest = { showKokoroMenu = false },
-                                    modifier = Modifier.background(ChispaSurface),
-                                ) {
-                                    kokoroVoices.forEach { voice ->
-                                        DropdownMenuItem(
-                                            text = { Text(KokoroHelpers.formatKokoroVoiceDisplay(voice)) },
-                                            onClick = {
-                                                onSetKokoroVoiceId(activeLanguage.code, voice.id)
-                                                showKokoroMenu = false
-                                            },
-                                        )
+                                        Icon(Icons.Default.ExpandMore, contentDescription = "Abrir seletor de voz por idioma")
                                     }
                                 }
                             }
@@ -602,34 +589,43 @@ fun SettingsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(selectedTutorVoiceLabel, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                                    Icon(Icons.Default.ExpandMore, contentDescription = null)
-                                }
-                            }
-                            DropdownMenu(
-                                expanded = showTutorKokoroMenu,
-                                onDismissRequest = { showTutorKokoroMenu = false },
-                                modifier = Modifier.background(ChispaSurface),
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Padrão (pm_santa · PT-BR, se disponível)") },
-                                    onClick = {
-                                        onSetTutorKokoroVoiceId("")
-                                        showTutorKokoroMenu = false
-                                    },
-                                )
-                                kokoroVoices.forEach { voice ->
-                                    DropdownMenuItem(
-                                        text = { Text(KokoroHelpers.formatKokoroVoiceDisplay(voice)) },
-                                        onClick = {
-                                            onSetTutorKokoroVoiceId(voice.id)
-                                            showTutorKokoroMenu = false
-                                        },
-                                    )
+                                    Icon(Icons.Default.ExpandMore, contentDescription = "Abrir seletor de voz do tutor por idioma")
                                 }
                             }
                         }
+                        if (showKokoroMenu) {
+                            KokoroVoicePickerSheet(
+                                title = "Voz de pronúncia (${activeLanguage.code})",
+                                subtitle = "Escolha primeiro o idioma e depois a voz",
+                                voices = kokoroVoices,
+                                selectedVoiceId = selectedVoiceId,
+                                preferredLanguageCode = activeLanguage.code,
+                                isLoading = isLoadingKokoroVoices,
+                                errorMessage = kokoroVoicesError,
+                                onSelectVoice = { voice -> onSetKokoroVoiceId(activeLanguage.code, voice.id) },
+                                onRefresh = onLoadKokoroVoices,
+                                onDismiss = { showKokoroMenu = false },
+                            )
+                        }
+                        if (showTutorKokoroMenu) {
+                            KokoroVoicePickerSheet(
+                                title = "Voz do tutor (explicações)",
+                                subtitle = "Escolha primeiro o idioma e depois a voz desejada",
+                                voices = kokoroVoices,
+                                selectedVoiceId = resolvedTutorVoiceId,
+                                preferredLanguageCode = preferences.effectiveExplanationLanguageCode(),
+                                isLoading = isLoadingKokoroVoices,
+                                errorMessage = kokoroVoicesError,
+                                allowDefaultOption = true,
+                                isUsingDefault = preferences.tutorKokoroVoiceId.isBlank(),
+                                onSelectDefault = { onSetTutorKokoroVoiceId("") },
+                                onSelectVoice = { voice -> onSetTutorKokoroVoiceId(voice.id) },
+                                onRefresh = onLoadKokoroVoices,
+                                onDismiss = { showTutorKokoroMenu = false },
+                            )
+                        }
                         Text(
-                            text = "A voz do tutor não altera a pronúncia-alvo dos flashcards, frases ou jogos.",
+                            text = "As vozes agora são separadas por idioma com bandeira. A voz do tutor não altera a pronúncia-alvo dos flashcards, frases ou jogos.",
                             style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
                         )
                         if (kokoroVoicesError != null) {

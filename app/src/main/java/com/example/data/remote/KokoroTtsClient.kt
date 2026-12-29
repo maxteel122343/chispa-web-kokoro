@@ -221,8 +221,14 @@ class KokoroTtsClient(
      * que o streaming da IA fecha cada sentença, pré-carregando a próxima frase em
      * paralelo enquanto a atual toca. Sempre aguarda a síntese Kokoro completa.
      */
+    internal data class ProgressiveSegment(
+        val text: String,
+        val voiceId: String? = null,
+        val languageCode: String? = null,
+    )
+
     class ProgressiveSpeechSession internal constructor(
-        private val channel: Channel<String>,
+        private val channel: Channel<ProgressiveSegment>,
         private val onCancel: () -> Unit,
     ) {
         @Volatile
@@ -232,10 +238,14 @@ class KokoroTtsClient(
         fun enqueuedCount(): Int = _enqueuedCount.get()
 
         fun enqueueSegment(rawText: String) {
+            enqueueSegment(rawText = rawText, voiceId = null, languageCode = null)
+        }
+
+        fun enqueueSegment(rawText: String, voiceId: String?, languageCode: String?) {
             if (closed) return
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) return
-            if (channel.trySend(trimmed).isSuccess) {
+            if (channel.trySend(ProgressiveSegment(trimmed, voiceId?.trim()?.takeIf { it.isNotEmpty() }, languageCode?.trim()?.takeIf { it.isNotEmpty() })).isSuccess) {
                 _enqueuedCount.incrementAndGet()
             }
         }
@@ -267,7 +277,7 @@ class KokoroTtsClient(
     ): ProgressiveSpeechSession {
         stopAll()
         val myToken = requestToken.get()
-        val channel = Channel<String>(capacity = Channel.UNLIMITED)
+        val channel = Channel<ProgressiveSegment>(capacity = Channel.UNLIMITED)
         val session = ProgressiveSpeechSession(
             channel = channel,
             onCancel = {
@@ -279,40 +289,36 @@ class KokoroTtsClient(
 
         if (voiceMode == TtsVoiceMode.SYSTEM) {
             activeJob = scope.launch(Dispatchers.IO) {
-                val collected = mutableListOf<String>()
+                val collectedTexts = mutableListOf<String>()
+                val collectedLangs = mutableListOf<String>()
                 for (seg in channel) {
                     if (myToken != requestToken.get()) return@launch
-                    val cleaned = sanitizeForSpeech(seg)
-                    if (cleaned.isNotEmpty()) collected.add(cleaned)
+                    val cleaned = sanitizeForSpeech(seg.text)
+                    if (cleaned.isNotEmpty()) {
+                        collectedTexts.add(cleaned)
+                        collectedLangs.add(seg.languageCode ?: languageCode)
+                    }
                 }
                 if (myToken != requestToken.get()) return@launch
-                if (collected.isEmpty()) {
+                if (collectedTexts.isEmpty()) {
                     mainHandler.post { if (myToken == requestToken.get()) onFinished(0) }
                     return@launch
                 }
                 speakSegmentsWithSystemTts(
-                    segments = collected,
-                    segmentLanguages = collected.map { languageCode },
+                    segments = collectedTexts,
+                    segmentLanguages = collectedLangs,
                     myToken = myToken,
                     loopSingleSegment = false,
                     onStarted = onStarted,
                     onSegmentStarted = onSegmentStarted,
-                    onFinished = { onFinished(collected.size) },
+                    onFinished = { onFinished(collectedTexts.size) },
                     onError = onError,
                 )
             }
             return session
         }
 
-        val resolvedVoice = kokoroVoiceId?.trim().orEmpty()
-        if (resolvedVoice.isEmpty()) {
-            channel.close()
-            mainHandler.post {
-                onError("Nenhuma voz Kokoro configurada para este idioma.")
-            }
-            return session
-        }
-
+        val defaultVoice = kokoroVoiceId?.trim().orEmpty()
         activeJob = scope.launch(Dispatchers.IO) {
             val prefetched = Channel<Deferred<Result<ByteArray>>>(capacity = 2)
             var currentDeferred: Deferred<Result<ByteArray>>? = null
@@ -320,10 +326,15 @@ class KokoroTtsClient(
             var startedNotified = false
             val prefetchJob = launch {
                 try {
-                    for (rawSeg in channel) {
+                    for (seg in channel) {
                         if (myToken != requestToken.get()) break
-                        val cleaned = sanitizeForSpeech(rawSeg)
+                        val cleaned = sanitizeForSpeech(seg.text)
                         if (cleaned.isEmpty()) continue
+                        val resolvedVoice = seg.voiceId ?: defaultVoice
+                        if (resolvedVoice.isEmpty()) {
+                            prefetched.send(async { Result.failure(IllegalStateException("Nenhuma voz Kokoro configurada para este idioma.")) })
+                            break
+                        }
                         val deferred = async {
                             try {
                                 Result.success(fetchKokoroAudioBytes(cleaned, resolvedVoice))

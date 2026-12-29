@@ -86,4 +86,68 @@ class VoiceLatencyModelsTest {
         ).toCompactBadge()
         assertEquals("IA · STT 1.2s · TTFT 450ms · TTS 600ms · Tot 2.3s · 3fr · R!", multi)
     }
+
+    @Test
+    fun tutorReplyStreamExtractorStreamsTaggedSectionsAndSkipsMetadataAndNone() {
+        var mood: String? = null
+        var wrong = ""
+        var suggested = ""
+        val emitted = mutableListOf<Pair<TutorSpeechSection, String>>()
+
+        val extractor = TutorReplyStreamExtractor(
+            minFirstSentenceChars = 8,
+            minSentenceChars = 12,
+            onMetadata = { m, w, s ->
+                mood = m
+                wrong = w
+                suggested = s
+            },
+            onSentence = { section, sentence ->
+                emitted.add(section to sentence)
+            },
+        )
+
+        extractor.feed("[HUMOR] angry\n[ERR")
+        extractor.feed("ADO] \"I go yesterday\"\n[CERTO] \"I went yesterday\"\n[ROA")
+        extractor.feed("ST] Porra! De novo esse erro? ")
+        assertEquals("angry", mood)
+        assertEquals("I go yesterday", wrong)
+        assertEquals("I went yesterday", suggested)
+        assertTrue(emitted.any { it.first == TutorSpeechSection.ROAST })
+
+        extractor.feed("\n[CORREÇÃO] none\n[DESAFIO] Repete \"I went yesterday\" agora.")
+        extractor.finish()
+
+        assertTrue(extractor.hasEmittedSentence())
+        assertEquals(
+            listOf(
+                TutorSpeechSection.ROAST to "Porra! De novo esse erro?",
+                TutorSpeechSection.DESAFIO to "Repete \"I went yesterday\" agora.",
+            ),
+            emitted,
+        )
+    }
+
+    @Test
+    fun tutorReplyStreamExtractorHandlesPlainUntaggedText() {
+        val emitted = mutableListOf<Pair<TutorSpeechSection, String>>()
+        val extractor = TutorReplyStreamExtractor(
+            minFirstSentenceChars = 8,
+            minSentenceChars = 12,
+            onSentence = { section, sentence -> emitted.add(section to sentence) },
+        )
+
+        extractor.feed("Bom ponto! ")
+        extractor.feed("Agora tente dizer isso em inglês.")
+        extractor.finish()
+
+        assertEquals(
+            listOf(
+                TutorSpeechSection.CORRECAO to "Bom ponto!",
+                TutorSpeechSection.CORRECAO to "Agora tente dizer isso em inglês.",
+            ),
+            emitted,
+        )
+    }
 }
+

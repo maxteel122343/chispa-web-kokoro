@@ -14,7 +14,9 @@ import com.example.data.model.SentenceStreamSplitter
 import com.example.data.model.StudySituation
 import com.example.data.model.SwearModeLevel
 import com.example.data.model.TutorReply
+import com.example.data.model.TutorReplyStreamExtractor
 import com.example.data.model.TutorSituationType
+import com.example.data.model.TutorSpeechSection
 import com.example.data.reader.ReaderTranslationValidator
 import com.example.data.reader.ReaderWordEngine
 import com.example.data.reader.TranslationCompletion
@@ -166,34 +168,9 @@ class ChispaApiClient(
 
     suspend fun requestTutorReply(payload: TutorRequestPayload): TutorReply =
         withContext(Dispatchers.IO) {
-            val temperature = when (payload.roastIntensity) {
-                RoastIntensity.PLAYFUL -> 0.72
-                RoastIntensity.SURGICAL -> 0.62
-                RoastIntensity.SPICY -> 0.80
-            }
-            val messages = buildList {
-                add(ChatHistoryTurn("system", buildSystemPrompt(payload)))
-                payload.recentHistory.takeLast(if (payload.conversationMode) 6 else 8).forEach {
-                    add(ChatHistoryTurn(it.role, it.content.take(300)))
-                }
-                add(
-                    ChatHistoryTurn(
-                        role = "user",
-                        content = if (payload.isNudge) {
-                            if (payload.pendingRepeatPhrase.isNotBlank()) {
-                                "(The learner went silent instead of repeating \"${payload.pendingRepeatPhrase}\". Jump in playfully, tease the silence, and insist they say that exact phrase right now!)"
-                            } else {
-                                "(The learner paused in silence for several seconds. Jump in right now, tease the pause, and push them to speak!)"
-                            }
-                        } else {
-                            payload.userText.trim()
-                        },
-                    ),
-                )
-            }
             val raw = callQwen(
-                messages = messages,
-                temperature = temperature,
+                messages = buildTutorMessages(payload),
+                temperature = tutorTemperature(payload),
                 maxTokens = if (payload.conversationMode) 145 else 235,
             )
             if (raw.isNullOrBlank()) {
@@ -202,6 +179,87 @@ class ChispaApiClient(
                 parseTutorReply(raw, payload)
             }
         }
+
+    /**
+     * Streaming version of [requestTutorReply] for the Foguinho voice screen:
+     * emits metadata ([HUMOR]/[ERRADO]/[CERTO]) and spoken sentences from
+     * [ROAST]/[CORREÇÃO]/[DESAFIO] progressively as Qwen produces tokens.
+     * Returns the parsed [TutorReply] and whether at least one sentence streamed.
+     */
+    suspend fun requestTutorReplyStreaming(
+        payload: TutorRequestPayload,
+        onFirstToken: () -> Unit = {},
+        onMetadata: (mood: FlameMood?, wrongPhrase: String, suggestedPhrase: String) -> Unit = { _, _, _ -> },
+        onSentence: (section: TutorSpeechSection, sentence: String, suggestedPhrase: String, wrongPhrase: String) -> Unit = { _, _, _, _ -> },
+    ): Pair<TutorReply, Boolean> = withContext(Dispatchers.IO) {
+        var firstTokenSeen = false
+        var streamedAny = false
+        var latestWrong = ""
+        var latestSuggested = ""
+        val extractor = TutorReplyStreamExtractor(
+            minFirstSentenceChars = 10,
+            minSentenceChars = 16,
+            onMetadata = { moodTag, wrong, suggested ->
+                latestWrong = wrong
+                latestSuggested = suggested
+                onMetadata(FlameMood.fromTag(moodTag), wrong, suggested)
+            },
+            onSentence = { section, sentence ->
+                val cleaned = stripMarkdownForSpeech(sentence).trim()
+                if (cleaned.isNotEmpty()) {
+                    streamedAny = true
+                    onSentence(section, cleaned, latestSuggested, latestWrong)
+                }
+            },
+        )
+        val raw = callQwenStreaming(
+            messages = buildTutorMessages(payload),
+            temperature = tutorTemperature(payload),
+            maxTokens = if (payload.conversationMode) 145 else 235,
+            onDelta = { delta ->
+                if (!firstTokenSeen) {
+                    firstTokenSeen = true
+                    onFirstToken()
+                }
+                extractor.feed(delta)
+            },
+        )
+        extractor.finish()
+
+        val reply = if (raw.isNullOrBlank()) {
+            buildLocalFallbackReply(payload)
+        } else {
+            parseTutorReply(raw, payload)
+        }
+        reply to streamedAny
+    }
+
+    private fun tutorTemperature(payload: TutorRequestPayload): Double = when (payload.roastIntensity) {
+        RoastIntensity.PLAYFUL -> 0.72
+        RoastIntensity.SURGICAL -> 0.62
+        RoastIntensity.SPICY -> 0.80
+    }
+
+    private fun buildTutorMessages(payload: TutorRequestPayload): List<ChatHistoryTurn> = buildList {
+        add(ChatHistoryTurn("system", buildSystemPrompt(payload)))
+        payload.recentHistory.takeLast(if (payload.conversationMode) 6 else 8).forEach {
+            add(ChatHistoryTurn(it.role, it.content.take(300)))
+        }
+        add(
+            ChatHistoryTurn(
+                role = "user",
+                content = if (payload.isNudge) {
+                    if (payload.pendingRepeatPhrase.isNotBlank()) {
+                        "(The learner went silent instead of repeating \"${payload.pendingRepeatPhrase}\". Jump in playfully, tease the silence, and insist they say that exact phrase right now!)"
+                    } else {
+                        "(The learner paused in silence for several seconds. Jump in right now, tease the pause, and push them to speak!)"
+                    }
+                } else {
+                    payload.userText.trim()
+                },
+            ),
+        )
+    }
 
     data class PropReactionResult(
         val mood: FlameMood,

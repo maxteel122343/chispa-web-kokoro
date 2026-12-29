@@ -39,9 +39,12 @@ import com.example.data.model.StudySituation
 import com.example.data.model.TtsVoiceMode
 import com.example.data.model.TutorReply
 import com.example.data.model.TutorSituationType
+import com.example.data.model.TutorSpeechSection
 import com.example.data.model.UserPreferences
 import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
+import com.example.data.model.VoiceTurnMetrics
+import com.example.data.model.VoiceTurnRoute
 import com.example.data.model.WaterThreatMode
 import com.example.data.model.getNativeLanguageName
 import com.example.data.model.getTargetLanguage
@@ -201,6 +204,7 @@ class ChispaViewModel(
     @Volatile
     private var isAppForeground = true
     private var conversationSessionActive = false
+    private var reopenAfterTts = false
     private var nudgeCount = 0
     private var emptyListenRetries = 0
     private var nudgeJob: Job? = null
@@ -499,6 +503,17 @@ class ChispaViewModel(
         }
     }
 
+    private fun syncFoguinhoKeepAlive() {
+        val shouldWarm = isAppForeground &&
+            _currentRoute.value == AppRoute.SPEAK &&
+            preferences.value.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI
+        if (shouldWarm) {
+            ttsClient.startKeepAlive(viewModelScope)
+        } else {
+            ttsClient.stopKeepAlive()
+        }
+    }
+
     fun setAppForeground(inForeground: Boolean) {
         isAppForeground = inForeground
         if (!inForeground) {
@@ -507,6 +522,7 @@ class ChispaViewModel(
             endConversationLoop()
             readerController.pausePlayback()
         }
+        syncFoguinhoKeepAlive()
     }
 
     fun navigateTo(route: AppRoute) {
@@ -526,6 +542,7 @@ class ChispaViewModel(
             _previousRoute.value = _currentRoute.value
         }
         _currentRoute.value = route
+        syncFoguinhoKeepAlive()
     }
 
     fun navigateBack() {
@@ -540,6 +557,7 @@ class ChispaViewModel(
             readerController.pausePlayback()
         }
         _currentRoute.value = target
+        syncFoguinhoKeepAlive()
     }
 
 
@@ -757,6 +775,7 @@ class ChispaViewModel(
             if (mode == TtsVoiceMode.KOKORO_FASTAPI && _kokoroVoices.value.isEmpty()) {
                 loadKokoroVoices()
             }
+            syncFoguinhoKeepAlive()
         }
     }
 
@@ -878,6 +897,7 @@ class ChispaViewModel(
 
     fun endConversationLoop() {
         conversationSessionActive = false
+        reopenAfterTts = false
         nudgeCount = 0
         emptyListenRetries = 0
         clearVoiceTimers()
@@ -985,22 +1005,33 @@ class ChispaViewModel(
             )
         }
 
+        syncFoguinhoKeepAlive()
+        val profile = preferences.value.voiceSilenceProfile
+        val applyWarmup = reopenAfterTts
+        reopenAfterTts = false
         val started = speechEngine.startListening(
             bcp47 = sttBcp47,
             autoSubmitOnSilence = true,
-            silenceMs = 1050L,
+            silenceMs = profile.silenceMs,
+            patientUtteranceMode = profile.patientMode,
+            silenceProfile = profile,
             muteCueSounds = prefs.muteVoiceCueSounds,
+            warmupProtectionMs = if (applyWarmup) 300L else 0L,
+            enableLatencyDebugLog = prefs.showVoiceLatencyDebug,
             onPartial = { partial ->
                 clearVoiceTimers()
                 emptyListenRetries = 0
                 _voiceState.update { it.copy(partialTranscript = partial, errorMessage = null) }
             },
             onFinal = { finalText ->
+                val sttEndMs = System.currentTimeMillis()
+                val lastActivity = speechEngine.lastSpeechActivityTimestampMs()
+                val sttMs = if (lastActivity > 0L) (sttEndMs - lastActivity).coerceAtLeast(0L) else null
                 clearVoiceTimers()
                 emptyListenRetries = 0
                 if (finalText.isNotBlank()) {
                     nudgeCount = 0
-                    submitVoiceUtterance(finalText)
+                    submitVoiceUtterance(finalText, sttFinalizeMs = sttMs, turnStartMs = sttEndMs)
                 } else {
                     scheduleSilenceOrIdle()
                 }
@@ -1024,8 +1055,19 @@ class ChispaViewModel(
                 }
             },
             onEnd = { hadSpeech ->
-                if (!hadSpeech) {
-                    scheduleSilenceOrIdle()
+                if (_voiceState.value.phase == VoicePhase.LISTENING) {
+                    val buffered = _voiceState.value.partialTranscript.trim()
+                    if (hadSpeech && buffered.isNotBlank()) {
+                        val sttEndMs = System.currentTimeMillis()
+                        val lastActivity = speechEngine.lastSpeechActivityTimestampMs()
+                        val sttMs = if (lastActivity > 0L) (sttEndMs - lastActivity).coerceAtLeast(0L) else null
+                        clearVoiceTimers()
+                        emptyListenRetries = 0
+                        nudgeCount = 0
+                        submitVoiceUtterance(buffered, sttFinalizeMs = sttMs, turnStartMs = sttEndMs)
+                    } else if (!hadSpeech) {
+                        scheduleSilenceOrIdle()
+                    }
                 }
             },
         )
@@ -1090,17 +1132,24 @@ class ChispaViewModel(
     }
 
     fun finishVoiceListeningAndSubmit() {
+        val sttEndMs = System.currentTimeMillis()
+        val lastActivity = speechEngine.lastSpeechActivityTimestampMs()
+        val sttMs = if (lastActivity > 0L) (sttEndMs - lastActivity).coerceAtLeast(0L) else null
         clearVoiceTimers()
         val captured = speechEngine.finishListening()
         if (captured.isNotBlank()) {
             nudgeCount = 0
-            submitVoiceUtterance(captured)
+            submitVoiceUtterance(captured, sttFinalizeMs = sttMs, turnStartMs = sttEndMs)
         } else {
             _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
         }
     }
 
-    fun submitVoiceUtterance(rawText: String) {
+    fun submitVoiceUtterance(
+        rawText: String,
+        sttFinalizeMs: Long? = null,
+        turnStartMs: Long = System.currentTimeMillis(),
+    ) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         clearVoiceTimers()
@@ -1153,7 +1202,13 @@ class ChispaViewModel(
 
         startThinkingCountdown(thinkStartedMs, targetEtaMs)
 
+        val shouldStreamSpeak = (prefs.autoSpeakEnabled || liveMode) && isAppForeground && _currentRoute.value == AppRoute.SPEAK
+        val explanationLang = prefs.effectiveExplanationLanguageCode()
+        val targetVoice = resolvedKokoroVoiceFor(activeLang.code)
+        val tutorKokoroVoice = resolvedTutorExplanationVoice() ?: targetVoice
+
         pendingVoiceSubmitJob = viewModelScope.launch {
+            var activeSession: KokoroTtsClient.ProgressiveSpeechSession? = null
             try {
                 val recent = voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
                     .map { ChatHistoryTurn(it.role, it.content) }
@@ -1169,7 +1224,6 @@ class ChispaViewModel(
                     !matchedRepeat &&
                     (currentRepeatAttempts + 1) >= MAX_REPEAT_ATTEMPTS
 
-                val explanationLang = prefs.effectiveExplanationLanguageCode()
                 val spokenCode = if (_voiceState.value.micUsesNativeLanguage) {
                     normalizeBcp47ForSpeech(explanationLang)
                 } else {
@@ -1180,45 +1234,318 @@ class ChispaViewModel(
                 } else {
                     target.nameEn
                 }
-                val rawReply = apiClient.requestTutorReply(
-                    TutorRequestPayload(
-                        userText = text,
-                        targetLanguageCode = target.code,
-                        targetLanguageName = target.nameEn,
-                        nativeLanguageCode = prefs.nativeLanguage,
-                        nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
-                        explanationLanguageCode = explanationLang,
-                        explanationLanguageName = getNativeLanguageName(explanationLang),
-                        spokenInputLanguageCode = spokenCode,
-                        spokenInputLanguageName = spokenName,
-                        cefrLevel = activeLang.cefrLevel,
-                        roastIntensity = prefs.roastIntensity,
-                        heavySwearModeEnabled = prefs.heavySwearModeEnabled,
-                        heavySwearLevel = prefs.heavySwearLevel,
-                        conversationMode = liveMode,
-                        isNudge = false,
-                        recentHistory = recent,
-                        activeSituation = situation,
-                        grammarContext = grammarContext,
-                        memories = recentMemories,
-                        savedExpressions = savedExpressions,
-                        globalPersonality = prefs.globalPersonality,
-                        adminFilterConfig = prefs.adminFilterConfig,
-                        consecutiveMistakes = _voiceState.value.consecutiveMistakes,
-                        recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
-                        pendingRepeatPhrase = if (matchedRepeat || reachedLimit) "" else currentPendingRepeat,
-                        repeatAttemptCount = if (matchedRepeat || reachedLimit) 0 else currentRepeatAttempts,
-                        userMatchedRepeat = matchedRepeat,
-                        justCompletedRepeatPhrase = if (matchedRepeat) currentPendingRepeat else "",
-                        repeatLimitReached = reachedLimit,
-                        failedRepeatPhrase = if (reachedLimit) currentPendingRepeat else "",
-                        fuelLevel = _voiceState.value.fuelLevel,
-                        psychologicalIntensity = _voiceState.value.psychologicalIntensity,
-                        waterHits = _voiceState.value.waterHits,
-                        woodFeeds = _voiceState.value.woodFeeds,
-                        recentPropContext = _voiceState.value.recentPropContext,
-                    ),
+                val payload = TutorRequestPayload(
+                    userText = text,
+                    targetLanguageCode = target.code,
+                    targetLanguageName = target.nameEn,
+                    nativeLanguageCode = prefs.nativeLanguage,
+                    nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                    explanationLanguageCode = explanationLang,
+                    explanationLanguageName = getNativeLanguageName(explanationLang),
+                    spokenInputLanguageCode = spokenCode,
+                    spokenInputLanguageName = spokenName,
+                    cefrLevel = activeLang.cefrLevel,
+                    roastIntensity = prefs.roastIntensity,
+                    heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                    heavySwearLevel = prefs.heavySwearLevel,
+                    conversationMode = liveMode,
+                    isNudge = false,
+                    recentHistory = recent,
+                    activeSituation = situation,
+                    grammarContext = grammarContext,
+                    memories = recentMemories,
+                    savedExpressions = savedExpressions,
+                    globalPersonality = prefs.globalPersonality,
+                    adminFilterConfig = prefs.adminFilterConfig,
+                    consecutiveMistakes = _voiceState.value.consecutiveMistakes,
+                    recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
+                    pendingRepeatPhrase = if (matchedRepeat || reachedLimit) "" else currentPendingRepeat,
+                    repeatAttemptCount = if (matchedRepeat || reachedLimit) 0 else currentRepeatAttempts,
+                    userMatchedRepeat = matchedRepeat,
+                    justCompletedRepeatPhrase = if (matchedRepeat) currentPendingRepeat else "",
+                    repeatLimitReached = reachedLimit,
+                    failedRepeatPhrase = if (reachedLimit) currentPendingRepeat else "",
+                    fuelLevel = _voiceState.value.fuelLevel,
+                    psychologicalIntensity = _voiceState.value.psychologicalIntensity,
+                    waterHits = _voiceState.value.waterHits,
+                    woodFeeds = _voiceState.value.woodFeeds,
+                    recentPropContext = _voiceState.value.recentPropContext,
                 )
+
+                val rawReply: TutorReply
+                if (shouldStreamSpeak) {
+                    val enqueuedChunks = java.util.Collections.synchronizedList(mutableListOf<SpeechChunk>())
+                    val aiFirstTokenMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                    val firstSentenceEnqueuedMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                    val firstAudioStartedMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                    val firstCorrectionChunkIdxRef = java.util.concurrent.atomic.AtomicInteger(-1)
+                    val streamHasWrongRef = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val initialHasSuggestion = currentPendingRepeat.isNotEmpty() && !matchedRepeat && !reachedLimit
+                    val streamHasSuggestionRef = java.util.concurrent.atomic.AtomicBoolean(initialHasSuggestion)
+                    val finalHasSuggestionRef = java.util.concurrent.atomic.AtomicBoolean(initialHasSuggestion)
+
+                    speechEngine.releaseMediaMuteNow()
+                    fun schedulePostSpeechOrIdle() {
+                        if (liveMode &&
+                            conversationSessionActive &&
+                            isAppForeground &&
+                            _currentRoute.value == AppRoute.SPEAK &&
+                            preferences.value.conversationModeEnabled
+                        ) {
+                            restartListenJob?.cancel()
+                            restartListenJob = viewModelScope.launch {
+                                delay(280L)
+                                if (isAppForeground &&
+                                    _currentRoute.value == AppRoute.SPEAK &&
+                                    conversationSessionActive &&
+                                    preferences.value.conversationModeEnabled
+                                ) {
+                                    reopenAfterTts = true
+                                    startListeningInternal()
+                                }
+                            }
+                        } else {
+                            _voiceState.update {
+                                it.copy(
+                                    phase = VoicePhase.IDLE,
+                                    audioLevel = 0f,
+                                    thinkingCountdownSec = 0,
+                                    thinkingProgress = 0f,
+                                    correctionStage = if (finalHasSuggestionRef.get()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                                )
+                            }
+                        }
+                    }
+
+                    val session = ttsClient.openProgressiveSession(
+                        scope = viewModelScope,
+                        languageCode = explanationLang,
+                        voiceMode = prefs.ttsVoiceMode,
+                        kokoroVoiceId = tutorKokoroVoice,
+                        onStarted = {
+                            val now = System.currentTimeMillis()
+                            firstAudioStartedMsRef.compareAndSet(null, now)
+                            thinkingTimerJob?.cancel()
+                            _isSpeakingText.value = true
+                            val ttsMs = firstSentenceEnqueuedMsRef.get()?.let { (now - it).coerceAtLeast(0L) }
+                            val totalMs = (now - turnStartMs).coerceAtLeast(0L) + (sttFinalizeMs ?: 0L)
+                            val hasReactionFirst = firstCorrectionChunkIdxRef.get() > 0
+                            val hasWrongNow = streamHasWrongRef.get()
+                            val hasSuggestionNow = streamHasSuggestionRef.get()
+                            _voiceState.update {
+                                it.copy(
+                                    phase = VoicePhase.SPEAKING,
+                                    audioLevel = 0.45f,
+                                    thinkingCountdownSec = 0,
+                                    thinkingProgress = 0f,
+                                    correctionStage = when {
+                                        hasWrongNow && hasSuggestionNow -> CorrectionStage.SHOW_WRONG
+                                        hasSuggestionNow && !hasReactionFirst -> CorrectionStage.SHOW_CORRECT
+                                        else -> CorrectionStage.HIDDEN
+                                    },
+                                    lastVoiceMetrics = VoiceTurnMetrics(
+                                        route = VoiceTurnRoute.AI_STREAM,
+                                        sttFinalizeMs = sttFinalizeMs,
+                                        aiFirstTokenMs = aiFirstTokenMsRef.get(),
+                                        kokoroFirstAudioMs = ttsMs,
+                                        totalLatencyMs = totalMs,
+                                        segmentCount = enqueuedChunks.size.coerceAtLeast(1),
+                                    ),
+                                )
+                            }
+                            if (liveMode && conversationSessionActive && isAppForeground && _currentRoute.value == AppRoute.SPEAK) {
+                                bargeInArmJob?.cancel()
+                                bargeInArmJob = viewModelScope.launch {
+                                    delay(650L)
+                                    if (isAppForeground &&
+                                        _currentRoute.value == AppRoute.SPEAK &&
+                                        conversationSessionActive &&
+                                        _voiceState.value.phase == VoicePhase.SPEAKING
+                                    ) {
+                                        speechEngine.startBargeInMonitor(
+                                            onBargeIn = { interruptAndListen() },
+                                            onLevel = { level ->
+                                                _voiceState.update { it.copy(audioLevel = maxOf(0.2f, level)) }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onSegmentStarted = { segmentIndex ->
+                            val corrIdx = firstCorrectionChunkIdxRef.get()
+                            if (corrIdx >= 0 && segmentIndex >= corrIdx && (streamHasSuggestionRef.get() || finalHasSuggestionRef.get())) {
+                                correctionSyncJob?.cancel()
+                                _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
+                            }
+                        },
+                        onFinished = { segCount ->
+                            bargeInArmJob?.cancel()
+                            correctionSyncJob?.cancel()
+                            thinkingTimerJob?.cancel()
+                            speechEngine.stopBargeInMonitor()
+                            _isSpeakingText.value = false
+                            _speakingKey.value = null
+                            val now = System.currentTimeMillis()
+                            val firstAudio = firstAudioStartedMsRef.get()
+                            val firstEnq = firstSentenceEnqueuedMsRef.get()
+                            val ttsMs = if (firstAudio != null && firstEnq != null) {
+                                (firstAudio - firstEnq).coerceAtLeast(0L)
+                            } else {
+                                null
+                            }
+                            val totalMs = ((firstAudio ?: now) - turnStartMs).coerceAtLeast(0L) + (sttFinalizeMs ?: 0L)
+                            _voiceState.update {
+                                it.copy(
+                                    lastVoiceMetrics = VoiceTurnMetrics(
+                                        route = VoiceTurnRoute.AI_STREAM,
+                                        sttFinalizeMs = sttFinalizeMs,
+                                        aiFirstTokenMs = aiFirstTokenMsRef.get(),
+                                        kokoroFirstAudioMs = ttsMs,
+                                        totalLatencyMs = totalMs,
+                                        segmentCount = segCount,
+                                    ),
+                                )
+                            }
+                            schedulePostSpeechOrIdle()
+                        },
+                        onError = { message ->
+                            bargeInArmJob?.cancel()
+                            correctionSyncJob?.cancel()
+                            thinkingTimerJob?.cancel()
+                            speechEngine.stopBargeInMonitor()
+                            _voiceState.update { it.copy(errorMessage = message) }
+                            showBanner(message)
+                            val fallbackChunks = synchronized(enqueuedChunks) { enqueuedChunks.toList() }
+                            if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && fallbackChunks.isNotEmpty()) {
+                                speechEngine.releaseMediaMuteNow()
+                                ttsClient.speakSegments(
+                                    scope = viewModelScope,
+                                    segments = fallbackChunks.map { it.text },
+                                    languageCode = explanationLang,
+                                    voiceMode = TtsVoiceMode.SYSTEM,
+                                    kokoroVoiceId = null,
+                                    segmentLanguageCodes = fallbackChunks.map { it.langCode },
+                                    onStarted = {
+                                        _isSpeakingText.value = true
+                                        _voiceState.update {
+                                            it.copy(
+                                                phase = VoicePhase.SPEAKING,
+                                                audioLevel = 0.4f,
+                                                thinkingCountdownSec = 0,
+                                                thinkingProgress = 0f,
+                                                correctionStage = if (finalHasSuggestionRef.get()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                                            )
+                                        }
+                                    },
+                                    onFinished = {
+                                        _isSpeakingText.value = false
+                                        _speakingKey.value = null
+                                        schedulePostSpeechOrIdle()
+                                    },
+                                    onError = {
+                                        _isSpeakingText.value = false
+                                        _speakingKey.value = null
+                                        _voiceState.update {
+                                            it.copy(
+                                                phase = VoicePhase.IDLE,
+                                                audioLevel = 0f,
+                                                thinkingCountdownSec = 0,
+                                                thinkingProgress = 0f,
+                                            )
+                                        }
+                                    },
+                                )
+                            } else {
+                                _isSpeakingText.value = false
+                                _speakingKey.value = null
+                                _voiceState.update {
+                                    it.copy(
+                                        phase = VoicePhase.IDLE,
+                                        audioLevel = 0f,
+                                        thinkingCountdownSec = 0,
+                                        thinkingProgress = 0f,
+                                    )
+                                }
+                            }
+                        },
+                    )
+                    activeSession = session
+
+                    val (streamReply, streamedAny) = apiClient.requestTutorReplyStreaming(
+                        payload = payload,
+                        onFirstToken = {
+                            aiFirstTokenMsRef.compareAndSet(null, (System.currentTimeMillis() - thinkStartedMs).coerceAtLeast(0L))
+                            _voiceState.update {
+                                if (it.phase == VoicePhase.THINKING) {
+                                    it.copy(thinkingStageLabel = "Preparando voz…", thinkingProgress = maxOf(it.thinkingProgress, 0.45f))
+                                } else it
+                            }
+                        },
+                        onMetadata = { mood, wrong, suggested ->
+                            if (wrong.isNotBlank()) streamHasWrongRef.set(true)
+                            if (suggested.isNotBlank()) streamHasSuggestionRef.set(true)
+                            if (mood != null) {
+                                _voiceState.update { prev ->
+                                    if (prev.phase == VoicePhase.THINKING) prev.copy(mood = mood) else prev
+                                }
+                            }
+                        },
+                        onSentence = { section, sentence, suggestedPhrase, wrongPhrase ->
+                            firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
+                            if (section != TutorSpeechSection.ROAST) {
+                                firstCorrectionChunkIdxRef.compareAndSet(-1, enqueuedChunks.size)
+                            }
+                            val chunks = splitTextByTargetLanguage(
+                                rawText = sentence,
+                                explanationLang = explanationLang,
+                                explanationVoice = tutorKokoroVoice,
+                                targetLang = activeLang.code,
+                                targetVoice = targetVoice,
+                                extraTargetPhrases = listOf(suggestedPhrase, wrongPhrase, currentPendingRepeat),
+                            )
+                            chunks.forEach { chunk ->
+                                enqueuedChunks.add(chunk)
+                                session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                            }
+                        },
+                    )
+                    rawReply = streamReply
+                    if (!streamedAny) {
+                        val (chunks, corrIdx) = buildSpeechChunks(
+                            reply = rawReply,
+                            explanationLang = explanationLang,
+                            targetLang = activeLang.code,
+                            tutorVoice = tutorKokoroVoice,
+                            targetVoice = targetVoice,
+                        )
+                        if (corrIdx > 0 && corrIdx < chunks.size) {
+                            firstCorrectionChunkIdxRef.set(corrIdx)
+                        }
+                        if (chunks.isNotEmpty()) {
+                            firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
+                        }
+                        chunks.forEach { chunk ->
+                            enqueuedChunks.add(chunk)
+                            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                        }
+                    }
+
+                    // Resolve final suggestion/wrong flags before closing session
+                    val resolvedSuggestion = when {
+                        currentPendingRepeat.isNotEmpty() && matchedRepeat -> false
+                        reachedLimit -> false
+                        currentPendingRepeat.isNotEmpty() -> true
+                        else -> rawReply.suggestedPhrase.isNotBlank()
+                    }
+                    streamHasWrongRef.set(rawReply.wrongPhrase.isNotBlank())
+                    streamHasSuggestionRef.set(resolvedSuggestion)
+                    finalHasSuggestionRef.set(resolvedSuggestion)
+                    session.markInputComplete()
+                } else {
+                    rawReply = apiClient.requestTutorReply(payload)
+                }
+
                 recordUsedPersonalityItems(rawReply.spokenText, prefs.globalPersonality, explanationLang, prefs.adminFilterConfig)
 
                 // Resolve persistent repeat state cleanly across turns (capped at MAX_REPEAT_ATTEMPTS)
@@ -1269,9 +1596,9 @@ class ChispaViewModel(
                 _voiceState.update { prev ->
                     applyMoodVitality(prev, reply.mood).copy(
                         lastReply = reply,
-                        audioLevel = 0f,
+                        audioLevel = if (prev.phase == VoicePhase.SPEAKING) prev.audioLevel else 0f,
                         thinkingStageLabel = "Preparando voz…",
-                        thinkingProgress = if (prefs.autoSpeakEnabled || liveMode) 0.86f else 1f,
+                        thinkingProgress = if (shouldStreamSpeak) maxOf(prev.thinkingProgress, 0.86f) else 1f,
                         pendingRepeatPhrase = nextPendingRepeat,
                         repeatAttempts = nextRepeatAttempts,
                         recentPropContext = "",
@@ -1299,9 +1626,7 @@ class ChispaViewModel(
                     }
                 }
 
-                if ((prefs.autoSpeakEnabled || liveMode) && isAppForeground && _currentRoute.value == AppRoute.SPEAK) {
-                    speakTutorReply(reply, activeLang.code, isLiveTurn = liveMode)
-                } else {
+                if (!shouldStreamSpeak) {
                     thinkingTimerJob?.cancel()
                     _voiceState.update {
                         it.copy(
@@ -1313,8 +1638,10 @@ class ChispaViewModel(
                     }
                 }
             } catch (e: CancellationException) {
+                activeSession?.cancel()
                 throw e
             } catch (e: Exception) {
+                activeSession?.cancel()
                 thinkingTimerJob?.cancel()
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: "Erro inesperado ao processar sua fala. Tente novamente."
                 _voiceState.update {
@@ -1370,61 +1697,302 @@ class ChispaViewModel(
         }
         startThinkingCountdown(nudgeStartMs, estimatedThinkMs)
         pendingVoiceSubmitJob = viewModelScope.launch {
+            var activeSession: KokoroTtsClient.ProgressiveSpeechSession? = null
             try {
                 val recent = voiceConversationId?.let { repository.getRecentMessages(it, 6) }.orEmpty()
                     .map { ChatHistoryTurn(it.role, it.content) }
                 val pendingRepeat = _voiceState.value.pendingRepeatPhrase.trim()
                 val explanationLang = prefs.effectiveExplanationLanguageCode()
-                val reply = apiClient.requestTutorReply(
-                    TutorRequestPayload(
-                        userText = "",
-                        targetLanguageCode = target.code,
-                        targetLanguageName = target.nameEn,
-                        nativeLanguageCode = prefs.nativeLanguage,
-                        nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
-                        explanationLanguageCode = explanationLang,
-                        explanationLanguageName = getNativeLanguageName(explanationLang),
-                        cefrLevel = activeLang.cefrLevel,
-                        roastIntensity = prefs.roastIntensity,
-                        heavySwearModeEnabled = prefs.heavySwearModeEnabled,
-                        heavySwearLevel = prefs.heavySwearLevel,
-                        conversationMode = true,
-                        isNudge = true,
-                        recentHistory = recent,
-                        activeSituation = _voiceState.value.activeSituation,
-                        grammarContext = _voiceState.value.activeGrammarContext,
-                        memories = repository.getRecentMemories(16).map { MemoryNote(it.category, it.content) },
-                        savedExpressions = repository.getExpressionMemories(activeLang.code, 12),
-                        globalPersonality = prefs.globalPersonality,
-                        adminFilterConfig = prefs.adminFilterConfig,
-                        consecutiveMistakes = _voiceState.value.consecutiveMistakes,
-                        recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
-                        pendingRepeatPhrase = pendingRepeat,
-                        repeatAttemptCount = _voiceState.value.repeatAttempts,
-                        fuelLevel = _voiceState.value.fuelLevel,
-                        psychologicalIntensity = _voiceState.value.psychologicalIntensity,
-                        waterHits = _voiceState.value.waterHits,
-                        woodFeeds = _voiceState.value.woodFeeds,
-                        recentPropContext = _voiceState.value.recentPropContext,
-                    ),
+                val targetVoice = resolvedKokoroVoiceFor(activeLang.code)
+                val tutorKokoroVoice = resolvedTutorExplanationVoice() ?: targetVoice
+                val payload = TutorRequestPayload(
+                    userText = "",
+                    targetLanguageCode = target.code,
+                    targetLanguageName = target.nameEn,
+                    nativeLanguageCode = prefs.nativeLanguage,
+                    nativeLanguageName = getNativeLanguageName(prefs.nativeLanguage),
+                    explanationLanguageCode = explanationLang,
+                    explanationLanguageName = getNativeLanguageName(explanationLang),
+                    cefrLevel = activeLang.cefrLevel,
+                    roastIntensity = prefs.roastIntensity,
+                    heavySwearModeEnabled = prefs.heavySwearModeEnabled,
+                    heavySwearLevel = prefs.heavySwearLevel,
+                    conversationMode = true,
+                    isNudge = true,
+                    recentHistory = recent,
+                    activeSituation = _voiceState.value.activeSituation,
+                    grammarContext = _voiceState.value.activeGrammarContext,
+                    memories = repository.getRecentMemories(16).map { MemoryNote(it.category, it.content) },
+                    savedExpressions = repository.getExpressionMemories(activeLang.code, 12),
+                    globalPersonality = prefs.globalPersonality,
+                    adminFilterConfig = prefs.adminFilterConfig,
+                    consecutiveMistakes = _voiceState.value.consecutiveMistakes,
+                    recentlyUsedPersonalityItems = recentlyUsedPersonalityItems.toList(),
+                    pendingRepeatPhrase = pendingRepeat,
+                    repeatAttemptCount = _voiceState.value.repeatAttempts,
+                    fuelLevel = _voiceState.value.fuelLevel,
+                    psychologicalIntensity = _voiceState.value.psychologicalIntensity,
+                    waterHits = _voiceState.value.waterHits,
+                    woodFeeds = _voiceState.value.woodFeeds,
+                    recentPropContext = _voiceState.value.recentPropContext,
                 )
-                recordUsedPersonalityItems(reply.spokenText, prefs.globalPersonality, explanationLang, prefs.adminFilterConfig)
 
+                val shouldStream = isAppForeground && _currentRoute.value == AppRoute.SPEAK
+                val reply: TutorReply
+                if (shouldStream) {
+                    val enqueuedChunks = java.util.Collections.synchronizedList(mutableListOf<SpeechChunk>())
+                    val aiFirstTokenMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                    val firstSentenceEnqueuedMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                    val firstAudioStartedMsRef = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+                    val firstCorrectionChunkIdxRef = java.util.concurrent.atomic.AtomicInteger(-1)
+                    val hasSuggestionRef = java.util.concurrent.atomic.AtomicBoolean(pendingRepeat.isNotEmpty())
+                    val isLiveTurn = conversationSessionActive
+
+                    speechEngine.releaseMediaMuteNow()
+                    fun schedulePostNudge() {
+                        if (isLiveTurn &&
+                            conversationSessionActive &&
+                            isAppForeground &&
+                            _currentRoute.value == AppRoute.SPEAK &&
+                            preferences.value.conversationModeEnabled
+                        ) {
+                            restartListenJob?.cancel()
+                            restartListenJob = viewModelScope.launch {
+                                delay(280L)
+                                if (isAppForeground &&
+                                    _currentRoute.value == AppRoute.SPEAK &&
+                                    conversationSessionActive &&
+                                    preferences.value.conversationModeEnabled
+                                ) {
+                                    reopenAfterTts = true
+                                    startListeningInternal()
+                                }
+                            }
+                        } else {
+                            _voiceState.update {
+                                it.copy(
+                                    phase = VoicePhase.IDLE,
+                                    audioLevel = 0f,
+                                    thinkingCountdownSec = 0,
+                                    thinkingProgress = 0f,
+                                    correctionStage = if (hasSuggestionRef.get()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                                )
+                            }
+                        }
+                    }
+
+                    val session = ttsClient.openProgressiveSession(
+                        scope = viewModelScope,
+                        languageCode = explanationLang,
+                        voiceMode = prefs.ttsVoiceMode,
+                        kokoroVoiceId = tutorKokoroVoice,
+                        onStarted = {
+                            val now = System.currentTimeMillis()
+                            firstAudioStartedMsRef.compareAndSet(null, now)
+                            thinkingTimerJob?.cancel()
+                            _isSpeakingText.value = true
+                            val ttsMs = firstSentenceEnqueuedMsRef.get()?.let { (now - it).coerceAtLeast(0L) }
+                            val totalMs = (now - nudgeStartMs).coerceAtLeast(0L)
+                            _voiceState.update {
+                                it.copy(
+                                    phase = VoicePhase.SPEAKING,
+                                    audioLevel = 0.45f,
+                                    thinkingCountdownSec = 0,
+                                    thinkingProgress = 0f,
+                                    correctionStage = if (hasSuggestionRef.get() && firstCorrectionChunkIdxRef.get() <= 0) {
+                                        CorrectionStage.SHOW_CORRECT
+                                    } else {
+                                        CorrectionStage.HIDDEN
+                                    },
+                                    lastVoiceMetrics = VoiceTurnMetrics(
+                                        route = VoiceTurnRoute.AI_STREAM,
+                                        aiFirstTokenMs = aiFirstTokenMsRef.get(),
+                                        kokoroFirstAudioMs = ttsMs,
+                                        totalLatencyMs = totalMs,
+                                        segmentCount = enqueuedChunks.size.coerceAtLeast(1),
+                                    ),
+                                )
+                            }
+                            if (isLiveTurn && conversationSessionActive && isAppForeground && _currentRoute.value == AppRoute.SPEAK) {
+                                bargeInArmJob?.cancel()
+                                bargeInArmJob = viewModelScope.launch {
+                                    delay(650L)
+                                    if (isAppForeground &&
+                                        _currentRoute.value == AppRoute.SPEAK &&
+                                        conversationSessionActive &&
+                                        _voiceState.value.phase == VoicePhase.SPEAKING
+                                    ) {
+                                        speechEngine.startBargeInMonitor(
+                                            onBargeIn = { interruptAndListen() },
+                                            onLevel = { level ->
+                                                _voiceState.update { it.copy(audioLevel = maxOf(0.2f, level)) }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onSegmentStarted = { segmentIndex ->
+                            val corrIdx = firstCorrectionChunkIdxRef.get()
+                            if (corrIdx >= 0 && segmentIndex >= corrIdx && hasSuggestionRef.get()) {
+                                correctionSyncJob?.cancel()
+                                _voiceState.update { it.copy(correctionStage = CorrectionStage.SHOW_CORRECT) }
+                            }
+                        },
+                        onFinished = { segCount ->
+                            bargeInArmJob?.cancel()
+                            correctionSyncJob?.cancel()
+                            thinkingTimerJob?.cancel()
+                            speechEngine.stopBargeInMonitor()
+                            _isSpeakingText.value = false
+                            _speakingKey.value = null
+                            val now = System.currentTimeMillis()
+                            val firstAudio = firstAudioStartedMsRef.get()
+                            val firstEnq = firstSentenceEnqueuedMsRef.get()
+                            val ttsMs = if (firstAudio != null && firstEnq != null) {
+                                (firstAudio - firstEnq).coerceAtLeast(0L)
+                            } else null
+                            _voiceState.update {
+                                it.copy(
+                                    lastVoiceMetrics = VoiceTurnMetrics(
+                                        route = VoiceTurnRoute.AI_STREAM,
+                                        aiFirstTokenMs = aiFirstTokenMsRef.get(),
+                                        kokoroFirstAudioMs = ttsMs,
+                                        totalLatencyMs = ((firstAudio ?: now) - nudgeStartMs).coerceAtLeast(0L),
+                                        segmentCount = segCount,
+                                    ),
+                                )
+                            }
+                            schedulePostNudge()
+                        },
+                        onError = { message ->
+                            bargeInArmJob?.cancel()
+                            correctionSyncJob?.cancel()
+                            thinkingTimerJob?.cancel()
+                            speechEngine.stopBargeInMonitor()
+                            _voiceState.update { it.copy(errorMessage = message) }
+                            showBanner(message)
+                            val fallbackChunks = synchronized(enqueuedChunks) { enqueuedChunks.toList() }
+                            if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && fallbackChunks.isNotEmpty()) {
+                                speechEngine.releaseMediaMuteNow()
+                                val sysSession = ttsClient.openProgressiveSession(
+                                    scope = viewModelScope,
+                                    languageCode = explanationLang,
+                                    voiceMode = TtsVoiceMode.SYSTEM,
+                                    kokoroVoiceId = null,
+                                    onStarted = {
+                                        _isSpeakingText.value = true
+                                        _voiceState.update {
+                                            it.copy(
+                                                phase = VoicePhase.SPEAKING,
+                                                audioLevel = 0.4f,
+                                                thinkingCountdownSec = 0,
+                                                thinkingProgress = 0f,
+                                                correctionStage = if (hasSuggestionRef.get()) CorrectionStage.SHOW_CORRECT else CorrectionStage.HIDDEN,
+                                            )
+                                        }
+                                    },
+                                    onFinished = {
+                                        _isSpeakingText.value = false
+                                        _speakingKey.value = null
+                                        schedulePostNudge()
+                                    },
+                                    onError = {
+                                        _isSpeakingText.value = false
+                                        _speakingKey.value = null
+                                        _voiceState.update {
+                                            it.copy(phase = VoicePhase.IDLE, audioLevel = 0f, thinkingCountdownSec = 0, thinkingProgress = 0f)
+                                        }
+                                    },
+                                )
+                                fallbackChunks.forEach { sysSession.enqueueSegment(it.text, null, it.langCode) }
+                                sysSession.markInputComplete()
+                            } else {
+                                _isSpeakingText.value = false
+                                _speakingKey.value = null
+                                _voiceState.update {
+                                    it.copy(phase = VoicePhase.IDLE, audioLevel = 0f, thinkingCountdownSec = 0, thinkingProgress = 0f)
+                                }
+                            }
+                        },
+                    )
+                    activeSession = session
+
+                    val (streamReply, streamedAny) = apiClient.requestTutorReplyStreaming(
+                        payload = payload,
+                        onFirstToken = {
+                            aiFirstTokenMsRef.compareAndSet(null, (System.currentTimeMillis() - nudgeStartMs).coerceAtLeast(0L))
+                            _voiceState.update {
+                                if (it.phase == VoicePhase.THINKING) {
+                                    it.copy(thinkingStageLabel = "Preparando voz…", thinkingProgress = maxOf(it.thinkingProgress, 0.45f))
+                                } else it
+                            }
+                        },
+                        onMetadata = { mood, _, suggested ->
+                            if (suggested.isNotBlank()) hasSuggestionRef.set(true)
+                            if (mood != null) {
+                                _voiceState.update { prev ->
+                                    if (prev.phase == VoicePhase.THINKING) prev.copy(mood = mood) else prev
+                                }
+                            }
+                        },
+                        onSentence = { section, sentence, suggestedPhrase, wrongPhrase ->
+                            firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
+                            if (section != TutorSpeechSection.ROAST) {
+                                firstCorrectionChunkIdxRef.compareAndSet(-1, enqueuedChunks.size)
+                            }
+                            val chunks = splitTextByTargetLanguage(
+                                rawText = sentence,
+                                explanationLang = explanationLang,
+                                explanationVoice = tutorKokoroVoice,
+                                targetLang = activeLang.code,
+                                targetVoice = targetVoice,
+                                extraTargetPhrases = listOf(suggestedPhrase, wrongPhrase, pendingRepeat),
+                            )
+                            chunks.forEach { chunk ->
+                                enqueuedChunks.add(chunk)
+                                session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                            }
+                        },
+                    )
+                    reply = streamReply
+                    if (!streamedAny) {
+                        val (chunks, corrIdx) = buildSpeechChunks(
+                            reply = reply,
+                            explanationLang = explanationLang,
+                            targetLang = activeLang.code,
+                            tutorVoice = tutorKokoroVoice,
+                            targetVoice = targetVoice,
+                        )
+                        if (corrIdx > 0 && corrIdx < chunks.size) firstCorrectionChunkIdxRef.set(corrIdx)
+                        if (chunks.isNotEmpty()) firstSentenceEnqueuedMsRef.compareAndSet(null, System.currentTimeMillis())
+                        chunks.forEach { chunk ->
+                            enqueuedChunks.add(chunk)
+                            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                        }
+                    }
+                    hasSuggestionRef.set(pendingRepeat.isNotEmpty() || reply.suggestedPhrase.isNotBlank())
+                    session.markInputComplete()
+                } else {
+                    reply = apiClient.requestTutorReply(payload)
+                }
+
+                recordUsedPersonalityItems(reply.spokenText, prefs.globalPersonality, explanationLang, prefs.adminFilterConfig)
                 val nudgeReply = if (pendingRepeat.isNotEmpty()) reply.copy(suggestedPhrase = pendingRepeat) else reply
                 _voiceState.update { prev ->
                     applyMoodVitality(prev, nudgeReply.mood).copy(lastReply = nudgeReply)
                 }
-                if (isAppForeground && _currentRoute.value == AppRoute.SPEAK) {
-                    speakTutorReply(nudgeReply, activeLang.code, isLiveTurn = conversationSessionActive)
-                } else {
+                if (!shouldStream) {
                     thinkingTimerJob?.cancel()
                     _voiceState.update {
                         it.copy(phase = VoicePhase.IDLE, audioLevel = 0f, thinkingCountdownSec = 0, thinkingProgress = 0f)
                     }
                 }
             } catch (e: CancellationException) {
+                activeSession?.cancel()
                 throw e
             } catch (_: Exception) {
+                activeSession?.cancel()
                 thinkingTimerJob?.cancel()
                 _voiceState.update {
                     it.copy(phase = VoicePhase.IDLE, audioLevel = 0f, thinkingCountdownSec = 0, thinkingProgress = 0f)
@@ -1670,12 +2238,13 @@ class ChispaViewModel(
             ) {
                 restartListenJob?.cancel()
                 restartListenJob = viewModelScope.launch {
-                    delay(220L)
+                    delay(280L)
                     if (isAppForeground &&
                         _currentRoute.value == AppRoute.SPEAK &&
                         conversationSessionActive &&
                         preferences.value.conversationModeEnabled
                     ) {
+                        reopenAfterTts = true
                         startListeningInternal()
                     }
                 }
@@ -1692,14 +2261,11 @@ class ChispaViewModel(
             }
         }
 
-        ttsClient.speakSegments(
+        val session = ttsClient.openProgressiveSession(
             scope = viewModelScope,
-            segments = segments,
             languageCode = explanationLang,
             voiceMode = prefs.ttsVoiceMode,
             kokoroVoiceId = tutorKokoroVoice,
-            segmentKokoroVoices = segmentVoices,
-            segmentLanguageCodes = segmentLanguages,
             onStarted = {
                 thinkingTimerJob?.cancel()
                 _isSpeakingText.value = true
@@ -1774,13 +2340,11 @@ class ChispaViewModel(
                 // Fall back once to System TTS so the user actually hears the reply instead of silence
                 if (prefs.ttsVoiceMode == TtsVoiceMode.KOKORO_FASTAPI && segments.isNotEmpty()) {
                     speechEngine.releaseMediaMuteNow()
-                    ttsClient.speakSegments(
+                    val sysSession = ttsClient.openProgressiveSession(
                         scope = viewModelScope,
-                        segments = segments,
                         languageCode = explanationLang,
                         voiceMode = TtsVoiceMode.SYSTEM,
                         kokoroVoiceId = null,
-                        segmentLanguageCodes = segmentLanguages,
                         onStarted = {
                             _isSpeakingText.value = true
                             _voiceState.update {
@@ -1811,6 +2375,8 @@ class ChispaViewModel(
                             }
                         },
                     )
+                    chunks.forEach { sysSession.enqueueSegment(it.text, null, it.langCode) }
+                    sysSession.markInputComplete()
                 } else {
                     _isSpeakingText.value = false
                     _speakingKey.value = null
@@ -1825,6 +2391,10 @@ class ChispaViewModel(
                 }
             },
         )
+        chunks.forEach { chunk ->
+            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+        }
+        session.markInputComplete()
     }
 
     fun replayLastReply() {
@@ -2298,6 +2868,7 @@ class ChispaViewModel(
     }
 
     override fun onCleared() {
+        ttsClient.stopKeepAlive()
         endConversationLoop()
         readerController.release()
         super.onCleared()

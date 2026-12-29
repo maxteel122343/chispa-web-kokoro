@@ -928,9 +928,11 @@ class TasksOverlayService :
         serviceScope.launch {
             val prefs = app.preferencesStore.current()
             val langCode = prefs.effectiveExplanationLanguageCode()
-            val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-                KokoroHelpers.recommendedKokoroVoice(langCode) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-            }
+            val voiceId = KokoroHelpers.resolveDefaultTutorVoice(
+                availableVoices = emptyList(),
+                explanationLanguageCode = langCode,
+                savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+            ) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
 
             var firstSentenceEnqueuedMs: Long? = null
             var firstAudioStartedMs: Long? = null
@@ -1073,9 +1075,11 @@ class TasksOverlayService :
         speechEngine.releaseMediaMuteNow()
         val prefs = app.preferencesStore.current()
         val langCode = prefs.effectiveExplanationLanguageCode()
-        val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-            KokoroHelpers.recommendedKokoroVoice(langCode) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-        }
+        val voiceId = KokoroHelpers.resolveDefaultTutorVoice(
+            availableVoices = emptyList(),
+            explanationLanguageCode = langCode,
+            savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+        ) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
         _voiceStatus.value = TaskVoiceStatus.SPEAKING
         app.tasksRepository.alarmEngine.claimSpeaker(SpeakerOwner.OVERLAY)
         app.tasksRepository.alarmEngine.markSpeechPlaybackStarted()

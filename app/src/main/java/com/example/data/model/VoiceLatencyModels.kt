@@ -261,3 +261,237 @@ class JsonReplyStreamExtractor(
         private val REPLY_KEY_REGEX = Regex(""""reply"\s*:\s*"""")
     }
 }
+
+enum class TutorSpeechSection {
+    ROAST,
+    CORRECAO,
+    DESAFIO,
+}
+
+/**
+ * Extrai incrementalmente seções faláveis ([ROAST], [CORREÇÃO], [DESAFIO])
+ * e metadados ([HUMOR], [ERRADO], [CERTO]) do streaming do tutor (tela do foguinho).
+ * Mantém tags fechadas ou divididas entre chunks fora da fala e ignora valores "none".
+ */
+class TutorReplyStreamExtractor(
+    private val minFirstSentenceChars: Int = 10,
+    private val minSentenceChars: Int = 16,
+    private val onMetadata: (moodTag: String?, wrongPhrase: String, suggestedPhrase: String) -> Unit = { _, _, _ -> },
+    private val onSentence: (section: TutorSpeechSection, sentence: String) -> Unit,
+) {
+    private enum class SectionTag { NONE, HUMOR, ERRADO, CERTO, ROAST, CORRECAO, DESAFIO }
+
+    private val raw = StringBuilder()
+    private var cursor = 0
+    private var currentTag = SectionTag.NONE
+    private var decidedPlainText = false
+    private var metadataEmitted = false
+    private var emittedAnySentence = false
+
+    private val metaBuf = StringBuilder()
+    private var moodTag: String? = null
+    private var wrongPhrase: String = ""
+    private var suggestedPhrase: String = ""
+
+    private val spokenHoldBuf = StringBuilder()
+    private var spokenConfirmedNotNone = false
+    private var activeSplitter: SentenceStreamSplitter? = null
+
+    fun feed(delta: String) {
+        if (delta.isEmpty()) return
+        raw.append(delta)
+        process(isFinal = false)
+    }
+
+    fun finish(): String {
+        process(isFinal = true)
+        flushCurrentSection(isFinalStream = true)
+        if (!metadataEmitted) {
+            metadataEmitted = true
+            onMetadata(moodTag, wrongPhrase, suggestedPhrase)
+        }
+        return raw.toString()
+    }
+
+    fun hasEmittedSentence(): Boolean = emittedAnySentence
+
+    private fun process(isFinal: Boolean) {
+        while (cursor < raw.length) {
+            if (currentTag == SectionTag.NONE && !decidedPlainText) {
+                while (cursor < raw.length && raw[cursor].isWhitespace()) cursor++
+                if (cursor >= raw.length) return
+                if (raw[cursor] != '[') {
+                    decidedPlainText = true
+                    startSpokenSection(SectionTag.CORRECAO)
+                }
+            }
+
+            if (!decidedPlainText) {
+                val bracketIdx = raw.indexOf("[", cursor)
+                if (bracketIdx >= 0) {
+                    if (bracketIdx > cursor) {
+                        val before = raw.substring(cursor, bracketIdx)
+                        appendToCurrentSection(before, isFinal = false)
+                        cursor = bracketIdx
+                    }
+                    val closeIdx = raw.indexOf("]", bracketIdx + 1)
+                    if (closeIdx < 0) {
+                        // Aguarda mais texto se pode ser uma tag dividida entre chunks
+                        val remaining = raw.length - bracketIdx
+                        if (!isFinal && remaining <= MAX_TAG_LOOKAHEAD) {
+                            return
+                        }
+                        appendToCurrentSection(raw.substring(bracketIdx, bracketIdx + 1), isFinal = false)
+                        cursor = bracketIdx + 1
+                        continue
+                    }
+                    val inside = raw.substring(bracketIdx + 1, closeIdx)
+                    val matched = matchTag(inside)
+                    if (matched != null) {
+                        flushCurrentSection(isFinalStream = false)
+                        if (matched.isSpoken() && !metadataEmitted) {
+                            metadataEmitted = true
+                            onMetadata(moodTag, wrongPhrase, suggestedPhrase)
+                        }
+                        cursor = closeIdx + 1
+                        // Consome ':' e espaços logo após a tag
+                        while (cursor < raw.length && (raw[cursor] == ':' || raw[cursor] == ' ' || raw[cursor] == '\t')) {
+                            cursor++
+                        }
+                        currentTag = matched
+                        if (matched.isSpoken()) {
+                            startSpokenSection(matched)
+                        } else {
+                            metaBuf.clear()
+                        }
+                        continue
+                    } else {
+                        appendToCurrentSection(raw.substring(bracketIdx, closeIdx + 1), isFinal = false)
+                        cursor = closeIdx + 1
+                        continue
+                    }
+                }
+            }
+
+            val tail = raw.substring(cursor)
+            appendToCurrentSection(tail, isFinal = isFinal)
+            cursor = raw.length
+        }
+    }
+
+    private fun startSpokenSection(tag: SectionTag) {
+        currentTag = tag
+        val section = tag.toSpeechSection() ?: return
+        spokenHoldBuf.clear()
+        spokenConfirmedNotNone = false
+        activeSplitter = SentenceStreamSplitter(
+            minFirstSentenceChars = minFirstSentenceChars,
+            minSentenceChars = minSentenceChars,
+            onSentence = { sent ->
+                val cleaned = sent.trim()
+                if (cleaned.isNotEmpty() && !isSkipToken(cleaned)) {
+                    emittedAnySentence = true
+                    onSentence(section, cleaned)
+                }
+            },
+        )
+    }
+
+    private fun appendToCurrentSection(chunk: String, isFinal: Boolean) {
+        if (chunk.isEmpty()) return
+        when (currentTag) {
+            SectionTag.NONE -> Unit
+            SectionTag.HUMOR, SectionTag.ERRADO, SectionTag.CERTO -> metaBuf.append(chunk)
+            SectionTag.ROAST, SectionTag.CORRECAO, SectionTag.DESAFIO -> {
+                if (!spokenConfirmedNotNone) {
+                    spokenHoldBuf.append(chunk)
+                    val trimmed = spokenHoldBuf.toString().trim()
+                    if (trimmed.isEmpty()) return
+                    val canStillBeSkip = SKIP_TOKENS.any { token ->
+                        token.startsWith(trimmed.lowercase()) && trimmed.length <= token.length
+                    }
+                    if (!canStillBeSkip || isFinal || trimmed.length > MAX_SKIP_LEN) {
+                        spokenConfirmedNotNone = true
+                        if (!isSkipToken(trimmed)) {
+                            activeSplitter?.append(spokenHoldBuf.toString())
+                        }
+                        spokenHoldBuf.clear()
+                    }
+                } else {
+                    activeSplitter?.append(chunk)
+                }
+            }
+        }
+    }
+
+    private fun flushCurrentSection(isFinalStream: Boolean) {
+        when (currentTag) {
+            SectionTag.HUMOR -> {
+                val value = metaBuf.toString().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                if (value.isNotEmpty()) moodTag = value
+                metaBuf.clear()
+            }
+            SectionTag.ERRADO -> {
+                val value = metaBuf.toString().trim().trim('"', '\'', '“', '”')
+                if (value.isNotEmpty() && !isSkipToken(value)) wrongPhrase = value
+                metaBuf.clear()
+            }
+            SectionTag.CERTO -> {
+                val value = metaBuf.toString().trim().trim('"', '\'', '“', '”')
+                if (value.isNotEmpty() && !isSkipToken(value)) suggestedPhrase = value
+                metaBuf.clear()
+            }
+            SectionTag.ROAST, SectionTag.CORRECAO, SectionTag.DESAFIO -> {
+                if (!spokenConfirmedNotNone && spokenHoldBuf.isNotEmpty()) {
+                    val trimmed = spokenHoldBuf.toString().trim()
+                    if (trimmed.isNotEmpty() && !isSkipToken(trimmed)) {
+                        activeSplitter?.append(spokenHoldBuf.toString())
+                    }
+                    spokenHoldBuf.clear()
+                }
+                activeSplitter?.finish()
+                activeSplitter = null
+                spokenConfirmedNotNone = false
+            }
+            SectionTag.NONE -> Unit
+        }
+        if (isFinalStream) {
+            currentTag = SectionTag.NONE
+        }
+    }
+
+    private fun SectionTag.isSpoken(): Boolean =
+        this == SectionTag.ROAST || this == SectionTag.CORRECAO || this == SectionTag.DESAFIO
+
+    private fun SectionTag.toSpeechSection(): TutorSpeechSection? = when (this) {
+        SectionTag.ROAST -> TutorSpeechSection.ROAST
+        SectionTag.CORRECAO -> TutorSpeechSection.CORRECAO
+        SectionTag.DESAFIO -> TutorSpeechSection.DESAFIO
+        else -> null
+    }
+
+    private fun matchTag(rawInside: String): SectionTag? {
+        val key = rawInside.trim().uppercase()
+        return when (key) {
+            "HUMOR", "MOOD" -> SectionTag.HUMOR
+            "ERRADO", "WRONG" -> SectionTag.ERRADO
+            "CERTO", "CORRECT" -> SectionTag.CERTO
+            "ROAST" -> SectionTag.ROAST
+            "CORREÇÃO", "CORRECAO", "CORRECTION" -> SectionTag.CORRECAO
+            "DESAFIO", "CHALLENGE" -> SectionTag.DESAFIO
+            else -> null
+        }
+    }
+
+    private fun isSkipToken(text: String): Boolean {
+        val norm = text.trim().lowercase().trimEnd('.', '!', '?', ',', ';', ':')
+        return norm in SKIP_TOKENS
+    }
+
+    companion object {
+        private const val MAX_TAG_LOOKAHEAD = 16
+        private const val MAX_SKIP_LEN = 8
+        private val SKIP_TOKENS = setOf("none", "nenhum", "nenhuma", "-")
+    }
+}
+

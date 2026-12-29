@@ -75,4 +75,56 @@ class KokoroVoiceMatchingTest {
             KokoroHelpers.resolveStrictLanguageVoice("pt-BR", savedVoiceId = "af_heart", availableVoices = emptyList()),
         )
     }
+
+    @Test
+    fun `groupVoicesByLanguage groups pt-BR options under Brazil flag and keeps languages separate`() {
+        val mixed = listOf(
+            KokoroVoice("af_heart", "af_heart"),
+            KokoroVoice("pm_santa", "pm_santa"),
+            KokoroVoice("bf_emma", "Emma"),
+            KokoroVoice("pf_dora", "Dora"),
+            KokoroVoice("pm_alex", "pm_alex"),
+            KokoroVoice("ef_dora", "ef_dora"),
+        )
+        val groups = KokoroHelpers.groupVoicesByLanguage(mixed)
+        assertEquals(listOf("pt", "en-us", "en-gb", "es"), groups.map { it.key })
+
+        val ptGroup = groups.first { it.key == "pt" }
+        assertEquals("\uD83C\uDDE7\uD83C\uDDF7", ptGroup.flagEmoji)
+        assertEquals("Português (Brasil)", ptGroup.label)
+        assertEquals(listOf("pm_alex", "pf_dora", "pm_santa"), ptGroup.voices.map { it.id })
+        assertEquals("Masculina", KokoroHelpers.kokoroVoiceGenderLabel("pm_santa"))
+        assertEquals("Feminina", KokoroHelpers.kokoroVoiceGenderLabel("pf_dora"))
+        assertEquals("Santa", KokoroHelpers.cleanVoiceTitle(KokoroVoice("pm_santa", "pm_santa")))
+        assertEquals("Alex", KokoroHelpers.cleanVoiceTitle(KokoroVoice("pm_alex", "pm_alex")))
+        assertTrue(KokoroHelpers.formatKokoroVoiceDisplay(KokoroVoice("pm_santa", "pm_santa")).contains("\uD83C\uDDE7\uD83C\uDDF7"))
+    }
+
+    @Test
+    fun `resolveDefaultTutorVoice prefers pm_santa when blank even before catalog loads`() {
+        assertEquals(
+            "pm_santa",
+            KokoroHelpers.resolveDefaultTutorVoice(
+                availableVoices = emptyList(),
+                explanationLanguageCode = "pt-BR",
+                savedTutorVoiceId = "",
+            ),
+        )
+        assertEquals(
+            "pm_alex",
+            KokoroHelpers.resolveDefaultTutorVoice(
+                availableVoices = emptyList(),
+                explanationLanguageCode = "pt-BR",
+                savedTutorVoiceId = "pm_alex",
+            ),
+        )
+        assertEquals(
+            "pm_santa",
+            KokoroHelpers.resolveDefaultTutorVoice(
+                availableVoices = listOf(KokoroVoice("pf_dora", "Dora"), KokoroVoice("pm_santa", "Santa")),
+                explanationLanguageCode = "pt-BR",
+                savedTutorVoiceId = "pm_santa",
+            ),
+        )
+    }
 }

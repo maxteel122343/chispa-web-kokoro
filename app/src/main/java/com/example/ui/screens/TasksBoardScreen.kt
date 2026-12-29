@@ -188,10 +188,11 @@ fun TasksBoardScreen(
                         voiceStatus = TaskVoiceStatus.IDLE
                         return@launch
                     }
-                    val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-                        KokoroHelpers.recommendedKokoroVoice(prefs.effectiveExplanationLanguageCode())
-                            ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-                    }
+                    val voiceId = KokoroHelpers.resolveDefaultTutorVoice(
+                        availableVoices = emptyList(),
+                        explanationLanguageCode = prefs.effectiveExplanationLanguageCode(),
+                        savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+                    ) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
 
                     var firstSentenceEnqueuedMs: Long? = null
                     var firstAudioStartedMs: Long? = null
@@ -486,10 +487,11 @@ fun TasksBoardScreen(
             if (!TasksOverlayService.isRunning.value) {
                 val prefs = app.preferencesStore.current()
                 val langCode = prefs.effectiveExplanationLanguageCode()
-                val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-                    KokoroHelpers.recommendedKokoroVoice(langCode)
-                        ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-                }
+                val voiceId = KokoroHelpers.resolveDefaultTutorVoice(
+                    availableVoices = emptyList(),
+                    explanationLanguageCode = langCode,
+                    savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+                ) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
                 if (continuousActive) inScreenSpeech.stopListening()
                 inScreenSpeech.releaseMediaMuteNow()
                 app.tasksRepository.alarmEngine.claimSpeaker(SpeakerOwner.MAIN_SCREEN)
@@ -576,10 +578,11 @@ fun TasksBoardScreen(
                         scope.launch {
                             val prefs = app.preferencesStore.current()
                             val langCode = prefs.effectiveExplanationLanguageCode()
-                            val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-                                KokoroHelpers.recommendedKokoroVoice(langCode)
-                                    ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-                            }
+                            val voiceId = KokoroHelpers.resolveDefaultTutorVoice(
+                                availableVoices = emptyList(),
+                                explanationLanguageCode = langCode,
+                                savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+                            ) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
                             inScreenTts.speak(
                                 scope = scope,
                                 text = guidance,
@@ -844,10 +847,11 @@ fun TasksBoardScreen(
                                     scope.launch {
                                         val prefs = app.preferencesStore.current()
                                         val langCode = prefs.effectiveExplanationLanguageCode()
-                                        val voiceId = prefs.tutorKokoroVoiceId.trim().ifEmpty {
-                                            KokoroHelpers.recommendedKokoroVoice(langCode)
-                                                ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
-                                        }
+                                        val voiceId = KokoroHelpers.resolveDefaultTutorVoice(
+                                            availableVoices = emptyList(),
+                                            explanationLanguageCode = langCode,
+                                            savedTutorVoiceId = prefs.tutorKokoroVoiceId,
+                                        ) ?: KokoroHelpers.DEFAULT_TUTOR_KOKORO_VOICE_ID
                                         inScreenTts.speak(
                                             scope = scope,
                                             text = guidance,

@@ -526,6 +526,7 @@ data class VoiceInteractionState(
     val recentPropContext: String = "",
     val propCaption: String = "",
     val micUsesNativeLanguage: Boolean = false,
+    val lastVoiceMetrics: VoiceTurnMetrics? = null,
 )
 
 data class AuthUser(
