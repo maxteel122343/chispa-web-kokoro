@@ -292,14 +292,6 @@ object DuoBanterBank {
         "mole",
         "chato",
         "insuportável",
-        "filho da puta",
-        "corno",
-        "salafrário",
-        "doente",
-        "retardado",
-        "maluco",
-        "louco",
-        "doido",
     )
 
     private val EXCUSE_PATTERNS = listOf(
