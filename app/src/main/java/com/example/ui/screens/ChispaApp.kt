@@ -258,6 +258,12 @@ fun ChispaApp(
                         onWaterThreatHeldLong = viewModel::onWaterThreatHeldLong,
                         onPermissionDenied = viewModel::onMicPermissionDenied,
                         onNavigate = viewModel::navigateTo,
+                        onPurchaseFlameItem = viewModel::purchaseFlameItem,
+                        onEquipFlameItem = viewModel::equipFlameItem,
+                        onUnlockCharacter = viewModel::unlockCharacter,
+                        onUnlockCharacterTrio = viewModel::unlockCharacterTrio,
+                        onToggleActiveCharacter = viewModel::toggleActiveCharacter,
+                        onSwapActiveCharacter = viewModel::swapActiveCharacter,
                     )
                     AppRoute.CHAT -> ChatScreen(
                         activeLanguage = activeLanguage,
@@ -435,6 +441,9 @@ fun ChispaApp(
                         onOpenAdmin = { viewModel.navigateTo(AppRoute.ADMIN) },
                         onRevealAdminIcon = viewModel::revealAdminIconInSettings,
                         onOpenTasksBoard = { viewModel.navigateTo(AppRoute.TASKS_BOARD) },
+                        onSetUserProfileName = viewModel::setUserProfileName,
+                        onSetUserGender = viewModel::setUserGender,
+                        onSetUserAvatarPath = viewModel::setUserAvatarPath,
                     )
                     AppRoute.TASKS_BOARD -> TasksBoardScreen(
                         onBack = viewModel::navigateBack,

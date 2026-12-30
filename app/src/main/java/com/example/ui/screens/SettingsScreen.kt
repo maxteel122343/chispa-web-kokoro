@@ -73,6 +73,7 @@ import com.example.data.model.PersonalityItemKind
 import com.example.data.model.RoastIntensity
 import com.example.data.model.TtsVoiceMode
 import com.example.data.model.TutorSituationType
+import com.example.data.model.UserGender
 import com.example.data.model.UserPreferences
 import com.example.data.model.getNativeLanguageName
 import com.example.data.model.getTargetLanguage
@@ -80,6 +81,7 @@ import com.example.ui.components.ChispaCard
 import com.example.ui.components.GlobalTutorPersonalityCard
 import com.example.ui.components.InlineErrorBanner
 import com.example.ui.components.LanguagePickerDialog
+import com.example.ui.components.UserProfileSettingsCard
 import com.example.ui.theme.ChispaBorder
 import com.example.ui.theme.ChispaCream
 import com.example.ui.theme.ChispaInk
@@ -136,6 +138,9 @@ fun SettingsScreen(
     onOpenAdmin: () -> Unit,
     onRevealAdminIcon: () -> Unit,
     onOpenTasksBoard: () -> Unit = {},
+    onSetUserProfileName: (String) -> Unit = {},
+    onSetUserGender: (UserGender) -> Unit = {},
+    onSetUserAvatarPath: (String) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -240,6 +245,16 @@ fun SettingsScreen(
                 }
                 Text("Settings", style = MaterialTheme.typography.headlineSmall.copy(fontFamily = DisplayFontFamily))
             }
+
+            UserProfileSettingsCard(
+                userName = preferences.userName,
+                userAvatarPath = preferences.userAvatarPath,
+                userGender = preferences.userGender,
+                spendableXp = preferences.spendableXp,
+                onSaveName = onSetUserProfileName,
+                onSetGender = onSetUserGender,
+                onSetAvatarPath = onSetUserAvatarPath,
+            )
 
             // Tasks / Lousa floating overlay entry card
             ChispaCard(modifier = Modifier.fillMaxWidth()) {

@@ -196,6 +196,10 @@ class PersonalityPromptBuilderTest {
             blockProfanity = false,
         )
         assertTrue(superHeavy.contains("SUPER HEAVY VOCABULARY & STRUCTURE BANK"))
+        assertTrue(superHeavy.contains("SOURCE OF INTENSITY"))
+        assertTrue(superHeavy.contains("DIRECT USE"))
+        assertTrue(superHeavy.contains("LIGHT ADAPTATION ALLOWED"))
+        assertTrue(superHeavy.contains("BANK MANDATE"))
         assertTrue(superHeavy.contains("Surpresa:"))
         assertTrue(superHeavy.contains("Xingamento direto:"))
         assertTrue(superHeavy.contains("Indagação sarcástica pesada:"))

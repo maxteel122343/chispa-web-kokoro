@@ -87,6 +87,8 @@ data class TutorRequestPayload(
     val pendingRepeatPhrase: String = "",
     val repeatAttemptCount: Int = 0,
     val userMatchedRepeat: Boolean = false,
+    val userMatchedTargetWord: Boolean = false,
+    val matchedTargetWord: String = "",
     val justCompletedRepeatPhrase: String = "",
     val repeatLimitReached: Boolean = false,
     val failedRepeatPhrase: String = "",
@@ -103,6 +105,10 @@ data class TutorRequestPayload(
     val duoPartnerWaterHits: Int = 0,
     val duoPrimaryName: String = com.example.data.model.DUO_PRIMARY_NAME,
     val duoPartnerName: String = com.example.data.model.DUO_PARTNER_NAME,
+    val userName: String = "",
+    val userGender: com.example.data.model.UserGender = com.example.data.model.UserGender.AUTO,
+    val nextPlannedPhrase: String = "",
+    val consecutiveWins: Int = 0,
 )
 
 data class FlashcardsGenerationResult(
@@ -168,22 +174,171 @@ class ChispaApiClient(
             if (targetTokens.isEmpty() || userTokens.isEmpty()) return false
 
             if (targetTokens.size == 1) {
-                return targetTokens[0] in userTokens
+                return userTokens.any { tokenMatchesLoosely(it, targetTokens[0]) }
             }
 
-            val hits = targetTokens.count { it in userTokens }
+            val hits = targetTokens.count { targetTok ->
+                userTokens.any { userTok -> tokenMatchesLoosely(userTok, targetTok) }
+            }
             val ratio = hits.toDouble() / targetTokens.size.toDouble()
-            return ratio >= 0.78 && hits >= 2
+            return ratio >= 0.84 && hits >= 2
         }
+
+        data class WordDiffToken(
+            val text: String,
+            val isWrong: Boolean,
+        )
+
+        /**
+         * Tags each word in [spokenPhrase] as wrong when it does not match any token
+         * in [targetPhrase] (ignoring commas, accents, case, contractions, and minor STT slips).
+         */
+        fun computeSpokenDiffTokens(spokenPhrase: String, targetPhrase: String): List<WordDiffToken> {
+            val rawWords = spokenPhrase.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (rawWords.isEmpty()) return emptyList()
+            val targetTokens = normalizeForRepeatMatch(targetPhrase)
+                .split(" ")
+                .filter { it.isNotEmpty() && it !in fillerWords }
+            if (targetTokens.isEmpty()) {
+                return rawWords.map { WordDiffToken(it, isWrong = false) }
+            }
+            return rawWords.map { word ->
+                val normParts = normalizeForRepeatMatch(word)
+                    .split(" ")
+                    .filter { it.isNotEmpty() && it !in fillerWords }
+                val matchesTarget = normParts.isEmpty() || normParts.all { part ->
+                    targetTokens.any { targetTok -> tokenMatchesLoosely(part, targetTok) }
+                }
+                WordDiffToken(text = word, isWrong = !matchesTarget)
+            }
+        }
+
+        /**
+         * Lists words from [targetPhrase] missing or replaced in [spokenPhrase].
+         */
+        fun computeMissingWords(spokenPhrase: String, targetPhrase: String): List<String> {
+            val userTokens = normalizeForRepeatMatch(spokenPhrase)
+                .split(" ")
+                .filter { it.isNotEmpty() && it !in fillerWords }
+            val rawTargetWords = targetPhrase.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+            return rawTargetWords.filter { rawWord ->
+                val parts = normalizeForRepeatMatch(rawWord)
+                    .split(" ")
+                    .filter { it.isNotEmpty() && it !in fillerWords }
+                parts.isNotEmpty() && parts.any { part ->
+                    userTokens.none { userTok -> tokenMatchesLoosely(userTok, part) }
+                }
+            }.map { it.trim { ch -> !ch.isLetterOrDigit() && ch != '\'' } }
+                .filter { it.isNotBlank() }
+                .distinct()
+        }
+
+        /**
+         * Returns normalized meaningful tokens from the target phrase so STT can avoid
+         * discarding short single-word repeat attempts (e.g. "thank" from "thank you").
+         */
+        fun extractTargetTokensForStt(targetPhrase: String): Set<String> {
+            val tokens = normalizeForRepeatMatch(targetPhrase)
+                .split(" ")
+                .filter { it.isNotEmpty() && it !in fillerWords }
+            if (tokens.isEmpty()) return emptySet()
+            val meaningful = tokens.filter { it.length >= 2 }
+            return (if (meaningful.isNotEmpty()) meaningful else tokens).toSet()
+        }
+
+        /**
+         * Checks whether a short spoken utterance contains a valid word from [targetPhrase]
+         * (e.g., user says just "thank" when target is "thank you").
+         */
+        fun findMatchedTargetWord(userText: String, targetPhrase: String): String? {
+            val normUser = normalizeForRepeatMatch(userText)
+            val normTarget = normalizeForRepeatMatch(targetPhrase)
+            if (normUser.isEmpty() || normTarget.isEmpty()) return null
+
+            val userTokens = normUser.split(" ").filter { it.isNotEmpty() && it !in fillerWords }
+            val targetTokens = normTarget.split(" ").filter { it.isNotEmpty() && it !in fillerWords }
+            if (userTokens.isEmpty() || targetTokens.isEmpty()) return null
+            if (userTokens.size > 3) return null
+
+            return targetTokens.firstOrNull { targetTok ->
+                (targetTok.length >= 2 || targetTokens.size == 1) &&
+                    userTokens.any { userTok -> tokenMatchesLoosely(userTok, targetTok) }
+            }
+        }
+
+        fun isSingleWordPartOfTarget(userText: String, targetPhrase: String): Boolean =
+            findMatchedTargetWord(userText, targetPhrase) != null
+
+        private fun tokenMatchesLoosely(userToken: String, targetToken: String): Boolean {
+            if (userToken == targetToken) return true
+            if (userToken.length >= 4 && targetToken.length >= 4) {
+                val lenDiff = kotlin.math.abs(userToken.length - targetToken.length)
+                if (lenDiff <= 2 && (userToken.startsWith(targetToken) || targetToken.startsWith(userToken))) {
+                    return true
+                }
+                val dist = levenshteinDistance(userToken, targetToken)
+                val maxAllowed = if (maxOf(userToken.length, targetToken.length) >= 7) 2 else 1
+                if (dist <= maxAllowed) return true
+            }
+            return false
+        }
+
+        private fun levenshteinDistance(a: String, b: String): Int {
+            if (a == b) return 0
+            if (a.isEmpty()) return b.length
+            if (b.isEmpty()) return a.length
+            val prev = IntArray(b.length + 1) { it }
+            val cur = IntArray(b.length + 1)
+            for (i in a.indices) {
+                cur[0] = i + 1
+                for (j in b.indices) {
+                    val cost = if (a[i] == b[j]) 0 else 1
+                    cur[j + 1] = minOf(cur[j] + 1, prev[j + 1] + 1, prev[j] + cost)
+                }
+                cur.copyInto(prev)
+            }
+            return prev[b.length]
+        }
+
+        private val contractionExpansions = mapOf(
+            "im" to "i am",
+            "youre" to "you are",
+            "were" to "we are",
+            "theyre" to "they are",
+            "dont" to "do not",
+            "doesnt" to "does not",
+            "didnt" to "did not",
+            "cant" to "cannot",
+            "wont" to "will not",
+            "isnt" to "is not",
+            "arent" to "are not",
+            "wasnt" to "was not",
+            "werent" to "were not",
+            "couldnt" to "could not",
+            "shouldnt" to "should not",
+            "wouldnt" to "would not",
+            "ive" to "i have",
+            "youve" to "you have",
+            "weve" to "we have",
+            "theyve" to "they have",
+            "gonna" to "going to",
+            "wanna" to "want to",
+            "gotta" to "got to",
+            "cannot" to "can not",
+        )
 
         private fun normalizeForRepeatMatch(raw: String): String {
             val noDiacritics = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFD)
                 .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
-            return noDiacritics
+            val cleaned = noDiacritics
                 .lowercase()
-                .replace(Regex("[^\\p{L}\\p{N}\\s']"), " ")
+                .replace(Regex("['’`]"), "")
+                .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
+            if (cleaned.isEmpty()) return ""
+            return cleaned.split(" ")
+                .joinToString(" ") { token -> contractionExpansions[token] ?: token }
         }
     }
 
@@ -824,25 +979,52 @@ class ChispaApiClient(
             }
             p.pendingRepeatPhrase.isNotBlank() && !p.userMatchedRepeat -> {
                 val attemptNumber = p.repeatAttemptCount + 1
+                val scaffoldWord = com.example.data.model.extractScaffoldingWord(
+                    p.pendingRepeatPhrase,
+                    (attemptNumber - 2).coerceAtLeast(0),
+                )
+                val targetWordConfirmed = p.userMatchedTargetWord && p.matchedTargetWord.isNotBlank()
                 val escalationNote = when {
-                    attemptNumber >= 2 -> "This is attempt #$attemptNumber of 3! Call them out cheekily for dodging or missing the phrase, slow it down slightly, and ask them to repeat it cleanly right now."
-                    else -> "Attempt #1 of 3 failed! Tease them briefly for slipping up and ask them to repeat it right now."
+                    targetWordConfirmed ->
+                        "The learner DID speak a valid word from the target phrase: \"${p.matchedTargetWord}\". Do NOT treat this as silence or failure! Acknowledge it in 1-2 words (e.g. \"Boa.\") and ask ONLY for the full phrase directly: \"Repete: ${p.pendingRepeatPhrase}.\" NO extra text before or after."
+                    attemptNumber >= 2 && scaffoldWord.isNotBlank() ->
+                        "Attempt #$attemptNumber of 3 — ask ONLY for the single key word \"$scaffoldWord\". Be ultra-direct: \"Fala $scaffoldWord.\" NO long explanation, NO extra text before or after."
+                    attemptNumber >= 2 ->
+                        "Attempt #$attemptNumber of 3 — be ultra-direct and ask only: \"Repete: ${p.pendingRepeatPhrase}.\" NO extra text."
+                    else ->
+                        "Ask them to repeat right away with zero fluff: \"Repete: ${p.pendingRepeatPhrase}.\" NO long text before or after."
                 }
                 """
-                PERSISTENT REPEAT CHECK (MAX 3 ATTEMPTS):
-                - You previously corrected the learner and asked them to repeat: "${p.pendingRepeatPhrase}"
+                PERSISTENT REPEAT CHECK (ULTRA-OBJECTIVE — NO FLUFF):
+                - Pending target phrase: "${p.pendingRepeatPhrase}"
                 - $escalationNote
-                - You MUST keep [CERTO] as "${p.pendingRepeatPhrase}" (do NOT drop it yet).
-                - In [DESAFIO], ask them to say "${p.pendingRepeatPhrase}" out loud in ${p.targetLanguageName} RIGHT NOW.
+                - Keep [CERTO] as "${p.pendingRepeatPhrase}".
+                - Keep [ROAST] extremely short (max 4 words, or just "Vai." / "Boa." if target word matched) so TTS jumps straight to the target!
+                - Keep [CORREÇÃO] as none (do NOT pad with long explanation during a repeat drill).
+                - In [DESAFIO], output ONLY the direct short prompt: ${if (targetWordConfirmed || attemptNumber < 2 || scaffoldWord.isBlank()) "\"Repete: ${p.pendingRepeatPhrase}.\"" else "\"Fala $scaffoldWord.\""}
                 """.trimIndent()
             }
             p.userMatchedRepeat && p.justCompletedRepeatPhrase.isNotBlank() -> {
+                val advanceLine = if (p.nextPlannedPhrase.isNotBlank()) {
+                    "- Do NOT ask them to repeat \"${p.justCompletedRepeatPhrase}\" again! Advance IMMEDIATELY to the next ${p.cefrLevel} level phrase: \"${p.nextPlannedPhrase}\".\n- In [DESAFIO], say directly: \"Repete: ${p.nextPlannedPhrase}.\""
+                } else {
+                    "- Do NOT ask them to repeat \"${p.justCompletedRepeatPhrase}\" again! Move directly to a fresh ${p.cefrLevel} phrase."
+                }
                 """
                 REPEAT SUCCESS ON THIS TURN:
-                - The learner repeated the corrected phrase "${p.justCompletedRepeatPhrase}" properly!
+                - The learner nailed "${p.justCompletedRepeatPhrase}"!
                 - Set [HUMOR] to happy.
-                - In [ROAST], celebrate/tease them briefly — then react directly to the CONTENT/IDEA of what they said.
-                - Set [ERRADO] and [CERTO] to none unless they introduced a brand-new clear error.
+                - DINÂMICA DE ACERTO: Give brief genuine praise (max 4-6 words, e.g. "Boa! Mandou bem."), show brief trust, and do NOT drag it out.
+                $advanceLine
+                - Set [ERRADO] and [CERTO] to none so the UI advances immediately to the next exercise (unless the user introduced a brand-new off-context phrase that needs correction).
+                """.trimIndent()
+            }
+            p.consecutiveWins >= 1 -> {
+                """
+                WIN STREAK / DINÂMICA DE ACERTO (streak=${p.consecutiveWins}):
+                - When the learner answers accurately on this turn, DO NOT stay grumpy! Give real praise and approval (even with an edgy personality, show a fierce proud smile).
+                - Show momentary trust with light tension (e.g., "tô confiando em você agora — não estraga essa sequência").
+                - If they do make a mistake now, call out the slip sharply and pull them back to focus.
                 """.trimIndent()
             }
             else -> ""
@@ -949,6 +1131,12 @@ class ChispaApiClient(
             add("- Tutor explanation language (for explanations, corrections & reactions): ${p.explanationLanguageName} (${p.explanationLanguageCode})")
             if (spokenMicNote.isNotEmpty()) add(spokenMicNote)
             add("- CEFR level: ${p.cefrLevel}")
+            val parsedCefr = com.example.data.model.CefrLevel.fromCode(p.cefrLevel)
+            add("- STRICT CEFR LOCK (${parsedCefr.code}): ${com.example.data.model.CefrPhrasePlan.levelDescription(parsedCefr)} Max ~${com.example.data.model.CefrPhrasePlan.maxWordsForLevel(parsedCefr)} words per practice sentence. EVERY phrase you ask the learner to repeat in [CERTO] or [DESAFIO] — INCLUDING context-based phrases — MUST strictly stay at level ${parsedCefr.code} (never jump above ${parsedCefr.code}!).")
+            if (p.nextPlannedPhrase.isNotBlank() && p.pendingRepeatPhrase.isBlank()) {
+                add("- NEXT PLANNED ${parsedCefr.code} EXERCISE: \"${p.nextPlannedPhrase}\". ALTERNATION RULE: If the learner speaks off-context or makes an error, create ONE personalized ${parsedCefr.code} phrase from what they said and put it in [CERTO] + \"Repete: <frase>.\". If they get it right or stay accurate, NEVER repeat a mastered phrase — move straight to \"${p.nextPlannedPhrase}\".")
+            }
+            add(com.example.data.model.buildUserProfilePromptBlock(p.userName, p.userGender))
             add("- Roast intensity: ${p.roastIntensity.name} — $intensityGuidance")
             add(situationSection)
             add(grammarSection)
@@ -965,6 +1153,8 @@ class ChispaApiClient(
             add("Instructions:")
             addAll(liveConvInstructions)
             add("- STRICT LANGUAGE SEPARATION: Write explanations, corrections, and reactions ([ROAST] and [CORREÇÃO]) in ${p.explanationLanguageName} (${p.explanationLanguageCode}). Keep ONLY the study phrases, wrong/corrected snippets ([ERRADO] and [CERTO]), and practice examples in ${p.targetLanguageName} (${p.targetLanguageCode}) wrapped in double quotes so TTS reads them with the right target accent. NEVER switch the explanation language to match the study language or voice locale.")
+            add("- STT TOLERANCE RULE (IGNORE PUNCTUATION & ACCENTS): The input comes from voice speech-to-text! NEVER mark the learner wrong for missing commas, periods, question marks, accents/diacritics, capitalization, apostrophes, contractions (e.g. I'm vs I am, don't vs do not), or harmless STT spelling slips. If the spoken words mean the same thing except for punctuation/accents, treat it as CORRECT ([ERRADO] none, [CERTO] none, [HUMOR] happy).")
+            add("- CLEAR ERROR PINPOINT RULE: ONLY when the learner makes a real spoken error (wrong/missing word or grammar), put the EXACT wrong snippet they said in [ERRADO], the right phrase in [CERTO], and make it immediately clear what they got wrong (e.g. \"Você disse 'X', o certo é 'Y'.\").")
             add("- NATIVE-LANGUAGE INPUT & ANSWER-TO-TARGET RULE: Whenever the learner answers your question or speaks a phrase in ${p.explanationLanguageName} or ${p.nativeLanguageName} (instead of ${p.targetLanguageName}), react in ${p.explanationLanguageName}, put the natural translation of THAT EXACT answer in [CERTO] (in ${p.targetLanguageName}), optionally mention one casual/native alternative in [CORREÇÃO], and ask them in [DESAFIO] to repeat [CERTO] in ${p.targetLanguageName} out loud!")
             if (!p.heavySwearModeEnabled) {
                 add("- INFORMAL, SLANG & DISRESPECTFUL REGISTER RULE: If the learner uses informal slang, blunt speech, sarcasm, or disrespectful/rude phrasing (in either language), do NOT just lecture or ignore it — turn it into a real-world language lesson! Put how a native speaker actually says that informal/blunt line in ${p.targetLanguageName} inside [CERTO] (respecting any active admin filter restrictions), briefly contrast it with a more polite version in [CORREÇÃO], and keep the banter moving.")
@@ -1027,9 +1217,9 @@ class ChispaApiClient(
                 )
                 add(
                     if (p.heavySwearModeEnabled) {
-                        "[DESAFIO] If [CERTO] is NOT none, order them bluntly in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} now. If [CERTO] is none, drop ONE direct next step."
+                        "[DESAFIO] If [CERTO] is NOT none, be ultra-direct with ZERO extra text: \"Fala <palavra>.\" or \"Repete: <frase de [CERTO]>.\". If [CERTO] is none, drop ONE direct next step."
                     } else {
-                        "[DESAFIO] If [CERTO] is NOT none, ask the learner in ${p.explanationLanguageName} to repeat that EXACT [CERTO] phrase in ${p.targetLanguageName} out loud right now. If [CERTO] is none, drop a playful follow-up prompt keeping the practice sentence in ${p.targetLanguageName}."
+                        "[DESAFIO] If [CERTO] is NOT none, be ultra-direct with ZERO fluff before or after: \"Fala <palavra>.\" (when scaffolding a single word) or \"Repete: <frase de [CERTO]>.\". If [CERTO] is none, drop a short follow-up prompt keeping the practice sentence in ${p.targetLanguageName}."
                     },
                 )
             }
@@ -1428,20 +1618,39 @@ class ChispaApiClient(
 
         // Persistent repeat enforcement (up to 3 attempts total) when the learner didn't repeat the corrected phrase
         if (pendingTarget.isNotEmpty() && !p.userMatchedRepeat) {
-            val attemptNumber = p.repeatAttemptCount + 1
-            val roast = when {
-                attemptNumber >= 2 -> "Tentativa $attemptNumber de 3! Chegou perto, mas ainda não saiu \"$pendingTarget\"."
-                userSnippet.isNotEmpty() -> "Boa tentativa falando \"$userSnippet\", mas tenta repetir a frase certa primeiro!"
-                else -> "Quase! Ainda faltou soltar a frase certa."
+            if (p.userMatchedTargetWord && p.matchedTargetWord.isNotBlank()) {
+                val roast = "Boa."
+                val nextChallenge = "Repete: \"$pendingTarget\"."
+                return TutorReply(
+                    correction = "",
+                    roast = roast,
+                    nextChallenge = nextChallenge,
+                    spokenText = stripMarkdownForSpeech("$roast $nextChallenge"),
+                    xpAwarded = 6,
+                    isPlaceholder = true,
+                    mood = FlameMood.HAPPY,
+                    wrongPhrase = "",
+                    suggestedPhrase = pendingTarget,
+                )
             }
-            val correction = "Continue focado na forma correta: \"$pendingTarget\"."
-            val nextChallenge = "Repita agora em ${p.targetLanguageName}: \"$pendingTarget\"."
+            val attemptNumber = p.repeatAttemptCount + 1
+            val scaffoldWord = com.example.data.model.extractScaffoldingWord(
+                pendingTarget,
+                (attemptNumber - 2).coerceAtLeast(0),
+            )
+            val useWordScaffold = attemptNumber >= 2 && scaffoldWord.isNotBlank()
+            val roast = if (useWordScaffold) "Vai de uma palavra." else "De novo."
+            val nextChallenge = if (useWordScaffold) {
+                "Fala \"$scaffoldWord\"."
+            } else {
+                "Repete: \"$pendingTarget\"."
+            }
             val mood = if (attemptNumber >= 2) FlameMood.CURIOUS else FlameMood.ANGRY
             return TutorReply(
-                correction = correction,
+                correction = "",
                 roast = roast,
                 nextChallenge = nextChallenge,
-                spokenText = stripMarkdownForSpeech("$roast $correction $nextChallenge"),
+                spokenText = stripMarkdownForSpeech(nextChallenge),
                 xpAwarded = 4,
                 isPlaceholder = true,
                 mood = mood,
@@ -1450,24 +1659,32 @@ class ChispaApiClient(
             )
         }
 
-        // Learner finally repeated the corrected phrase!
+        // Learner finally repeated the corrected phrase! Advance immediately to the next level exercise.
         if (p.userMatchedRepeat && p.justCompletedRepeatPhrase.isNotBlank()) {
             val completed = p.justCompletedRepeatPhrase
+            val nextTarget = p.nextPlannedPhrase.trim()
             val roast = when (p.roastIntensity) {
-                RoastIntensity.PLAYFUL -> "Boa! Agora sim \"$completed\" saiu limpo!"
-                RoastIntensity.SURGICAL -> "Repetição limpa em \"$completed\". Bora pra próxima!"
-                RoastIntensity.SPICY -> "Olha só, \"$completed\" saiu redondinho!"
+                RoastIntensity.PLAYFUL -> "Boa! \"$completed\" saiu limpo."
+                RoastIntensity.SURGICAL -> "Acertou \"$completed\". Próxima!"
+                RoastIntensity.SPICY -> "Mandou bem em \"$completed\". Bora avançar!"
             }
-            val correction = "Pronúncia e estrutura aprovadas em \"$completed\"."
-            val nextChallenge = "Now defend your point — are you really sticking with \"$completed\"?"
+            val nextChallenge = if (nextTarget.isNotBlank() &&
+                !nextTarget.equals(completed, ignoreCase = true)
+            ) {
+                "Repete: \"$nextTarget\"."
+            } else {
+                "Me fala agora algo novo em ${p.targetLanguageName}."
+            }
             return TutorReply(
-                correction = correction,
+                correction = "",
                 roast = roast,
                 nextChallenge = nextChallenge,
-                spokenText = stripMarkdownForSpeech("$roast $correction $nextChallenge"),
+                spokenText = stripMarkdownForSpeech("$roast $nextChallenge"),
                 xpAwarded = 20,
                 isPlaceholder = true,
                 mood = FlameMood.HAPPY,
+                wrongPhrase = "",
+                suggestedPhrase = "",
             )
         }
 
@@ -1778,6 +1995,7 @@ class ChispaApiClient(
         heavySwearModeEnabled: Boolean = false,
         heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
         blockProfanity: Boolean = false,
+        focusedTaskContext: String = "",
     ): com.example.data.model.TaskAssistantResult = withContext(Dispatchers.IO) {
         val cleanInput = userText.trim()
         if (cleanInput.isEmpty()) {
@@ -1882,15 +2100,17 @@ class ChispaApiClient(
             calendarSummary,
             "Current user tasks with FULL metadata:",
             tasksBlock,
+            focusedTaskContext,
+            com.example.data.repository.TaskContextResolver.PRECISION_AND_CONTEXT_RULES,
             "When possible, output ONLY a valid JSON object (no code fences, no extra prose) with this exact schema:",
             "{\"reply\":\"natural conversational reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"expiresAtDateIso\":null,\"durationMinutes\":null,\"scheduleType\":\"fixed|relative\",\"startTime\":null,\"recurrenceType\":null,\"recurrenceInterval\":null,\"recurrenceDays\":[],\"recurrencePhrase\":null,\"noteText\":null,\"enabled\":null,\"count\":null,\"allowFixedOnOtherDays\":null,\"alarmTime\":null,\"alarmDate\":null,\"alarmInMinutes\":null,\"idleMinutes\":null,\"playSound\":null,\"voiceAi\":null,\"notifyPhone\":null,\"checkSchedule\":null,\"checkOnePending\":null,\"listTop5Pending\":null,\"giveSermon\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
             "IMPORTANT CREATION & MULTI-TURN RULES:",
-            "- SIMPLE MODE ('modo simples' or quick simple request like 'cria tarefa X'): immediately emit action 'create' with mode='simple', clean title, optional priority/dueDateIso/expiresAtDateIso/durationMinutes/scheduleType/startTime/recurrencePhrase.",
-            "- COMPLETE MODE ('modo completo'): a task needs title + description + requirements (list of concrete steps/rules) + optional dueDateIso/expiresAtDateIso/durationMinutes/scheduleType/priority.",
-            "  * If the user asks to create in 'modo completo' WITHOUT providing description/requirements yet, DO NOT create prematurely — ask briefly for description and requirements (and mention they can say 'preenche automaticamente' if they prefer). Return actions: [].",
+            "- SIMPLE/DEFAULT CREATION: Immediately emit action 'create' using what the user already said and fill missing optional fields with sensible defaults (confirm after creating; ask at most 1 essential missing thing only if you cannot infer it).",
+            "- COMPLETE MODE ('modo completo'): a task needs title + description + requirements.",
+            "  * If the user asks to create in 'modo completo' without description/requirements yet, ask ONLY for what is missing (never ask them to repeat the title) and mention they can say 'preenche automaticamente'. Return actions: [].",
             "  * If the user says 'preenche automaticamente', 'completa pra mim', 'escolhe você', or provides the details, emit action 'create' with mode='complete', a clear description, and 2-4 practical requirements in the 'requirements' array!",
-            "- MANDATORY POST-CREATE FOLLOW-UP: Whenever you emit a 'create' action, your 'reply' MUST confirm the task was created AND ask the user if they want to: (1) fazer a tarefa agora, (2) apenas registrar, ou (3) ver quais tarefas estão mais pendentes. If the user later says they want to do it now, ask whether you can start it right now OR set an alarm to start in N minutes (and whether they want just a notification/alert when it rings).",
-            "- STRICT EXPLICIT-START RULE: NEVER emit action 'start' automatically! Only emit 'start' when the user explicitly asks to start the task right now (e.g., 'inicia X', 'pode iniciar agora', 'começa X').",
+            "- MANDATORY POST-CREATE FOLLOW-UP: Whenever you emit a 'create' action, your 'reply' MUST confirm the task was created AND ask briefly if they want to fazer agora, apenas registrar ou ver as pendentes.",
+            "- STRICT EXPLICIT-START RULE: NEVER emit action 'start' on creation or unasked! Only emit 'start' when the user asks to start ('inicia', 'inicia X', 'começa', 'pode iniciar agora'). If they just say 'inicia' / 'começa' and there is a FOCO ATUAL or obvious single task, start that task.",
             "- CALENDAR & RECURRENCES: Support creating or updating routines via startTime ('HH:mm') and recurrencePhrase (e.g., 'toda segunda e quarta às 9h', 'a cada 10 dias', 'a cada 4 horas', 'todo dia', '1x por mês', '1x por ano') OR structured recurrenceType (none|daily|weekdays|every_x_days|every_x_hours|monthly|yearly), recurrenceInterval, recurrenceDays (ISO 1=Seg..7=Dom).",
             "- WEEK SCHEDULING PROPOSAL ('agenda minha semana', 'organiza minha semana', 'planeja minha semana'): Emit action 'propose_week_schedule' (NEVER overwrite fixed tasks without asking!). The system will compute the conflict-free plan using existing calendar events, routines, and preferred user hours, show a summary, and ask for explicit confirmation before applying.",
             "- RELATIVE ALARMS & DURATION: When the user says 'daqui a N minutos' / 'em N min', emit 'configure_alarm' with alarmInMinutes=N, enabled=true (and taskId/title if referring to a task). When the user gives a task duration (e.g. 'duração de 30 minutos'), set durationMinutes=30 on create/update.",
@@ -2007,6 +2227,7 @@ class ChispaApiClient(
             "semana", "rotina", "recorrên", "recorren", "todo dia", "toda ", "a cada ", "pack", "diári", "diari",
             "alarme", "backtime", "sermão", "sermao", "configura", "horário", "horario", "duraç", "durac",
             "categoria", "link", "subtarefa", "plano", "listar tudo", "todas as tarefas",
+            "melhoria", "vitrine", "bloque", "ponto",
         )
         return keywords.any { it in lower }
     }
@@ -2015,12 +2236,13 @@ class ChispaApiClient(
         val lower = userText.lowercase()
         val actionVerbs = listOf(
             "cria", "criar", "adiciona", "adicionar", "nova tarefa", "novo pack", "pack ",
-            "conclu", "finaliz", "marcar", "desmarc", "reabr", "exclu", "apag", "remov",
-            "edit", "mudar", "alter", "renome", "inici", "começ", "comec", "paus", "parar ",
+            "conclu", "complet", "termin", "finaliz", "marcar", "desmarc", "reabr", "exclu", "apag", "remov",
+            "edit", "mudar", "alter", "renome", "inici", "começ", "comec", "paus", "parar ", "retom", "continu",
             "reinici", "reset", "agend", "marcar alarme", "alarme", "daqui a", "lembrete",
             "ativa", "desativa", "liga", "desliga", "modo diário", "modo diario", "sermão", "sermao",
             "rotina", "toda ", "todo dia", "a cada ", "planeja minha semana", "organiza minha semana",
-            "nota ", "anota", "observaç", "observac",
+            "nota ", "anota", "observaç", "observac", "requisito", "aquela", "essa", "a de ", "o de ",
+            "adia", "feito", "pronto",
         )
         return actionVerbs.any { it in lower }
     }
@@ -2069,6 +2291,8 @@ class ChispaApiClient(
         heavySwearModeEnabled: Boolean = false,
         heavySwearLevel: SwearModeLevel = SwearModeLevel.SUPER_HEAVY,
         blockProfanity: Boolean = false,
+        pointsContext: String = "",
+        focusedTaskContext: String = "",
         onFirstToken: () -> Unit = {},
         onSentence: (String) -> Unit = {},
     ): Pair<com.example.data.model.TaskAssistantResult, Boolean> = withContext(Dispatchers.IO) {
@@ -2108,11 +2332,13 @@ class ChispaApiClient(
                 "Begin ALWAYS with one short, direct first sentence (at most 10-12 words) before adding details.",
                 "Keep reply concise and spoken (1-3 sentences, NO markdown, NO asterisks, NO emojis).",
                 "Now: $nowDateStr $nowTimeStr | $modeLine",
+                focusedTaskContext,
                 "Tasks (compact):\n$compactTasks",
-                "STRICT EXPLICIT-START RULE: NEVER emit action 'start' unless the user explicitly asks to start the task right now.",
+                com.example.data.repository.TaskContextResolver.PRECISION_AND_CONTEXT_RULES,
+                "STRICT EXPLICIT-START RULE: NEVER emit action 'start' on creation or unasked. If the user says 'inicia', 'começa', or 'pode iniciar' referring to the focused/obvious task, emit 'start' for that taskId.",
                 "Output ONLY valid JSON (no fences): {\"reply\":\"spoken reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"durationMinutes\":null,\"alarmInMinutes\":null,\"alarmTime\":null,\"enabled\":null,\"count\":null}]}",
                 "For casual conversation, answer warmly and naturally with \"actions\":[].",
-            ).joinToString("\n")
+            ).filter { it.isNotBlank() }.joinToString("\n")
         } else {
             val tasksBlock = if (currentTasks.isEmpty()) {
                 "(Nenhuma tarefa salva ainda.)"
@@ -2160,11 +2386,18 @@ class ChispaApiClient(
                 "Begin ALWAYS with one short, direct first sentence (at most 10-12 words) before adding details.",
                 "Keep reply natural and spoken (1-4 short sentences, NO markdown, NO asterisks, NO emojis).",
                 "Now: $nowDateStr $nowTimeStr | Diário=${dailyMode?.enabled == true}(qtd=${dailyMode?.tasksPerDay ?: 3}) | $packsLine | Sermão=${sermonMode?.enabled == true} | Backtime=$backtimeNext",
+                focusedTaskContext,
                 "Tasks:\n$tasksBlock",
-                "Rules: NEVER emit 'start' unless explicitly asked. 'create' must ask if user wants to do it now, just save, or see pending. 'create_pack' never auto-activates. 'propose_week_schedule' never overwrites fixed tasks without asking. For relative alarms ('daqui a N minutos'), set alarmInMinutes=N and state exact ring time.",
+                com.example.data.repository.TaskContextResolver.PRECISION_AND_CONTEXT_RULES,
+                "Rules: NEVER emit 'start' unasked (if user says 'inicia'/'começa' referring to the focused/obvious task, emit 'start'). 'create' fills sensible defaults and confirms briefly. 'create_pack' never auto-activates. 'propose_week_schedule' never overwrites fixed tasks without asking. For relative alarms ('daqui a N minutos'), set alarmInMinutes=N and state exact ring time.",
                 "Output ONLY valid JSON (no fences): {\"reply\":\"spoken reply\",\"actions\":[{\"type\":\"create|complete|uncomplete|delete|update|start|stop|reset|inspect|list|add_note|daily_mode|set_daily_count|configure_alarm|configure_sermon|propose_week_schedule|create_pack|none\",\"taskId\":null,\"title\":null,\"newTitle\":null,\"notes\":null,\"description\":null,\"requirements\":[],\"mode\":\"simple|complete\",\"priority\":\"LOW|MEDIUM|HIGH\",\"dueDateIso\":null,\"expiresAtDateIso\":null,\"durationMinutes\":null,\"scheduleType\":\"fixed|relative\",\"startTime\":null,\"recurrenceType\":null,\"recurrenceInterval\":null,\"recurrenceDays\":[],\"recurrencePhrase\":null,\"noteText\":null,\"enabled\":null,\"count\":null,\"allowFixedOnOtherDays\":null,\"alarmTime\":null,\"alarmDate\":null,\"alarmInMinutes\":null,\"idleMinutes\":null,\"playSound\":null,\"voiceAi\":null,\"notifyPhone\":null,\"checkSchedule\":null,\"checkOnePending\":null,\"listTop5Pending\":null,\"giveSermon\":null,\"packName\":null,\"packDurationDays\":null,\"packTaskTitles\":[]}]}",
-            ).joinToString("\n")
+            ).filter { it.isNotBlank() }.joinToString("\n")
         }.let { basePrompt ->
+            val withPoints = if (pointsContext.isNotBlank()) {
+                basePrompt + "\n" + pointsContext
+            } else {
+                basePrompt
+            }
             if (heavySwearModeEnabled) {
                 val recentAssistantReplies = history
                     .filter { it.role.equals("assistant", ignoreCase = true) }
@@ -2177,10 +2410,10 @@ class ChispaApiClient(
                     blockProfanity = blockProfanity,
                     explicitRoastRequested = explicitRoast,
                 )
-                swearBlock + "\n" + basePrompt +
-                    "\nREMINDER: MODO XINGAMENTO ${heavySwearLevel.label.uppercase()} takes top priority inside 'reply'. Keep it short, dry, non-meta, and direct."
+                swearBlock + "\n" + withPoints +
+                    "\nREMINDER: MODO XINGAMENTO ${heavySwearLevel.label.uppercase()} takes top priority inside 'reply'. Keep it short, dry, non-meta, and direct. When the user loses points, roast them accordingly."
             } else {
-                basePrompt
+                withPoints
             }
         }
 
@@ -3075,5 +3308,49 @@ class ChispaApiClient(
             if (parsed.size >= 2) return@withContext parsed
         }
         emptyList()
+    }
+
+    /**
+     * Generates a short, funny, fast-switching silence banter script among 2..3 active
+     * characters using strict `[NOME] fala` tags for multi-voice Kokoro TTS playback.
+     */
+    suspend fun generateRosterSilenceBanter(
+        activeCharacters: List<com.example.data.model.TutorCharacterSpec>,
+        recentLines: List<String>,
+        userName: String,
+        userGender: com.example.data.model.UserGender,
+        rotationSeed: Int,
+    ): List<com.example.data.model.NamedDialogueTurn> = withContext(Dispatchers.IO) {
+        if (activeCharacters.size < 2) {
+            return@withContext com.example.data.model.SilenceBanterBank.pickFallbackScene(
+                activeCharacters = activeCharacters,
+                rotationSeed = rotationSeed,
+            )
+        }
+        val prompt = com.example.data.model.SilenceBanterBank.buildSilenceBanterPrompt(
+            activeCharacters = activeCharacters,
+            recentLines = recentLines,
+            userName = userName,
+            userGender = userGender,
+            rotationSeed = rotationSeed,
+        )
+        val raw = callQwen(
+            messages = listOf(
+                ChatHistoryTurn("system", prompt),
+                ChatHistoryTurn("user", "Gere agora a cena curta entre os personagens usando apenas [NOME] fala."),
+            ),
+            temperature = 0.92,
+            maxTokens = 280,
+        )
+        if (!raw.isNullOrBlank()) {
+            val parsed = com.example.data.model.parseNamedDialogueTurns(raw, activeCharacters)
+            if (parsed.size >= 2) {
+                return@withContext parsed.take(6)
+            }
+        }
+        com.example.data.model.SilenceBanterBank.pickFallbackScene(
+            activeCharacters = activeCharacters,
+            rotationSeed = rotationSeed,
+        )
     }
 }

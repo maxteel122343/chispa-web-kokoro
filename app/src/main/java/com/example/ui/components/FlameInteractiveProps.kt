@@ -42,78 +42,210 @@ fun FirewoodPropArt(
     size: Dp = 54.dp,
     highlightGlow: Boolean = false,
     tiltDeg: Float = 0f,
+    equippedItemId: String = "WOOD",
     modifier: Modifier = Modifier,
 ) {
-    val bgAlpha = if (highlightGlow) 0.22f else 0.10f
-    val borderAlpha = if (highlightGlow) 0.58f else 0.20f
+    val isCharcoal = equippedItemId == "CHARCOAL"
+    val isSuperCoal = equippedItemId == "SUPER_COAL"
+    val isPepper = equippedItemId == "PEPPER_EMBER"
+    val isResin = equippedItemId == "RESIN_OIL"
+    val bgBase = when {
+        isSuperCoal -> Color(0xFFEF4444)
+        isCharcoal -> Color(0xFF475569)
+        isPepper -> Color(0xFFDC2626)
+        isResin -> Color(0xFFF59E0B)
+        else -> Color(0xFFFB923C)
+    }
+    val borderBase = when {
+        isSuperCoal -> Color(0xFFFCA5A5)
+        isCharcoal -> Color(0xFF94A3B8)
+        isPepper -> Color(0xFFFDBA74)
+        isResin -> Color(0xFFFDE68A)
+        else -> Color(0xFFFDBA74)
+    }
+    val desc = when {
+        isSuperCoal -> "Arrastar carvão vulcânico para alimentar o fogo"
+        isCharcoal -> "Arrastar carvão para alimentar o fogo"
+        isPepper -> "Arrastar pimenta em brasa para alimentar o fogo"
+        isResin -> "Arrastar óleo de resina para alimentar o fogo"
+        else -> "Arrastar lenha para alimentar o fogo"
+    }
+    val bgAlpha = if (highlightGlow) 0.24f else 0.12f
+    val borderAlpha = if (highlightGlow) 0.62f else 0.26f
     Box(
         modifier = modifier
             .size(size)
             .background(
-                color = Color(0xFFFB923C).copy(alpha = bgAlpha),
+                color = bgBase.copy(alpha = bgAlpha),
                 shape = RoundedCornerShape(16.dp),
             )
             .border(
                 width = 1.dp,
-                color = Color(0xFFFDBA74).copy(alpha = borderAlpha),
+                color = borderBase.copy(alpha = borderAlpha),
                 shape = RoundedCornerShape(16.dp),
             )
-            .semantics { contentDescription = "Arrastar lenha para alimentar o fogo" },
+            .semantics { contentDescription = desc },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = this.size.width
             val h = this.size.height
             rotate(degrees = tiltDeg, pivot = Offset(w / 2f, h / 2f)) {
-                // Back log
-                rotate(degrees = -16f, pivot = Offset(w * 0.5f, h * 0.5f)) {
-                    drawRoundRect(
-                        color = Color(0xFF78350F),
-                        topLeft = Offset(w * 0.16f, h * 0.38f),
-                        size = Size(w * 0.68f, h * 0.21f),
-                        cornerRadius = CornerRadius(h * 0.08f, h * 0.08f),
-                    )
-                    // Grain highlight
-                    drawLine(
-                        color = Color(0xFFB45309).copy(alpha = 0.7f),
-                        start = Offset(w * 0.28f, h * 0.45f),
-                        end = Offset(w * 0.72f, h * 0.45f),
-                        strokeWidth = 2.dp.toPx(),
-                        cap = StrokeCap.Round,
-                    )
-                }
-                // Front crossed log
-                rotate(degrees = 18f, pivot = Offset(w * 0.5f, h * 0.56f)) {
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(Color(0xFFB45309), Color(0xFF7C2D12)),
-                            startY = h * 0.44f,
-                            endY = h * 0.66f,
-                        ),
-                        topLeft = Offset(w * 0.16f, h * 0.44f),
-                        size = Size(w * 0.68f, h * 0.22f),
-                        cornerRadius = CornerRadius(h * 0.08f, h * 0.08f),
-                    )
-                    // Cut log ring end
-                    drawOval(
-                        color = Color(0xFFFED7AA),
-                        topLeft = Offset(w * 0.74f, h * 0.45f),
-                        size = Size(w * 0.12f, h * 0.20f),
-                    )
-                    drawOval(
-                        color = Color(0xFF92400E).copy(alpha = 0.65f),
-                        topLeft = Offset(w * 0.77f, h * 0.49f),
-                        size = Size(w * 0.06f, h * 0.12f),
-                        style = Stroke(width = 1.dp.toPx()),
-                    )
-                }
-                // Subtle warm spark dot if glowing
-                if (highlightGlow) {
-                    drawCircle(
-                        color = Color(0xFFFDE68A),
-                        radius = 3.dp.toPx(),
-                        center = Offset(w * 0.50f, h * 0.26f),
-                    )
+                when {
+                    isCharcoal || isSuperCoal -> {
+                        val rockColor = if (isSuperCoal) Color(0xFF1F1721) else Color(0xFF1E293B)
+                        val rockMid = if (isSuperCoal) Color(0xFF3F1D26) else Color(0xFF334155)
+                        val crackColor = if (isSuperCoal) Color(0xFFFF6B35) else Color(0xFFFB923C)
+                        val glowColor = if (isSuperCoal) Color(0xFFFDE047) else Color(0xFFFDBA74)
+                        // Main chunk
+                        val chunk = Path().apply {
+                            moveTo(w * 0.24f, h * 0.68f)
+                            lineTo(w * 0.20f, h * 0.44f)
+                            lineTo(w * 0.42f, h * 0.24f)
+                            lineTo(w * 0.72f, h * 0.30f)
+                            lineTo(w * 0.80f, h * 0.56f)
+                            lineTo(w * 0.60f, h * 0.76f)
+                            close()
+                        }
+                        drawPath(
+                            path = chunk,
+                            brush = Brush.linearGradient(
+                                colors = listOf(rockMid, rockColor),
+                                start = Offset(w * 0.2f, h * 0.2f),
+                                end = Offset(w * 0.8f, h * 0.8f),
+                            ),
+                        )
+                        // Facet highlight
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.16f),
+                            start = Offset(w * 0.28f, h * 0.42f),
+                            end = Offset(w * 0.48f, h * 0.28f),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        // Glowing ember cracks
+                        drawLine(
+                            color = crackColor,
+                            start = Offset(w * 0.34f, h * 0.58f),
+                            end = Offset(w * 0.56f, h * 0.48f),
+                            strokeWidth = (if (isSuperCoal) 2.4f else 1.8f).dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        drawLine(
+                            color = glowColor,
+                            start = Offset(w * 0.56f, h * 0.48f),
+                            end = Offset(w * 0.66f, h * 0.62f),
+                            strokeWidth = 1.6.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        if (isSuperCoal || highlightGlow) {
+                            drawCircle(
+                                color = glowColor,
+                                radius = (if (isSuperCoal) 3.4f else 2.6f).dp.toPx(),
+                                center = Offset(w * 0.46f, h * 0.22f),
+                            )
+                        }
+                    }
+                    isPepper -> {
+                        val pod = Path().apply {
+                            moveTo(w * 0.34f, h * 0.32f)
+                            quadraticTo(w * 0.68f, h * 0.28f, w * 0.72f, h * 0.58f)
+                            quadraticTo(w * 0.56f, h * 0.82f, w * 0.30f, h * 0.74f)
+                            quadraticTo(w * 0.22f, h * 0.50f, w * 0.34f, h * 0.32f)
+                            close()
+                        }
+                        drawPath(
+                            path = pod,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color(0xFFEF4444), Color(0xFF991B1B)),
+                                startY = h * 0.28f,
+                                endY = h * 0.80f,
+                            ),
+                        )
+                        drawLine(
+                            color = Color(0xFF22C55E),
+                            start = Offset(w * 0.36f, h * 0.32f),
+                            end = Offset(w * 0.26f, h * 0.18f),
+                            strokeWidth = 3.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        drawCircle(
+                            color = Color(0xFFFDE047),
+                            radius = 2.6.dp.toPx(),
+                            center = Offset(w * 0.58f, h * 0.42f),
+                        )
+                    }
+                    isResin -> {
+                        val drop = Path().apply {
+                            moveTo(w * 0.50f, h * 0.20f)
+                            quadraticTo(w * 0.78f, h * 0.52f, w * 0.68f, h * 0.72f)
+                            quadraticTo(w * 0.50f, h * 0.84f, w * 0.32f, h * 0.72f)
+                            quadraticTo(w * 0.22f, h * 0.52f, w * 0.50f, h * 0.20f)
+                            close()
+                        }
+                        drawPath(
+                            path = drop,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color(0xFFFDE047), Color(0xFFD97706)),
+                                startY = h * 0.20f,
+                                endY = h * 0.82f,
+                            ),
+                        )
+                        drawOval(
+                            color = Color.White.copy(alpha = 0.45f),
+                            topLeft = Offset(w * 0.38f, h * 0.46f),
+                            size = Size(w * 0.10f, h * 0.16f),
+                        )
+                    }
+                    else -> {
+                        // Back log
+                        rotate(degrees = -16f, pivot = Offset(w * 0.5f, h * 0.5f)) {
+                            drawRoundRect(
+                                color = Color(0xFF78350F),
+                                topLeft = Offset(w * 0.16f, h * 0.38f),
+                                size = Size(w * 0.68f, h * 0.21f),
+                                cornerRadius = CornerRadius(h * 0.08f, h * 0.08f),
+                            )
+                            drawLine(
+                                color = Color(0xFFB45309).copy(alpha = 0.7f),
+                                start = Offset(w * 0.28f, h * 0.45f),
+                                end = Offset(w * 0.72f, h * 0.45f),
+                                strokeWidth = 2.dp.toPx(),
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                        // Front crossed log
+                        rotate(degrees = 18f, pivot = Offset(w * 0.5f, h * 0.56f)) {
+                            drawRoundRect(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(Color(0xFFB45309), Color(0xFF7C2D12)),
+                                    startY = h * 0.44f,
+                                    endY = h * 0.66f,
+                                ),
+                                topLeft = Offset(w * 0.16f, h * 0.44f),
+                                size = Size(w * 0.68f, h * 0.22f),
+                                cornerRadius = CornerRadius(h * 0.08f, h * 0.08f),
+                            )
+                            drawOval(
+                                color = Color(0xFFFED7AA),
+                                topLeft = Offset(w * 0.74f, h * 0.45f),
+                                size = Size(w * 0.12f, h * 0.20f),
+                            )
+                            drawOval(
+                                color = Color(0xFF92400E).copy(alpha = 0.65f),
+                                topLeft = Offset(w * 0.77f, h * 0.49f),
+                                size = Size(w * 0.06f, h * 0.12f),
+                                style = Stroke(width = 1.dp.toPx()),
+                            )
+                        }
+                        if (highlightGlow) {
+                            drawCircle(
+                                color = Color(0xFFFDE68A),
+                                radius = 3.dp.toPx(),
+                                center = Offset(w * 0.50f, h * 0.26f),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -212,6 +344,9 @@ fun FallingFuelArt(
         FuelDropKind.PAPER -> 48.dp
         FuelDropKind.TWIG -> 50.dp
         FuelDropKind.LOG -> 52.dp
+        FuelDropKind.CHARCOAL -> 52.dp
+        FuelDropKind.RESIN_OIL -> 50.dp
+        FuelDropKind.SUPER_COAL -> 56.dp
     }
     Box(
         modifier = modifier
@@ -230,6 +365,9 @@ fun FallingFuelArt(
                             FuelDropKind.PAPER -> Color(0xFFFDE68A).copy(alpha = glowAlpha)
                             FuelDropKind.TWIG -> Color(0xFFFDBA74).copy(alpha = glowAlpha)
                             FuelDropKind.LOG -> Color(0xFFFB923C).copy(alpha = glowAlpha + 0.08f)
+                            FuelDropKind.CHARCOAL -> Color(0xFFFB923C).copy(alpha = glowAlpha + 0.10f)
+                            FuelDropKind.RESIN_OIL -> Color(0xFFFDE047).copy(alpha = glowAlpha + 0.10f)
+                            FuelDropKind.SUPER_COAL -> Color(0xFFEF4444).copy(alpha = glowAlpha + 0.14f)
                         },
                         Color.Transparent,
                     ),
@@ -294,6 +432,46 @@ fun FallingFuelArt(
                             topLeft = Offset(w * 0.77f, h * 0.42f),
                             size = Size(w * 0.08f, h * 0.18f),
                             style = Stroke(width = 1.dp.toPx()),
+                        )
+                    }
+                    FuelDropKind.CHARCOAL, FuelDropKind.SUPER_COAL -> {
+                        val isSuper = kind == FuelDropKind.SUPER_COAL
+                        val chunk = Path().apply {
+                            moveTo(w * 0.22f, h * 0.70f)
+                            lineTo(w * 0.18f, h * 0.42f)
+                            lineTo(w * 0.44f, h * 0.22f)
+                            lineTo(w * 0.76f, h * 0.30f)
+                            lineTo(w * 0.82f, h * 0.58f)
+                            lineTo(w * 0.58f, h * 0.78f)
+                            close()
+                        }
+                        drawPath(
+                            path = chunk,
+                            color = if (isSuper) Color(0xFF2B1118) else Color(0xFF1E293B),
+                        )
+                        drawLine(
+                            color = if (isSuper) Color(0xFFFDE047) else Color(0xFFFB923C),
+                            start = Offset(w * 0.34f, h * 0.58f),
+                            end = Offset(w * 0.62f, h * 0.44f),
+                            strokeWidth = (if (isSuper) 2.5f else 1.8f).dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                    FuelDropKind.RESIN_OIL -> {
+                        val drop = Path().apply {
+                            moveTo(w * 0.50f, h * 0.18f)
+                            quadraticTo(w * 0.78f, h * 0.52f, w * 0.68f, h * 0.74f)
+                            quadraticTo(w * 0.50f, h * 0.84f, w * 0.32f, h * 0.74f)
+                            quadraticTo(w * 0.22f, h * 0.52f, w * 0.50f, h * 0.18f)
+                            close()
+                        }
+                        drawPath(
+                            path = drop,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color(0xFFFDE047), Color(0xFFD97706)),
+                                startY = h * 0.18f,
+                                endY = h * 0.82f,
+                            ),
                         )
                     }
                 }

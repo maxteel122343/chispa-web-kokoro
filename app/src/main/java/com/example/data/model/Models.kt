@@ -173,6 +173,9 @@ enum class FuelDropKind(
     PAPER(fuelGain = 0.16f, energyGain = 0.12f, label = "papel"),
     TWIG(fuelGain = 0.22f, energyGain = 0.18f, label = "graveto"),
     LOG(fuelGain = 0.30f, energyGain = 0.26f, label = "lenha"),
+    CHARCOAL(fuelGain = 0.34f, energyGain = 0.30f, label = "carvão"),
+    RESIN_OIL(fuelGain = 0.42f, energyGain = 0.36f, label = "óleo de resina"),
+    SUPER_COAL(fuelGain = 0.50f, energyGain = 0.42f, label = "carvão vulcânico"),
 }
 
 enum class GameType(
@@ -499,6 +502,15 @@ data class UserPreferences(
     val onboardingCompleted: Boolean = false,
     val globalPersonality: GlobalTutorPersonality = GlobalTutorPersonality(),
     val adminFilterConfig: AdminFilterConfig = AdminFilterConfig(),
+    val userName: String = "",
+    val userAvatarPath: String = "",
+    val userGender: UserGender = UserGender.AUTO,
+    val spendableXp: Int = 0,
+    val ownedFlameItems: Set<String> = setOf(FlameShopItemId.WOOD.storageKey),
+    val equippedFlameItemId: String = FlameShopItemId.WOOD.storageKey,
+    val masteredPhrases: Set<String> = emptySet(),
+    val unlockedCharacterIds: Set<String> = CharacterRoster.STARTER_IDS,
+    val activeCharacterIds: List<String> = listOf("chispa"),
 ) {
     fun effectiveExplanationLanguageCode(): String =
         explanationLanguage.trim().ifEmpty { nativeLanguage.trim().ifEmpty { DEFAULT_MY_LANGUAGE_CODE } }
@@ -555,6 +567,9 @@ data class VoiceInteractionState(
     val duoPartnerWaterHits: Int = 0,
     val duoActiveSpeaker: DuoSpeaker = DuoSpeaker.NONE,
     val duoTalkingToEachOther: Boolean = false,
+    val activeCharacterSpeakerId: String = "",
+    val characterFuelLevels: Map<String, Float> = emptyMap(),
+    val lastBanterLine: String = "",
 )
 
 data class AuthUser(

@@ -40,7 +40,9 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.data.model.CharacterEyeStyle
 import com.example.data.model.FlameMood
+import com.example.data.model.TutorCharacterSpec
 import com.example.data.model.VoicePhase
 import com.example.data.model.WaterThreatMode
 import kotlin.math.PI
@@ -60,6 +62,15 @@ data class FlamePalette(
     val glow: Color,
     val spark: Color,
     val bgTint: Color,
+)
+
+fun flamePaletteForCharacter(spec: TutorCharacterSpec): FlamePalette = FlamePalette(
+    outer = Color(spec.outerColorHex),
+    mid = Color(spec.midColorHex),
+    core = Color(spec.coreColorHex),
+    glow = Color(spec.glowColorHex),
+    spark = Color(spec.sparkColorHex),
+    bgTint = Color(spec.bgTintHex),
 )
 
 fun flamePaletteForMood(
@@ -229,6 +240,9 @@ fun ExpressiveFlameMascot(
     dragTargetOffset: Offset? = null,
     size: Dp = 300.dp,
     variant: FlameCharacterVariant = FlameCharacterVariant.PRIMARY,
+    isAngryHappy: Boolean = false,
+    customPalette: FlamePalette? = null,
+    customEyeStyle: CharacterEyeStyle? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -238,7 +252,9 @@ fun ExpressiveFlameMascot(
         woodHoverActive -> FlameMood.HAPPY
         else -> mood
     }
-    val targetPalette = remember(effectiveMood, variant) { flamePaletteForMood(effectiveMood, variant) }
+    val targetPalette = remember(effectiveMood, variant, customPalette) {
+        customPalette ?: flamePaletteForMood(effectiveMood, variant)
+    }
     val outerColor by animateColorAsState(targetPalette.outer, tween(420), label = "flame_outer")
     val midColor by animateColorAsState(targetPalette.mid, tween(420), label = "flame_mid")
     val coreColor by animateColorAsState(targetPalette.core, tween(420), label = "flame_core")
@@ -646,6 +662,8 @@ fun ExpressiveFlameMascot(
                 woodHoverActive = woodHoverActive,
                 emberPhase = emberPhase,
                 variant = variant,
+                isAngryHappy = isAngryHappy,
+                customEyeStyle = customEyeStyle,
             )
         }
     }
@@ -740,6 +758,8 @@ private fun DrawScope.drawFlameFace(
     woodHoverActive: Boolean = false,
     emberPhase: Float = 0f,
     variant: FlameCharacterVariant = FlameCharacterVariant.PRIMARY,
+    isAngryHappy: Boolean = false,
+    customEyeStyle: CharacterEyeStyle? = null,
 ) {
     val ink = if (variant == FlameCharacterVariant.PARTNER) Color(0xFF14091E) else Color(0xFF1A1210)
     val eyeOffsetX = faceW * 0.29f
@@ -826,128 +846,210 @@ private fun DrawScope.drawFlameFace(
             )
             drawLine(
                 color = ink,
-                start = Offset(leftEx - eyeW * 0.65f, eyeY - eyeW * 0.48f),
-                end = Offset(leftEx + eyeW * 0.55f, eyeY - eyeW * 0.22f),
+                start = Offset(leftEx + lookX - eyeW * 0.56f, eyeY + lookY - eyeW * 0.52f),
+                end = Offset(leftEx + lookX + eyeW * 0.52f, eyeY + lookY - eyeW * 0.28f),
                 strokeWidth = strokeW,
                 cap = StrokeCap.Round,
             )
             drawLine(
                 color = ink,
-                start = Offset(rightEx - eyeW * 0.50f, eyeY - eyeW * 0.58f),
-                end = Offset(rightEx + eyeW * 0.65f, eyeY - eyeW * 0.36f),
+                start = Offset(rightEx + lookX - eyeW * 0.52f, eyeY + lookY - eyeW * 0.54f),
+                end = Offset(rightEx + lookX + eyeW * 0.56f, eyeY + lookY - eyeW * 0.34f),
                 strokeWidth = strokeW,
                 cap = StrokeCap.Round,
             )
         }
 
         else -> {
+            val effectiveEyeStyle = customEyeStyle
+                ?: if (variant == FlameCharacterVariant.PARTNER) CharacterEyeStyle.SHARP_SLANT else CharacterEyeStyle.ROUND_SPARK
             for (side in 0..1) {
                 val ex = if (side == 0) cx - eyeOffsetX else cx + eyeOffsetX
-                if (variant == FlameCharacterVariant.PARTNER) {
-                    // Distinct sharp slanted almond/cat-slit eyes for the second flame (Voz B)
-                    val dir = if (side == 0) -1f else 1f
-                    val pEyeH = if (blink) faceW * 0.035f else eyeH * 0.72f
-                    val pEyeW = eyeW * 1.16f
-                    val centerX = ex + lookX
-                    val centerY = eyeY + lookY
-                    val innerX = centerX - dir * pEyeW * 0.48f
-                    val outerX = centerX + dir * pEyeW * 0.56f
-                    val outerLift = if (blink) 0f else -pEyeH * 0.28f
-                    val innerDrop = if (blink) 0f else pEyeH * 0.14f
-                    val almond = scratch.eye.apply {
-                        reset()
-                        moveTo(innerX, centerY + innerDrop)
-                        quadraticTo(
-                            centerX,
-                            centerY - pEyeH * 0.68f,
-                            outerX,
-                            centerY + outerLift,
-                        )
-                        quadraticTo(
-                            centerX + dir * pEyeW * 0.06f,
-                            centerY + pEyeH * 0.58f,
-                            innerX,
-                            centerY + innerDrop,
-                        )
-                        close()
-                    }
-                    drawPath(almond, color = ink)
-                    if (!blink) {
-                        // Crisp diamond glowing highlight + vertical slit accent
-                        val glintR = eyeW * 0.16f
-                        val gx = centerX - dir * eyeW * 0.06f
-                        val gy = centerY - pEyeH * 0.08f
-                        val diamond = Path().apply {
-                            moveTo(gx, gy - glintR * 1.25f)
-                            lineTo(gx + glintR * 0.78f, gy)
-                            lineTo(gx, gy + glintR * 1.25f)
-                            lineTo(gx - glintR * 0.78f, gy)
+                val dir = if (side == 0) -1f else 1f
+                val centerX = ex + lookX
+                val centerY = eyeY + lookY
+                when (effectiveEyeStyle) {
+                    CharacterEyeStyle.SHARP_SLANT, CharacterEyeStyle.ANGULAR_FIERCE -> {
+                        val pEyeH = if (blink) faceW * 0.035f else eyeH * (if (effectiveEyeStyle == CharacterEyeStyle.ANGULAR_FIERCE) 0.80f else 0.72f)
+                        val pEyeW = eyeW * 1.16f
+                        val innerX = centerX - dir * pEyeW * 0.48f
+                        val outerX = centerX + dir * pEyeW * 0.56f
+                        val outerLift = if (blink) 0f else -pEyeH * 0.30f
+                        val innerDrop = if (blink) 0f else pEyeH * 0.16f
+                        val almond = scratch.eye.apply {
+                            reset()
+                            moveTo(innerX, centerY + innerDrop)
+                            quadraticTo(centerX, centerY - pEyeH * 0.68f, outerX, centerY + outerLift)
+                            quadraticTo(centerX + dir * pEyeW * 0.06f, centerY + pEyeH * 0.58f, innerX, centerY + innerDrop)
                             close()
                         }
-                        drawPath(diamond, color = Color(0xFFFAF5FF))
-                        drawCircle(
-                            color = glowColor.copy(alpha = 0.90f),
-                            radius = eyeW * 0.09f,
-                            center = Offset(centerX + dir * eyeW * 0.18f, centerY + pEyeH * 0.08f),
-                        )
+                        drawPath(almond, color = ink)
+                        if (!blink) {
+                            val glintR = eyeW * 0.16f
+                            val gx = centerX - dir * eyeW * 0.06f
+                            val gy = centerY - pEyeH * 0.08f
+                            val diamond = Path().apply {
+                                moveTo(gx, gy - glintR * 1.25f)
+                                lineTo(gx + glintR * 0.78f, gy)
+                                lineTo(gx, gy + glintR * 1.25f)
+                                lineTo(gx - glintR * 0.78f, gy)
+                                close()
+                            }
+                            drawPath(diamond, color = Color(0xFFFAF5FF))
+                            drawCircle(
+                                color = glowColor.copy(alpha = 0.90f),
+                                radius = eyeW * 0.09f,
+                                center = Offset(centerX + dir * eyeW * 0.18f, centerY + pEyeH * 0.08f),
+                            )
+                        }
                     }
-                } else {
-                    drawRoundRect(
-                        color = ink,
-                        topLeft = Offset(ex - eyeW / 2f + lookX, eyeY - eyeH / 2f + lookY),
-                        size = Size(eyeW, eyeH),
-                        cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f),
-                    )
-                    if (!blink) {
-                        val isSparkly = mood == FlameMood.CUTE || woodHoverActive
-                        drawCircle(
-                            color = Color.White,
-                            radius = eyeW * when {
-                                isSparkly -> 0.30f
-                                mood == FlameMood.ANGRY && flameEnergy > 1.05f -> 0.25f
-                                else -> 0.21f
-                            },
-                            center = Offset(ex - eyeW * 0.14f + lookX, eyeY - eyeH * 0.18f + lookY),
+                    CharacterEyeStyle.HALF_LID, CharacterEyeStyle.DROWSY_CYNIC -> {
+                        val lidH = if (blink) faceW * 0.03f else eyeH * (if (effectiveEyeStyle == CharacterEyeStyle.HALF_LID) 0.54f else 0.62f)
+                        val lidW = eyeW * 1.12f
+                        drawRoundRect(
+                            color = ink,
+                            topLeft = Offset(centerX - lidW / 2f, centerY - lidH * 0.35f),
+                            size = Size(lidW, lidH),
+                            cornerRadius = CornerRadius(lidH * 0.45f, lidH * 0.45f),
                         )
-                        drawCircle(
-                            color = Color.White.copy(alpha = if (isSparkly) 0.92f else 0.72f),
-                            radius = eyeW * if (isSparkly) 0.15f else 0.10f,
-                            center = Offset(ex + eyeW * 0.18f + lookX, eyeY + eyeH * 0.18f + lookY),
+                        if (!blink) {
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.85f),
+                                radius = eyeW * 0.16f,
+                                center = Offset(centerX - dir * eyeW * 0.12f, centerY + lidH * 0.05f),
+                            )
+                            // Heavy flat top eyelid giving dry / cynical vibe
+                            drawLine(
+                                color = ink,
+                                start = Offset(centerX - lidW * 0.58f, centerY - lidH * 0.32f),
+                                end = Offset(centerX + lidW * 0.58f, centerY - lidH * 0.32f),
+                                strokeWidth = (faceW * 0.055f).coerceAtLeast(3f),
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                    CharacterEyeStyle.CRISP_ANALYTIC -> {
+                        val boxW = eyeW * 1.04f
+                        val boxH = if (blink) faceW * 0.035f else eyeH * 0.78f
+                        drawRoundRect(
+                            color = ink,
+                            topLeft = Offset(centerX - boxW / 2f, centerY - boxH / 2f),
+                            size = Size(boxW, boxH),
+                            cornerRadius = CornerRadius(boxW * 0.22f, boxW * 0.22f),
                         )
-                        if (isSparkly) {
-                            // Tiny third sparkle dot for irresistible puppy/cute eyes!
+                        if (!blink) {
+                            drawCircle(
+                                color = Color(0xFFE0F2FE),
+                                radius = eyeW * 0.18f,
+                                center = Offset(centerX, centerY),
+                            )
+                            // Crisp analytic ring
+                            drawCircle(
+                                color = glowColor,
+                                radius = eyeW * 0.32f,
+                                center = Offset(centerX, centerY),
+                                style = Stroke(width = 2.dp.toPx()),
+                            )
+                        }
+                    }
+                    CharacterEyeStyle.NARROW_SMIRK -> {
+                        val nW = eyeW * 1.15f
+                        val nH = if (blink) faceW * 0.03f else eyeH * 0.66f
+                        val smirkPath = scratch.eye.apply {
+                            reset()
+                            moveTo(centerX - nW / 2f, centerY + nH * 0.10f)
+                            lineTo(centerX + nW / 2f, centerY - nH * 0.25f)
+                            lineTo(centerX + nW * 0.42f, centerY + nH * 0.45f)
+                            lineTo(centerX - nW * 0.44f, centerY + nH * 0.45f)
+                            close()
+                        }
+                        drawPath(smirkPath, color = ink)
+                        if (!blink) {
+                            drawCircle(
+                                color = Color(0xFFFFEDD5),
+                                radius = eyeW * 0.16f,
+                                center = Offset(centerX + dir * eyeW * 0.08f, centerY + nH * 0.12f),
+                            )
+                        }
+                    }
+                    CharacterEyeStyle.WIDE_ENERGY -> {
+                        val r = if (blink) eyeW * 0.18f else eyeW * 0.62f
+                        drawCircle(color = ink, radius = r, center = Offset(centerX, centerY))
+                        if (!blink) {
+                            drawCircle(color = Color.White, radius = eyeW * 0.24f, center = Offset(centerX - eyeW * 0.16f, centerY - eyeW * 0.16f))
+                            drawCircle(color = Color(0xFFFBCFE8), radius = eyeW * 0.14f, center = Offset(centerX + eyeW * 0.20f, centerY + eyeW * 0.14f))
+                            drawCircle(color = Color.White, radius = eyeW * 0.09f, center = Offset(centerX + eyeW * 0.16f, centerY - eyeW * 0.22f))
+                        }
+                    }
+                    CharacterEyeStyle.ROUND_SPARK -> {
+                        drawRoundRect(
+                            color = ink,
+                            topLeft = Offset(ex - eyeW / 2f + lookX, eyeY - eyeH / 2f + lookY),
+                            size = Size(eyeW, eyeH),
+                            cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f),
+                        )
+                        if (!blink) {
+                            val isSparkly = mood == FlameMood.CUTE || woodHoverActive
                             drawCircle(
                                 color = Color.White,
-                                radius = eyeW * 0.07f,
-                                center = Offset(ex + eyeW * 0.18f + lookX, eyeY - eyeH * 0.22f + lookY),
+                                radius = eyeW * when {
+                                    isSparkly -> 0.30f
+                                    mood == FlameMood.ANGRY && flameEnergy > 1.05f -> 0.25f
+                                    else -> 0.21f
+                                },
+                                center = Offset(ex - eyeW * 0.14f + lookX, eyeY - eyeH * 0.18f + lookY),
                             )
+                            drawCircle(
+                                color = Color.White.copy(alpha = if (isSparkly) 0.92f else 0.72f),
+                                radius = eyeW * if (isSparkly) 0.15f else 0.10f,
+                                center = Offset(ex + eyeW * 0.18f + lookX, eyeY + eyeH * 0.18f + lookY),
+                            )
+                            if (isSparkly) {
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = eyeW * 0.07f,
+                                    center = Offset(ex + eyeW * 0.18f + lookX, eyeY - eyeH * 0.22f + lookY),
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            val browStroke = (faceW * if (variant == FlameCharacterVariant.PARTNER) 0.088f else 0.072f).coerceAtLeast(3.5f)
+            val browStroke = (faceW * if (variant == FlameCharacterVariant.PARTNER) 0.082f else 0.070f).coerceAtLeast(3.5f)
+            // Anchor every eyebrow directly to the rendered eye center (with lookX/lookY and partner height)
+            val refEyeH = if (variant == FlameCharacterVariant.PARTNER) {
+                (if (blink) faceW * 0.035f else eyeH * 0.72f)
+            } else {
+                eyeH
+            }
+            val leftBx = cx - eyeOffsetX + lookX
+            val rightBx = cx + eyeOffsetX + lookX
+            val browBaseY = eyeY + lookY - refEyeH * 0.5f
+            val browGap = (faceW * if (variant == FlameCharacterVariant.PARTNER) 0.085f else 0.065f)
+            val browHalfW = eyeW * if (variant == FlameCharacterVariant.PARTNER) 0.58f else 0.56f
+            val browLift = refEyeH * 0.34f
             when {
                 showAnxiousFuelLook || waterThreatMode == WaterThreatMode.SCARED -> {
-                    // Worried, pleading eyebrows tilted upward in the center
+                    // Worried, pleading eyebrows tilted upward in the center, centered over eyes
                     drawLine(
                         color = ink,
-                        start = Offset(cx - eyeOffsetX - eyeW * 0.60f, eyeY - eyeH * 0.42f + lookY * 0.35f),
-                        end = Offset(cx - eyeOffsetX + eyeW * 0.56f, eyeY - eyeH * 0.88f + lookY * 0.35f),
+                        start = Offset(leftBx - browHalfW, browBaseY - browGap * 0.3f),
+                        end = Offset(leftBx + browHalfW * 0.92f, browBaseY - browGap - browLift * 1.15f),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
                     drawLine(
                         color = ink,
-                        start = Offset(cx + eyeOffsetX - eyeW * 0.56f, eyeY - eyeH * 0.88f + lookY * 0.35f),
-                        end = Offset(cx + eyeOffsetX + eyeW * 0.60f, eyeY - eyeH * 0.42f + lookY * 0.35f),
+                        start = Offset(rightBx - browHalfW * 0.92f, browBaseY - browGap - browLift * 1.15f),
+                        end = Offset(rightBx + browHalfW, browBaseY - browGap * 0.3f),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
                     // Anxious sweat drop when fuel is low OR threatened by water!
                     if (fuelLevel < 0.34f || waterThreatMode == WaterThreatMode.SCARED) {
-                        val dropX = cx + eyeOffsetX + eyeW * 0.72f
-                        val dropY = eyeY - eyeH * 0.25f
+                        val dropX = rightBx + eyeW * 0.72f
+                        val dropY = eyeY + lookY - refEyeH * 0.15f
                         val drop = scratch.tear.apply {
                             reset()
                             moveTo(dropX, dropY - faceW * 0.09f)
@@ -962,36 +1064,38 @@ private fun DrawScope.drawFlameFace(
                     // Asymmetrical inquisitive brows: left flat, right playfully raised high!
                     drawLine(
                         color = ink,
-                        start = Offset(cx - eyeOffsetX - eyeW * 0.54f, eyeY - eyeH * 0.62f),
-                        end = Offset(cx - eyeOffsetX + eyeW * 0.48f, eyeY - eyeH * 0.52f),
+                        start = Offset(leftBx - browHalfW, browBaseY - browGap),
+                        end = Offset(leftBx + browHalfW * 0.9f, browBaseY - browGap + browLift * 0.12f),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
                     val raisedArc = scratch.brow.apply {
                         reset()
-                        moveTo(cx + eyeOffsetX - eyeW * 0.50f, eyeY - eyeH * 0.76f)
-                        quadraticTo(cx + eyeOffsetX, eyeY - eyeH * 1.12f, cx + eyeOffsetX + eyeW * 0.58f, eyeY - eyeH * 0.72f)
+                        moveTo(rightBx - browHalfW * 0.9f, browBaseY - browGap - browLift * 0.35f)
+                        quadraticTo(rightBx, browBaseY - browGap - browLift * 1.55f, rightBx + browHalfW, browBaseY - browGap - browLift * 0.25f)
                     }
                     drawPath(raisedArc, color = ink, style = Stroke(width = browStroke, cap = StrokeCap.Round))
                 }
                 mood == FlameMood.ANGRY -> {
-                    // Fierce yet cheeky confident V-brows
+                    // Fierce symmetric V-brows directly above each eye (softer angle when playfully happy!)
+                    val outerLift = if (isAngryHappy) browLift * 0.85f else browLift * 1.15f
+                    val innerDrop = if (isAngryHappy) browGap * 0.45f else browGap * 0.10f
                     drawLine(
                         color = ink,
-                        start = Offset(cx - eyeOffsetX - eyeW * 0.64f, eyeY - eyeH * 0.80f),
-                        end = Offset(cx - eyeOffsetX + eyeW * 0.62f, eyeY - eyeH * 0.34f),
+                        start = Offset(leftBx - browHalfW, browBaseY - browGap - outerLift),
+                        end = Offset(leftBx + browHalfW, browBaseY - innerDrop),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
                     drawLine(
                         color = ink,
-                        start = Offset(cx + eyeOffsetX - eyeW * 0.62f, eyeY - eyeH * 0.34f),
-                        end = Offset(cx + eyeOffsetX + eyeW * 0.64f, eyeY - eyeH * 0.80f),
+                        start = Offset(rightBx - browHalfW, browBaseY - innerDrop),
+                        end = Offset(rightBx + browHalfW, browBaseY - browGap - outerLift),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
-                    // Anime-style pulsing anger vein mark on top-right temple when enraged / defiant
-                    if (flameEnergy > 0.98f || waterThreatMode == WaterThreatMode.DEFIANT) {
+                    // Anime-style pulsing anger vein mark on top-right temple only when NOT happily teasing
+                    if (!isAngryHappy && (flameEnergy > 0.98f || waterThreatMode == WaterThreatMode.DEFIANT)) {
                         val vx = cx + faceW * 0.56f
                         val vy = eyeY - faceW * 0.34f
                         val vr = faceW * 0.085f
@@ -1006,22 +1110,22 @@ private fun DrawScope.drawFlameFace(
                 mood == FlameMood.SAD -> {
                     drawLine(
                         color = ink,
-                        start = Offset(cx - eyeOffsetX - eyeW * 0.62f, eyeY - eyeH * 0.38f),
-                        end = Offset(cx - eyeOffsetX + eyeW * 0.56f, eyeY - eyeH * 0.86f),
+                        start = Offset(leftBx - browHalfW, browBaseY - browGap * 0.3f),
+                        end = Offset(leftBx + browHalfW * 0.92f, browBaseY - browGap - browLift * 1.15f),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
                     drawLine(
                         color = ink,
-                        start = Offset(cx + eyeOffsetX - eyeW * 0.56f, eyeY - eyeH * 0.86f),
-                        end = Offset(cx + eyeOffsetX + eyeW * 0.62f, eyeY - eyeH * 0.38f),
+                        start = Offset(rightBx - browHalfW * 0.92f, browBaseY - browGap - browLift * 1.15f),
+                        end = Offset(rightBx + browHalfW, browBaseY - browGap * 0.3f),
                         strokeWidth = browStroke,
                         cap = StrokeCap.Round,
                     )
                     // Animated gliding teardrop!
                     val tearSlide = (emberPhase * 1.2f) % 1f
-                    val tearX = cx - eyeOffsetX - eyeW * 0.24f
-                    val tearY = eyeY + eyeH * 0.62f + tearSlide * faceW * 0.20f
+                    val tearX = leftBx - eyeW * 0.24f
+                    val tearY = eyeY + lookY + refEyeH * 0.62f + tearSlide * faceW * 0.20f
                     val tearAlpha = (1f - tearSlide * 0.85f).coerceIn(0.15f, 0.95f)
                     val tear = scratch.tear.apply {
                         reset()
@@ -1083,21 +1187,40 @@ private fun DrawScope.drawFlameFace(
             )
         }
         mood == FlameMood.ANGRY -> {
-            // Cheeky, confident smirk-laugh when fierce/high-energy (like playfully roasting the learner!)
-            if (flameEnergy >= 0.92f) {
-                val smirk = scratch.mouth.apply {
-                    reset()
-                    moveTo(cx - mouthW * 0.48f, mouthY + faceW * 0.06f)
-                    quadraticTo(cx + mouthW * 0.08f, mouthY + faceW * 0.14f, cx + mouthW * 0.54f, mouthY - faceW * 0.10f)
+            // Allow happy grin on ANGRY personality (user got it right / light teasing),
+            // cheeky smirk when confident, or flat fierce determination (never droopy sad frown!)
+            when {
+                isAngryHappy -> {
+                    val grin = scratch.mouth.apply {
+                        reset()
+                        moveTo(cx - mouthW * 0.58f, mouthY - faceW * 0.02f)
+                        quadraticTo(cx, mouthY + faceW * 0.28f, cx + mouthW * 0.58f, mouthY - faceW * 0.02f)
+                        close()
+                    }
+                    drawPath(grin, color = ink)
+                    drawOval(
+                        color = Color(0xFFFF9B85),
+                        topLeft = Offset(cx - mouthW * 0.22f, mouthY + faceW * 0.05f),
+                        size = Size(mouthW * 0.44f, faceW * 0.09f),
+                    )
                 }
-                drawPath(smirk, color = ink, style = mouthStroke)
-            } else {
-                val scowl = scratch.mouth.apply {
-                    reset()
-                    moveTo(cx - mouthW * 0.48f, mouthY + faceW * 0.08f)
-                    quadraticTo(cx, mouthY - faceW * 0.14f, cx + mouthW * 0.48f, mouthY + faceW * 0.08f)
+                flameEnergy >= 0.86f -> {
+                    val smirk = scratch.mouth.apply {
+                        reset()
+                        moveTo(cx - mouthW * 0.48f, mouthY + faceW * 0.05f)
+                        quadraticTo(cx + mouthW * 0.08f, mouthY + faceW * 0.14f, cx + mouthW * 0.54f, mouthY - faceW * 0.10f)
+                    }
+                    drawPath(smirk, color = ink, style = mouthStroke)
                 }
-                drawPath(scowl, color = ink, style = mouthStroke)
+                else -> {
+                    // Determined fierce tight line/slight grit instead of looking sad
+                    val grit = scratch.mouth.apply {
+                        reset()
+                        moveTo(cx - mouthW * 0.44f, mouthY + faceW * 0.04f)
+                        quadraticTo(cx, mouthY - faceW * 0.02f, cx + mouthW * 0.44f, mouthY + faceW * 0.02f)
+                    }
+                    drawPath(grit, color = ink, style = mouthStroke)
+                }
             }
         }
         mood == FlameMood.SAD -> {

@@ -144,12 +144,15 @@ object SuperHeavySwearBank {
 
         return buildList {
             add("SUPER HEAVY VOCABULARY & STRUCTURE BANK (EXCLUSIVE to Super Pesado — do NOT mix with light repertoire):")
+            add("- SOURCE OF INTENSITY (CRITICAL): This bank is NOT just inspiration or optional tone reference — it IS the direct source of intensity for Super Pesado. The model alone softens; DO NOT invent milder substitutes.")
+            add("- DIRECT USE: Pull expressions directly from the bank below to keep the full weight. Do NOT soften, censor, or water down the profanity.")
             add("- $contextHint")
-            add("- Pick 1 to 3 categories per turn depending on context (do NOT force all categories every reply).")
-            add("- Typical flow: Opening (Surpresa OR Xingamento) -> Body (Indagação OR Analogia, optional if it fits) -> Closing (Chamada de ação).")
+            add("- Pick 1 to 3 categories matching the EXACT current context: silêncio -> Silêncio; desculpa/recusa -> Desculpa / recusa; erro -> Xingamento direto / Indagação sarcástica pesada / Ameaça leve; enrolação -> Analogia / Indagação sarcástica pesada / Chamada de ação; atraso -> Surpresa / Xingamento direto / Chamada de ação; mudou de assunto -> Fuga de assunto.")
+            add("- Typical flow: Opening (Surpresa OR Xingamento direto) -> Body (Indagação OR Analogia, optional if it fits) -> Closing (Chamada de ação).")
+            add("- LIGHT ADAPTATION ALLOWED: You may adapt a bank expression slightly to plug in the exact fact of this turn (nome da tarefa, tempo parado, atraso, erro repetido), as long as the intensity stays EQUAL OR HIGHER — never weaker.")
             add("- Use 'Ameaça leve / consequência' ONLY for repeated errors or prolonged stalling.")
             add("- Use 'Fuga de assunto', 'Silêncio', or 'Desculpa / recusa' ONLY when that exact behavior happens (user dodged what was asked, stayed silent too long, or gave an explicit excuse/refusal).")
-            add("- Keep lines short, dry, and clipped (Kokoro voice compensation). Treat entries below as tone/vocabulary reference — adapt freely to the real context, never repeat the same phrase twice in a row.")
+            add("- Keep lines short, dry, and clipped (Kokoro voice compensation). Avoid repeating the same phrase or sentence structure from recent assistant replies.")
             add("- Never answer in a meta way when the user asks to be roasted.")
             add("- Surpresa: ${surpresa.joinToString(" | ") { "\"$it\"" }}")
             add("- Xingamento direto: ${xingamento.joinToString(" | ") { "\"$it\"" }}")

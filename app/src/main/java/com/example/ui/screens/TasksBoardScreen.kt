@@ -934,6 +934,8 @@ fun TasksBoardScreen(
                                             links = payload.links,
                                             parentTaskId = payload.parentTaskId,
                                             updateParentTask = true,
+                                            improvementNotes = payload.improvementNotes,
+                                            lockConfig = payload.lockConfig,
                                         )
                                         payload.newSubtaskTitles.forEach { subTitle ->
                                             app.tasksRepository.createSubtask(
@@ -981,6 +983,8 @@ fun TasksBoardScreen(
                                             links = payload.links,
                                             parentTaskId = payload.parentTaskId,
                                             updateParentTask = true,
+                                            improvementNotes = payload.improvementNotes,
+                                            lockConfig = payload.lockConfig,
                                         )
                                         payload.newSubtaskTitles.forEach { subTitle ->
                                             app.tasksRepository.createSubtask(
@@ -1079,6 +1083,28 @@ fun TasksBoardScreen(
                                 },
                                 onMoveTaskInTabOrder = { tabKey, visibleIds, taskId, dir ->
                                     app.tasksRepository.furnitureLousa.moveTaskInTabOrder(tabKey, visibleIds, taskId, dir)
+                                },
+                                pointsSummary = lousaState.points,
+                                onAddRequirement = { taskId, text, type ->
+                                    app.tasksRepository.furnitureLousa.addRequirementToTask(taskId, text, type)
+                                },
+                                onRemoveRequirement = { taskId, reqId ->
+                                    app.tasksRepository.furnitureLousa.removeRequirementFromTask(taskId, reqId)
+                                },
+                                onAddImprovementNote = { taskId, text ->
+                                    app.tasksRepository.furnitureLousa.addImprovementNote(taskId, text)
+                                },
+                                onRemoveImprovementNote = { taskId, noteId ->
+                                    app.tasksRepository.furnitureLousa.removeImprovementNote(taskId, noteId)
+                                },
+                                onUnlockTask = { taskId ->
+                                    app.tasksRepository.furnitureLousa.unlockTask(taskId)
+                                },
+                                onPostponeTask = { taskId ->
+                                    app.tasksRepository.furnitureLousa.postponeTask(taskId)
+                                },
+                                onUpdateLockConfig = { taskId, cfg ->
+                                    app.tasksRepository.furnitureLousa.updateTaskLockConfig(taskId, cfg)
                                 },
                             )
                         }

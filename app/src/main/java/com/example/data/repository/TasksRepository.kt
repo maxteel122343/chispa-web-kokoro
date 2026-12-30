@@ -80,6 +80,9 @@ class TasksRepository(
         encodeDefaults = true
     }
 
+    @Volatile
+    private var lastFocusedTaskId: String? = null
+
     val tasksFlow: Flow<List<TaskItemEntity>> = taskDao.observeActive()
 
     val alarmEngine: TaskAlarmSermonEngine = TaskAlarmSermonEngine(
@@ -1092,12 +1095,14 @@ class TasksRepository(
             val langName = getNativeLanguageName(prefs.effectiveExplanationLanguageCode())
 
             val lousaSnap = furnitureLousa.state.value
+            val taskMeta = furnitureLousa.allMetadataByTaskId()
+            val focusedTaskContext = TaskContextResolver.buildFocusedTaskContext(lastFocusedTaskId, tasks, taskMeta)
             val result = apiClient.requestTaskBoardAssistant(
                 userText = clean,
                 currentTasks = tasks,
                 history = history,
                 responseLanguageName = langName,
-                taskMetadata = furnitureLousa.allMetadataByTaskId(),
+                taskMetadata = taskMeta,
                 dailyMode = lousaSnap.dailyMode,
                 sermonMode = lousaSnap.sermonMode,
                 backtime = lousaSnap.backtime,
@@ -1106,6 +1111,7 @@ class TasksRepository(
                 heavySwearModeEnabled = prefs.heavySwearModeEnabled,
                 heavySwearLevel = prefs.heavySwearLevel,
                 blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
+                focusedTaskContext = focusedTaskContext,
             )
 
             val summaries = mutableListOf<String>()
@@ -1297,14 +1303,18 @@ class TasksRepository(
                 .map { ChatHistoryTurn(it.role, it.content) }
             val prefs = preferencesStore.current()
             val langName = getNativeLanguageName(prefs.effectiveExplanationLanguageCode())
+            furnitureLousa.checkIdleAndMissedPenalties()
             val lousaSnap = furnitureLousa.state.value
+            val taskMeta = furnitureLousa.allMetadataByTaskId()
+            val pointsContext = com.example.lousa.model.TaskPointsEngine.buildPointsAiContext(lousaSnap)
+            val focusedTaskContext = TaskContextResolver.buildFocusedTaskContext(lastFocusedTaskId, tasks, taskMeta)
 
             val (result, emittedAny) = apiClient.requestTaskBoardAssistantStreaming(
                 userText = clean,
                 currentTasks = tasks,
                 history = history,
                 responseLanguageName = langName,
-                taskMetadata = furnitureLousa.allMetadataByTaskId(),
+                taskMetadata = taskMeta,
                 dailyMode = lousaSnap.dailyMode,
                 sermonMode = lousaSnap.sermonMode,
                 backtime = lousaSnap.backtime,
@@ -1313,6 +1323,8 @@ class TasksRepository(
                 heavySwearModeEnabled = prefs.heavySwearModeEnabled,
                 heavySwearLevel = prefs.heavySwearLevel,
                 blockProfanity = prefs.adminFilterConfig.blockProfanityTerms,
+                pointsContext = pointsContext,
+                focusedTaskContext = focusedTaskContext,
                 onFirstToken = {
                     if (firstTokenMs == null) {
                         firstTokenMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
@@ -1578,10 +1590,12 @@ class TasksRepository(
                 }
                 val modeTag = if (action.mode == "complete") " (completo)" else ""
                 val routineTag = recurrenceRule?.takeIf { it.isRoutine }?.let { " · ${it.shortLabel()}" }.orEmpty()
+                lastFocusedTaskId = created.id
                 "Criada$modeTag: ${created.title}$routineTag" to null
             }
             "complete", "uncomplete" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                lastFocusedTaskId = target.id
                 val done = action.type == "complete"
                 if (done) {
                     furnitureLousa.markCompleted(target.id)
@@ -1592,7 +1606,8 @@ class TasksRepository(
                 (if (done) "Concluída: ${target.title}" else "Reaberta: ${target.title}") to null
             }
             "start" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                lastFocusedTaskId = target.id
                 var guidanceReply: String? = null
                 val latch = kotlinx.coroutines.CompletableDeferred<String>()
                 furnitureLousa.startTask(target.id) { g ->
@@ -1602,21 +1617,25 @@ class TasksRepository(
                 "Iniciada: ${target.title}" to guidanceReply
             }
             "stop" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                lastFocusedTaskId = target.id
                 furnitureLousa.stopTask(target.id)
                 "Pausada: ${target.title}" to null
             }
             "reset" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                lastFocusedTaskId = target.id
                 furnitureLousa.resetTask(target.id)
                 "Reiniciada: ${target.title}" to null
             }
             "inspect" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                lastFocusedTaskId = target.id
                 "Consulta: ${target.title}" to null
             }
             "update" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                lastFocusedTaskId = target.id
                 val effectiveNotes = action.description ?: action.notes
                 val updated = updateTask(
                     taskId = target.id,
@@ -1627,9 +1646,13 @@ class TasksRepository(
                 ) ?: return null to null
                 val existingMeta = furnitureLousa.getMetadataForTask(updated.id)
                 val reqs = action.requirements
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() }
-                    ?.map { text -> com.example.lousa.model.TaskRequirement(id = UUID.randomUUID().toString(), text = text) }
+                    ?.takeIf { it.any { r -> r.isNotBlank() } }
+                    ?.let { incoming ->
+                        TaskContextResolver.mergeRequirements(
+                            existing = existingMeta?.requirements.orEmpty(),
+                            incoming = incoming,
+                        )
+                    }
                 val schedType = action.scheduleType?.let { TaskScheduleType.fromRaw(it) }
                 val expiresIso = action.expiresAtDateIso?.trim()?.takeIf { it.isNotEmpty() }
                 val recurrenceRule = buildRecurrenceFromAction(
@@ -1674,7 +1697,8 @@ class TasksRepository(
                 "Editada: ${updated.title}$routineTag" to null
             }
             "delete" -> {
-                val target = resolveTask(action.taskId, action.title) ?: return null to null
+                val target = resolveTaskOrFocused(action.taskId, action.title) ?: return null to null
+                if (lastFocusedTaskId == target.id) lastFocusedTaskId = null
                 deleteTask(target.id)
                 "Excluída: ${target.title}" to null
             }
@@ -1902,6 +1926,22 @@ class TasksRepository(
         return active.firstOrNull { it.title.equals(query, ignoreCase = true) }
             ?: active.firstOrNull { it.title.contains(query, ignoreCase = true) }
             ?: active.firstOrNull { query.contains(it.title, ignoreCase = true) }
+            ?: TaskContextResolver.findMatchingTasks(query, active).singleOrNull()
+    }
+
+    private suspend fun resolveTaskOrFocused(id: String?, title: String?): TaskItemEntity? {
+        resolveTask(id, title)?.let { return it }
+        val active = taskDao.getActive()
+        if (!title.isNullOrBlank()) {
+            val matches = TaskContextResolver.findMatchingTasks(title, active)
+            if (matches.size == 1) return matches.first()
+            if (matches.size > 1) return null
+        }
+        return TaskContextResolver.resolveFocusedTask(
+            lastFocusedTaskId = lastFocusedTaskId,
+            tasks = active,
+            taskMetadata = furnitureLousa.allMetadataByTaskId(),
+        )
     }
 
     private fun triggerSilentPush() {

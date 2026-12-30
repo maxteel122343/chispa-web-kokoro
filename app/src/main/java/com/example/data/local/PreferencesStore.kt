@@ -5,10 +5,13 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AdminFilterConfig
 import com.example.data.model.DEFAULT_MY_LANGUAGE_CODE
+import com.example.data.model.FlameShopItemId
 import com.example.data.model.GlobalTutorPersonality
 import com.example.data.model.ReaderBackgroundTheme
 import com.example.data.model.ReaderBlockStats
@@ -17,6 +20,7 @@ import com.example.data.model.ReaderPreferences
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SwearModeLevel
 import com.example.data.model.TtsVoiceMode
+import com.example.data.model.UserGender
 import com.example.data.model.UserPreferences
 import com.example.data.model.VoiceSilenceProfile
 import kotlinx.coroutines.flow.Flow
@@ -61,6 +65,15 @@ class PreferencesStore(private val context: Context) {
         val SUPABASE_ACCESS_TOKEN = stringPreferencesKey("supabase_access_token")
         val SUPABASE_USER_ID = stringPreferencesKey("supabase_user_id")
         val SUPABASE_USER_EMAIL = stringPreferencesKey("supabase_user_email")
+        val USER_NAME = stringPreferencesKey("user_profile_name")
+        val USER_AVATAR_PATH = stringPreferencesKey("user_profile_avatar_path")
+        val USER_GENDER = stringPreferencesKey("user_profile_gender")
+        val SPENDABLE_XP = intPreferencesKey("spendable_xp_balance")
+        val OWNED_FLAME_ITEMS = stringSetPreferencesKey("owned_flame_items")
+        val EQUIPPED_FLAME_ITEM = stringPreferencesKey("equipped_flame_item_id")
+        val MASTERED_PHRASES = stringSetPreferencesKey("mastered_repeat_phrases")
+        val UNLOCKED_CHARACTERS = stringSetPreferencesKey("unlocked_character_ids")
+        val ACTIVE_CHARACTERS = stringPreferencesKey("active_character_ids_csv")
 
         fun globalPersonalityKey(userId: String?): Preferences.Key<String> {
             val scope = userId?.trim()?.takeIf { it.isNotEmpty() } ?: "local"
@@ -130,6 +143,24 @@ class PreferencesStore(private val context: Context) {
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             globalPersonality = parsedPersonality,
             adminFilterConfig = parsedAdminConfig,
+            userName = prefs[Keys.USER_NAME].orEmpty(),
+            userAvatarPath = prefs[Keys.USER_AVATAR_PATH].orEmpty(),
+            userGender = UserGender.fromName(prefs[Keys.USER_GENDER]),
+            spendableXp = (prefs[Keys.SPENDABLE_XP] ?: 0).coerceAtLeast(0),
+            ownedFlameItems = (prefs[Keys.OWNED_FLAME_ITEMS] ?: emptySet()) + FlameShopItemId.WOOD.storageKey,
+            equippedFlameItemId = prefs[Keys.EQUIPPED_FLAME_ITEM]
+                ?.takeIf { it.isNotBlank() }
+                ?: FlameShopItemId.WOOD.storageKey,
+            masteredPhrases = prefs[Keys.MASTERED_PHRASES] ?: emptySet(),
+            unlockedCharacterIds = (prefs[Keys.UNLOCKED_CHARACTERS] ?: emptySet()) + com.example.data.model.CharacterRoster.STARTER_IDS,
+            activeCharacterIds = com.example.data.model.CharacterRoster.resolveActiveSpecs(
+                activeIds = prefs[Keys.ACTIVE_CHARACTERS]
+                    ?.split(',')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    .orEmpty(),
+                unlockedIds = (prefs[Keys.UNLOCKED_CHARACTERS] ?: emptySet()) + com.example.data.model.CharacterRoster.STARTER_IDS,
+            ).map { it.id },
         )
 
     }
@@ -343,6 +374,151 @@ class PreferencesStore(private val context: Context) {
         val userId = prefs[Keys.SUPABASE_USER_ID].orEmpty()
         val email = prefs[Keys.SUPABASE_USER_EMAIL].orEmpty()
         return if (token.isNotBlank() && userId.isNotBlank()) Triple(token, userId, email) else null
+    }
+
+    suspend fun setUserProfileName(name: String) {
+        context.chispaDataStore.edit { prefs ->
+            prefs[Keys.USER_NAME] = name.trim().take(48)
+        }
+    }
+
+    suspend fun setUserGender(gender: UserGender) {
+        context.chispaDataStore.edit { prefs ->
+            prefs[Keys.USER_GENDER] = gender.name
+        }
+    }
+
+    suspend fun setUserAvatarPath(path: String) {
+        context.chispaDataStore.edit { prefs ->
+            val trimmed = path.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.USER_AVATAR_PATH)
+            } else {
+                prefs[Keys.USER_AVATAR_PATH] = trimmed
+            }
+        }
+    }
+
+    suspend fun addSpendableXp(delta: Int): Int {
+        var next = 0
+        context.chispaDataStore.edit { prefs ->
+            val current = (prefs[Keys.SPENDABLE_XP] ?: 0).coerceAtLeast(0)
+            next = (current + delta).coerceAtLeast(0)
+            prefs[Keys.SPENDABLE_XP] = next
+        }
+        return next
+    }
+
+    suspend fun purchaseFlameItem(itemId: String, cost: Int): Boolean {
+        var purchased = false
+        context.chispaDataStore.edit { prefs ->
+            val owned = (prefs[Keys.OWNED_FLAME_ITEMS] ?: emptySet()) + FlameShopItemId.WOOD.storageKey
+            if (itemId in owned) {
+                prefs[Keys.EQUIPPED_FLAME_ITEM] = itemId
+                purchased = true
+                return@edit
+            }
+            val currentXp = (prefs[Keys.SPENDABLE_XP] ?: 0).coerceAtLeast(0)
+            if (currentXp >= cost) {
+                prefs[Keys.SPENDABLE_XP] = currentXp - cost
+                prefs[Keys.OWNED_FLAME_ITEMS] = owned + itemId
+                prefs[Keys.EQUIPPED_FLAME_ITEM] = itemId
+                purchased = true
+            }
+        }
+        return purchased
+    }
+
+    suspend fun equipFlameItem(itemId: String) {
+        context.chispaDataStore.edit { prefs ->
+            val owned = (prefs[Keys.OWNED_FLAME_ITEMS] ?: emptySet()) + FlameShopItemId.WOOD.storageKey
+            if (itemId in owned) {
+                prefs[Keys.EQUIPPED_FLAME_ITEM] = itemId
+            }
+        }
+    }
+
+    suspend fun markPhraseMastered(phraseKey: String) {
+        val clean = phraseKey.trim()
+        if (clean.isEmpty()) return
+        context.chispaDataStore.edit { prefs ->
+            val current = prefs[Keys.MASTERED_PHRASES] ?: emptySet()
+            if (clean !in current) {
+                prefs[Keys.MASTERED_PHRASES] = (current + clean).toList().takeLast(200).toSet()
+            }
+        }
+    }
+
+    suspend fun unlockCharacter(characterId: String, cost: Int): Boolean {
+        val cleanId = characterId.trim().lowercase()
+        var ok = false
+        context.chispaDataStore.edit { prefs ->
+            val unlocked = (prefs[Keys.UNLOCKED_CHARACTERS] ?: emptySet()) + com.example.data.model.CharacterRoster.STARTER_IDS
+            if (cleanId in unlocked) {
+                ok = true
+                return@edit
+            }
+            val currentXp = (prefs[Keys.SPENDABLE_XP] ?: 0).coerceAtLeast(0)
+            if (currentXp >= cost) {
+                prefs[Keys.SPENDABLE_XP] = currentXp - cost
+                val nextUnlocked = unlocked + cleanId
+                prefs[Keys.UNLOCKED_CHARACTERS] = nextUnlocked
+                val currentActive = prefs[Keys.ACTIVE_CHARACTERS]
+                    ?.split(',')
+                    ?.map { it.trim().lowercase() }
+                    ?.filter { it.isNotEmpty() }
+                    .orEmpty()
+                if (currentActive.size < com.example.data.model.MAX_ACTIVE_CHARACTERS) {
+                    val nextActive = com.example.data.model.updateActiveCharacterSquad(currentActive, nextUnlocked, cleanId)
+                    prefs[Keys.ACTIVE_CHARACTERS] = nextActive.joinToString(",")
+                }
+                ok = true
+            }
+        }
+        return ok
+    }
+
+    suspend fun unlockCharacterTrio(characterIds: List<String>, bundleCost: Int): Boolean {
+        val cleanIds = characterIds.map { it.trim().lowercase() }.distinct()
+        var ok = false
+        context.chispaDataStore.edit { prefs ->
+            val unlocked = (prefs[Keys.UNLOCKED_CHARACTERS] ?: emptySet()) + com.example.data.model.CharacterRoster.STARTER_IDS
+            if (cleanIds.all { it in unlocked }) {
+                ok = true
+                return@edit
+            }
+            val currentXp = (prefs[Keys.SPENDABLE_XP] ?: 0).coerceAtLeast(0)
+            if (currentXp >= bundleCost) {
+                prefs[Keys.SPENDABLE_XP] = currentXp - bundleCost
+                val nextUnlocked = unlocked + cleanIds
+                prefs[Keys.UNLOCKED_CHARACTERS] = nextUnlocked
+                // Put the unlocked trio directly in spotlight if user wants all 3 active immediately
+                prefs[Keys.ACTIVE_CHARACTERS] = cleanIds
+                    .take(com.example.data.model.MAX_ACTIVE_CHARACTERS)
+                    .joinToString(",")
+                ok = true
+            }
+        }
+        return ok
+    }
+
+    suspend fun toggleOrSwapActiveCharacter(targetId: String, replaceId: String? = null) {
+        context.chispaDataStore.edit { prefs ->
+            val unlocked = (prefs[Keys.UNLOCKED_CHARACTERS] ?: emptySet()) + com.example.data.model.CharacterRoster.STARTER_IDS
+            val currentActive = prefs[Keys.ACTIVE_CHARACTERS]
+                ?.split(',')
+                ?.map { it.trim().lowercase() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+                .ifEmpty { listOf("chispa") }
+            val nextActive = com.example.data.model.updateActiveCharacterSquad(
+                currentActiveIds = currentActive,
+                unlockedIds = unlocked,
+                targetId = targetId,
+                replaceId = replaceId,
+            )
+            prefs[Keys.ACTIVE_CHARACTERS] = nextActive.joinToString(",")
+        }
     }
 }
 

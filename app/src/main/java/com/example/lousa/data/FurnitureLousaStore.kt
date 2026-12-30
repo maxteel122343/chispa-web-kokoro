@@ -20,12 +20,19 @@ import com.example.lousa.model.LousaBoardPage
 import com.example.lousa.model.LousaBoardSettings
 import com.example.lousa.model.MeshErasePoint
 import com.example.lousa.model.MultiBoardLousaSnapshot
+import com.example.lousa.model.PointAward
+import com.example.lousa.model.RequirementType
 import com.example.lousa.model.SermonModeSettings
 import com.example.lousa.model.SmartAlarmSettings
 import com.example.lousa.model.TaskAlarmConfig
 import com.example.lousa.model.TaskCategory
+import com.example.lousa.model.TaskImprovementNote
 import com.example.lousa.model.TaskLinkRule
 import com.example.lousa.model.TaskLinkTrigger
+import com.example.lousa.model.TaskLockConfig
+import com.example.lousa.model.TaskNegativeRecord
+import com.example.lousa.model.TaskPointEvent
+import com.example.lousa.model.TaskPointsEngine
 import com.example.lousa.model.TaskRequirement
 import com.example.lousa.model.TaskScheduleType
 import com.example.lousa.model.TaskSubcategory
@@ -688,6 +695,12 @@ class FurnitureLousaStore(
         lastTapAtMs = nowMs
 
         if (item.timerOnClick && !item.isTimerRunning && !item.isCompleted) {
+            if (item.lockConfig.isLocked) {
+                showBanner(
+                    "Bloqueada! ${TaskPointsEngine.formatUnlockHint(_state.value.points.balance, item.lockConfig.unlockCostPoints)}",
+                )
+                return FurnitureTapOutcome.MENU_OPENED
+            }
             updateItemAndCache(taskId, persistNow = true) {
                 it.copy(isTimerRunning = true, runningStartedAtMs = nowMs)
             }
@@ -700,9 +713,11 @@ class FurnitureLousaStore(
 
     fun markCompleted(taskId: String, nowMs: Long = System.currentTimeMillis()) {
         var targetTitle = ""
+        var computedAwards: List<PointAward> = emptyList()
         updateItemAndCache(taskId, persistNow = true) { item ->
             targetTitle = item.title
             val elapsed = item.currentElapsedMs(nowMs)
+            computedAwards = TaskPointsEngine.evaluateCompletionPoints(item, elapsed, nowMs)
             val newDurations = if (elapsed > 0L) {
                 (item.executionDurationsMs + elapsed).takeLast(30)
             } else {
@@ -712,6 +727,20 @@ class FurnitureLousaStore(
                 elapsed <= 0L -> item.bestDurationMs
                 item.bestDurationMs == null -> elapsed
                 else -> minOf(item.bestDurationMs, elapsed)
+            }
+            val nextNotes = if (item.completionCount >= 1) {
+                item.improvementNotes.map { note ->
+                    if (note.isActive && note.text.isNotBlank()) {
+                        note.copy(
+                            sustainedCount = note.sustainedCount + 1,
+                            lastSustainedAtMs = nowMs,
+                        )
+                    } else {
+                        note
+                    }
+                }
+            } else {
+                item.improvementNotes
             }
             item.copy(
                 isCompleted = true,
@@ -726,10 +755,21 @@ class FurnitureLousaStore(
                 executionDurationsMs = newDurations,
                 bestDurationMs = newBest,
                 durationAlertFiredForStartMs = null,
+                improvementNotes = nextNotes,
             )
         }
+        val netPoints = if (computedAwards.isNotEmpty()) {
+            applyPointAwards(taskId, targetTitle, computedAwards, nowMs)
+        } else {
+            0
+        }
         if (targetTitle.isNotEmpty()) {
-            showBanner("Concluída: $targetTitle")
+            val ptsSuffix = when {
+                netPoints > 0 -> " (+$netPoints pts)"
+                netPoints < 0 -> " ($netPoints pts)"
+                else -> ""
+            }
+            showBanner("Concluída: $targetTitle$ptsSuffix")
         }
         scope.launch { onSyncTaskCompletion(taskId, true) }
         onTaskLinkEvent?.invoke(taskId, targetTitle, TaskLinkTrigger.ON_COMPLETE, nowMs)
@@ -757,6 +797,12 @@ class FurnitureLousaStore(
         val now = System.currentTimeMillis()
         val current = _state.value
         val target = resolveOrCreateTaskState(current, taskId) ?: return
+        if (target.lockConfig.isLocked) {
+            showBanner(
+                "Bloqueada! ${TaskPointsEngine.formatUnlockHint(current.points.balance, target.lockConfig.unlockCostPoints)}",
+            )
+            return
+        }
         val nextStartMs = if (target.isTimerRunning && target.runningStartedAtMs != null) {
             target.runningStartedAtMs
         } else {
@@ -835,7 +881,9 @@ class FurnitureLousaStore(
                 runningStartedAtMs = null,
                 accumulatedElapsedMs = 0L,
                 lastStoppedAtMs = nowMs,
-                requirements = item.requirements.map { it.copy(isChecked = false) },
+                requirements = item.requirements.map {
+                    it.copy(isChecked = false, awardedPoints = false, checkedBeforeStart = false)
+                },
                 durationAlertFiredForStartMs = null,
                 aiGuidanceText = null,
                 aiGuidanceLoading = false,
@@ -855,12 +903,42 @@ class FurnitureLousaStore(
     }
 
     fun toggleRequirement(taskId: String, requirementId: String) {
+        val nowMs = System.currentTimeMillis()
+        var targetTitle = ""
+        var award: PointAward? = null
         updateItemAndCache(taskId, persistNow = true) { item ->
+            targetTitle = item.title
+            val beforeStart = !item.isTimerRunning && item.accumulatedElapsedMs == 0L
             item.copy(
                 requirements = item.requirements.map { req ->
-                    if (req.id == requirementId) req.copy(isChecked = !req.isChecked) else req
+                    if (req.id != requirementId) return@map req
+                    val nextChecked = !req.isChecked
+                    if (nextChecked) {
+                        val candidate = TaskPointsEngine.awardForCheckingRequirement(req, beforeStart)
+                        if (candidate != null) {
+                            award = candidate
+                            req.copy(
+                                isChecked = true,
+                                awardedPoints = true,
+                                checkedBeforeStart = beforeStart,
+                            )
+                        } else {
+                            req.copy(
+                                isChecked = true,
+                                checkedBeforeStart = req.checkedBeforeStart || beforeStart,
+                            )
+                        }
+                    } else {
+                        // Desmarcar nunca perde pontos
+                        req.copy(isChecked = false)
+                    }
                 },
             )
+        }
+        val earned = award
+        if (earned != null) {
+            applyPointAwards(taskId, targetTitle, listOf(earned), nowMs)
+            showBanner("+${earned.delta} pts · ${earned.reason}")
         }
     }
 
@@ -937,6 +1015,8 @@ class FurnitureLousaStore(
         links: List<TaskLinkRule>? = null,
         parentTaskId: String? = null,
         updateParentTask: Boolean = false,
+        improvementNotes: List<TaskImprovementNote>? = null,
+        lockConfig: TaskLockConfig? = null,
     ) {
         val current = _state.value
         val existing = current.activeBoard?.items?.firstOrNull { it.taskId == taskId }
@@ -968,6 +1048,8 @@ class FurnitureLousaStore(
             linkingEnabled = linkingEnabled ?: base.linkingEnabled,
             links = cleanLinks ?: base.links,
             parentTaskId = if (updateParentTask) parentTaskId?.takeIf { it.isNotBlank() && it != taskId } else base.parentTaskId,
+            improvementNotes = improvementNotes?.filter { it.text.isNotBlank() } ?: base.improvementNotes,
+            lockConfig = lockConfig ?: base.lockConfig,
         )
         val nextCache = current.taskMetadataCache.toMutableMap().apply { put(taskId, updated) }
         val nextBoards = current.boards.map { page ->
@@ -994,6 +1076,8 @@ class FurnitureLousaStore(
                             linkingEnabled = updated.linkingEnabled,
                             links = updated.links,
                             parentTaskId = updated.parentTaskId,
+                            improvementNotes = updated.improvementNotes,
+                            lockConfig = updated.lockConfig,
                         )
                     } else {
                         item
@@ -1002,6 +1086,269 @@ class FurnitureLousaStore(
             )
         }
         publish(current.copy(boards = nextBoards, taskMetadataCache = nextCache), persistNow = true)
+    }
+
+    // ------------------------------------------------------------------
+    // Pontuação, requisitos no card, notas de melhoria, vitrine e bloqueio
+    // ------------------------------------------------------------------
+
+    fun addRequirementToTask(
+        taskId: String,
+        text: String,
+        type: RequirementType = RequirementType.INFRA,
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val newReq = TaskRequirement(
+            id = UUID.randomUUID().toString(),
+            text = clean,
+            type = type,
+        )
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(requirements = item.requirements + newReq)
+        }
+        showBanner("Requisito (${type.shortLabel}) adicionado.")
+    }
+
+    fun removeRequirementFromTask(taskId: String, requirementId: String) {
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(requirements = item.requirements.filterNot { it.id == requirementId })
+        }
+    }
+
+    fun addImprovementNote(taskId: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val note = TaskImprovementNote(text = clean)
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(improvementNotes = item.improvementNotes + note)
+        }
+        showBanner("Nota de melhoria salva (+${TaskPointsEngine.PTS_SUSTAINED_IMPROVEMENT} pts ao sustentar).")
+    }
+
+    fun removeImprovementNote(taskId: String, noteId: String) {
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(improvementNotes = item.improvementNotes.filterNot { it.id == noteId })
+        }
+    }
+
+    fun updateTaskLockConfig(taskId: String, config: TaskLockConfig) {
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            item.copy(
+                lockConfig = config.copy(
+                    unlockCostPoints = config.unlockCostPoints.coerceAtLeast(0),
+                    autoUnlockPrice = config.autoUnlockPrice.coerceAtLeast(5),
+                    negativeThreshold = config.negativeThreshold.coerceIn(1, 30),
+                    windowDays = config.windowDays.coerceIn(1, 90),
+                ),
+            )
+        }
+        showBanner(
+            when {
+                config.isLocked -> "Tarefa bloqueada na vitrine (${config.unlockCostPoints} pts)."
+                config.isShowcaseItem -> "Tarefa adicionada à vitrine."
+                else -> "Configuração de vitrine salva."
+            },
+        )
+    }
+
+    fun unlockTask(taskId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val current = _state.value
+        val target = resolveOrCreateTaskState(current, taskId) ?: return false
+        if (!target.lockConfig.isLocked) return true
+        val cost = target.lockConfig.unlockCostPoints.coerceAtLeast(0)
+        if (current.points.balance < cost) {
+            showBanner(TaskPointsEngine.formatUnlockHint(current.points.balance, cost))
+            return false
+        }
+        val nextPoints = if (cost > 0) {
+            current.points.copy(
+                balance = current.points.balance - cost,
+                totalLost = current.points.totalLost + cost,
+                recentEvents = (
+                    current.points.recentEvents + TaskPointEvent(
+                        taskId = taskId,
+                        taskTitle = target.title,
+                        delta = -cost,
+                        reason = "Desbloqueou tarefa na vitrine",
+                        createdAtMs = nowMs,
+                    )
+                    ).takeLast(40),
+            )
+        } else {
+            current.points
+        }
+        val metaCache = current.taskMetadataCache.toMutableMap()
+        val unlockTransform: (FurnitureTaskState) -> FurnitureTaskState = { item ->
+            item.copy(
+                lastStoppedAtMs = nowMs,
+                negativeRecords = emptyList(),
+                lockConfig = item.lockConfig.copy(
+                    isLocked = false,
+                    lockedReason = "",
+                    lockedAtMs = null,
+                ),
+            )
+        }
+        var updatedInAny = false
+        val nextBoards = current.boards.mapIndexed { idx, page ->
+            page.copy(
+                items = page.items.map { item ->
+                    if (item.taskId == taskId) {
+                        updatedInAny = true
+                        val t = unlockTransform(item)
+                        if (idx == current.currentBoardIndex || !metaCache.containsKey(taskId)) {
+                            metaCache[taskId] = t
+                        }
+                        t
+                    } else {
+                        item
+                    }
+                },
+            )
+        }
+        if (!updatedInAny) {
+            metaCache[taskId] = unlockTransform(target)
+        }
+        publish(
+            current.copy(boards = nextBoards, taskMetadataCache = metaCache, points = nextPoints),
+            persistNow = true,
+        )
+        showBanner("Desbloqueada: ${target.title} (-$cost pts)")
+        return true
+    }
+
+    fun postponeTask(
+        taskId: String,
+        newDueDateIso: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        var targetTitle = ""
+        updateItemAndCache(taskId, persistNow = true) { item ->
+            targetTitle = item.title
+            item.copy(
+                isTimerRunning = false,
+                runningStartedAtMs = null,
+                lastStoppedAtMs = nowMs,
+                expiresAtDateIso = newDueDateIso ?: item.expiresAtDateIso,
+            )
+        }
+        if (targetTitle.isBlank()) return
+        val award = TaskPointsEngine.evaluatePostponePenalty(targetTitle)
+        applyPointAwards(taskId, targetTitle, listOf(award), nowMs)
+        val after = getMetadataForTask(taskId)
+        val lockNote = if (after?.lockConfig?.isLocked == true) {
+            " Bloqueada! ${TaskPointsEngine.formatUnlockHint(_state.value.points.balance, after.lockConfig.unlockCostPoints)}"
+        } else {
+            ""
+        }
+        showBanner("${award.delta} pts · Tarefa adiada.$lockNote")
+    }
+
+    fun checkIdleAndMissedPenalties(nowMs: Long = System.currentTimeMillis()): Int {
+        val current = _state.value
+        val today = todayIsoDate(nowMs)
+        val merged = allMetadataByTaskId(current)
+        var appliedCount = 0
+        merged.values.forEach { item ->
+            val awards = TaskPointsEngine.evaluateIdleAndMissedPenalties(item, nowMs)
+            if (awards.isNotEmpty()) {
+                val hasIdle = awards.any { it.delta == TaskPointsEngine.PTS_IDLE_TOO_LONG }
+                val hasMissed = awards.any {
+                    it.delta == TaskPointsEngine.PTS_MISSED_SCHEDULED ||
+                        it.delta == TaskPointsEngine.PTS_MISSED_SPECIFIC_DAY
+                }
+                updateItemAndCache(item.taskId, persistNow = false) { target ->
+                    target.copy(
+                        lastIdlePenaltyAtMs = if (hasIdle) nowMs else target.lastIdlePenaltyAtMs,
+                        lastMissedPenaltyDateIso = if (hasMissed) today else target.lastMissedPenaltyDateIso,
+                    )
+                }
+                applyPointAwards(item.taskId, item.title, awards, nowMs)
+                appliedCount += awards.size
+            }
+        }
+        return appliedCount
+    }
+
+    private fun applyPointAwards(
+        taskId: String,
+        taskTitle: String,
+        awards: List<PointAward>,
+        nowMs: Long,
+    ): Int {
+        if (awards.isEmpty()) return 0
+        val current = _state.value
+        val delta = awards.sumOf { it.delta }
+        val earned = awards.filter { it.delta > 0 }.sumOf { it.delta }
+        val lost = awards.filter { it.delta < 0 }.sumOf { -it.delta }
+        val newEvents = awards.map { award ->
+            TaskPointEvent(
+                taskId = taskId,
+                taskTitle = taskTitle,
+                delta = award.delta,
+                reason = award.reason,
+                createdAtMs = nowMs,
+            )
+        }
+        val nextPoints = current.points.copy(
+            balance = current.points.balance + delta,
+            totalEarned = current.points.totalEarned + earned,
+            totalLost = current.points.totalLost + lost,
+            recentEvents = (current.points.recentEvents + newEvents).takeLast(40),
+        )
+        val newNegatives = awards.filter { it.countsAsNegative }.map { award ->
+            TaskNegativeRecord(reason = award.reason, createdAtMs = nowMs)
+        }
+        val summaryLine = awards.joinToString(" • ") { a ->
+            val sign = if (a.delta >= 0) "+${a.delta}" else "${a.delta}"
+            "$sign ${a.reason}"
+        }
+        val itemTransform: (FurnitureTaskState) -> FurnitureTaskState = { item ->
+            val withNegatives = if (newNegatives.isNotEmpty()) {
+                item.copy(negativeRecords = (item.negativeRecords + newNegatives).takeLast(60))
+            } else {
+                item
+            }
+            val withDelta = withNegatives.copy(
+                lastPointsDelta = delta,
+                lastPointsSummary = summaryLine.take(180),
+            )
+            if (newNegatives.isNotEmpty()) {
+                TaskPointsEngine.applyAutoLockIfNeeded(withDelta, nowMs)
+            } else {
+                withDelta
+            }
+        }
+        val metaCache = current.taskMetadataCache.toMutableMap()
+        var updatedInAny = false
+        val nextBoards = current.boards.mapIndexed { idx, page ->
+            page.copy(
+                items = page.items.map { item ->
+                    if (item.taskId == taskId) {
+                        updatedInAny = true
+                        val t = itemTransform(item)
+                        if (idx == current.currentBoardIndex || !metaCache.containsKey(taskId)) {
+                            metaCache[taskId] = t
+                        }
+                        t
+                    } else {
+                        item
+                    }
+                },
+            )
+        }
+        if (!updatedInAny) {
+            val base = metaCache[taskId] ?: buildFallbackTaskState(current, taskId)
+            if (base != null) {
+                metaCache[taskId] = itemTransform(base)
+            }
+        }
+        publish(
+            current.copy(boards = nextBoards, taskMetadataCache = metaCache, points = nextPoints),
+            persistNow = true,
+        )
+        return delta
     }
 
     // ------------------------------------------------------------------

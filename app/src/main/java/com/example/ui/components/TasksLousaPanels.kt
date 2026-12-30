@@ -55,6 +55,8 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.StickyNote2
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SubdirectoryArrowRight
@@ -135,11 +138,15 @@ import com.example.lousa.model.BacktimeSettings
 import com.example.lousa.model.DailyModeSettings
 import com.example.lousa.model.DailyPack
 import com.example.lousa.model.FurnitureTaskState
+import com.example.lousa.model.RequirementType
 import com.example.lousa.model.SermonModeSettings
 import com.example.lousa.model.SmartAlarmSettings
 import com.example.lousa.model.isPackExpired
 import com.example.lousa.model.packDaysRemaining
 import com.example.lousa.model.TaskCategory
+import com.example.lousa.model.TaskLockConfig
+import com.example.lousa.model.TaskPointsEngine
+import com.example.lousa.model.TaskPointsSummary
 import com.example.lousa.model.TaskScheduleType
 import com.example.lousa.model.TaskSubcategory
 import com.example.lousa.model.WeekScheduleProposal
@@ -626,7 +633,9 @@ fun TaskChatPanel(
 
 private enum class TaskFilter(val label: String) {
     OPEN("Pendentes"),
+    IN_PROGRESS("Em curso"),
     DAILY("Modo Diário"),
+    SHOWCASE("Vitrine"),
     DONE("Concluídas"),
     ALL("Todas"),
 }
@@ -702,13 +711,23 @@ fun TasksListPanel(
     onToggleTaskPinned: ((String) -> Unit)? = null,
     onAssignTaskCategory: ((taskId: String, categoryId: String?, subcategoryId: String?) -> Unit)? = null,
     onMoveTaskInTabOrder: ((tabKey: String, visibleTaskIds: List<String>, taskId: String, direction: Int) -> Unit)? = null,
+    pointsSummary: TaskPointsSummary = TaskPointsSummary(),
+    onAddRequirement: ((taskId: String, text: String, type: RequirementType) -> Unit)? = null,
+    onRemoveRequirement: ((taskId: String, requirementId: String) -> Unit)? = null,
+    onAddImprovementNote: ((taskId: String, text: String) -> Unit)? = null,
+    onRemoveImprovementNote: ((taskId: String, noteId: String) -> Unit)? = null,
+    onUnlockTask: ((taskId: String) -> Boolean)? = null,
+    onPostponeTask: ((taskId: String) -> Unit)? = null,
+    onUpdateLockConfig: ((taskId: String, config: TaskLockConfig) -> Unit)? = null,
 ) {
     var filter by remember {
         val pinned = pinnedFilterTab
         mutableStateOf(
             when (pinned) {
                 "OPEN" -> TaskFilter.OPEN
+                "IN_PROGRESS" -> TaskFilter.IN_PROGRESS
                 "DAILY" -> TaskFilter.DAILY
+                "SHOWCASE" -> TaskFilter.SHOWCASE
                 "DONE" -> TaskFilter.DONE
                 "ALL" -> TaskFilter.ALL
                 else -> if (dailyMode.enabled) TaskFilter.DAILY else TaskFilter.OPEN
@@ -734,6 +753,8 @@ fun TasksListPanel(
     var calendarPrefillDateIso by remember { mutableStateOf<String?>(null) }
     var calendarPrefillStartTime by remember { mutableStateOf<String?>(null) }
     val expandedTaskIds = remember { mutableStateListOf<String>() }
+    val expandedReqTaskIds = remember { mutableStateListOf<String>() }
+    var showPointsHistory by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // Se a categoria selecionada for excluída, volta para Pendentes
@@ -813,7 +834,12 @@ fun TasksListPanel(
         } else {
             when (filter) {
                 TaskFilter.OPEN -> tasks.filter { !it.isCompleted }
+                TaskFilter.IN_PROGRESS -> tasks.filter { TaskPointsEngine.isInProgressTab(taskMetadataById[it.id]) }
                 TaskFilter.DAILY -> dailyMatchedTasks
+                TaskFilter.SHOWCASE -> tasks.filter {
+                    val m = taskMetadataById[it.id]
+                    m?.lockConfig?.isShowcaseItem == true || m?.lockConfig?.isLocked == true
+                }
                 TaskFilter.DONE -> tasks.filter { it.isCompleted }
                 TaskFilter.ALL -> tasks
             }
@@ -837,6 +863,93 @@ fun TasksListPanel(
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Card compacto de saldo de pontos e histórico recente
+            item(key = "header_points_summary") {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ChispaSurface,
+                    border = BorderStroke(1.dp, ChispaBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showPointsHistory = !showPointsHistory }
+                        .testTag("points_summary_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "${pointsSummary.balance} pts",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (pointsSummary.balance >= 0) ChispaSparkDark else ChispaDanger,
+                                    ),
+                                )
+                                Text(
+                                    text = "+${pointsSummary.totalEarned}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = ChispaSuccess,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                                Text(
+                                    text = "-${pointsSummary.totalLost}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = ChispaDanger,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showPointsHistory) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (showPointsHistory) "Ocultar histórico de pontos" else "Ver histórico de pontos",
+                                tint = ChispaInkMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        if (showPointsHistory && pointsSummary.recentEvents.isNotEmpty()) {
+                            HorizontalDivider(color = ChispaBorder.copy(alpha = 0.6f))
+                            pointsSummary.recentEvents.takeLast(6).reversed().forEach { ev ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = ev.reason,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkSecondary),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (ev.delta >= 0) "+${ev.delta}" else "${ev.delta}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (ev.delta >= 0) ChispaSuccess else ChispaDanger,
+                                        ),
+                                    )
+                                }
+                            }
+                        } else if (showPointsHistory) {
+                            Text(
+                                text = "Nenhum evento de pontos ainda.",
+                                style = MaterialTheme.typography.labelSmall.copy(color = ChispaInkMuted),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Banner de Alarme / Modo Sermão ativo
             if (smartAlarmSession != null) {
                 item(key = "header_smart_alarm_card") {
@@ -1469,7 +1582,12 @@ fun TasksListPanel(
                         TaskFilter.entries.forEach { f ->
                             val count = when (f) {
                                 TaskFilter.OPEN -> tasks.count { !it.isCompleted }
+                                TaskFilter.IN_PROGRESS -> tasks.count { TaskPointsEngine.isInProgressTab(taskMetadataById[it.id]) }
                                 TaskFilter.DAILY -> dailyMatchedTasks.size
+                                TaskFilter.SHOWCASE -> tasks.count {
+                                    val m = taskMetadataById[it.id]
+                                    m?.lockConfig?.isShowcaseItem == true || m?.lockConfig?.isLocked == true
+                                }
                                 TaskFilter.DONE -> tasks.count { it.isCompleted }
                                 TaskFilter.ALL -> tasks.size
                             }
@@ -1691,7 +1809,9 @@ fun TasksListPanel(
                         text = when {
                             selectedCategory != null -> "Nenhuma tarefa em \"${selectedCategory.name}\" (${categoryStatusFilter.label.lowercase()})."
                             filter == TaskFilter.OPEN -> "Nenhuma tarefa pendente. Crie acima ou fale no microfone."
+                            filter == TaskFilter.IN_PROGRESS -> "Nenhuma tarefa em curso. Marque um requisito ou inicie e pause uma tarefa."
                             filter == TaskFilter.DAILY -> "Nenhuma tarefa selecionada para hoje. Ative o Modo Diário ou crie uma tarefa."
+                            filter == TaskFilter.SHOWCASE -> "Nenhuma tarefa na vitrine ainda. Edite uma tarefa para colocá-la na vitrine."
                             filter == TaskFilter.DONE -> "Nenhuma tarefa concluída ainda."
                             else -> "Sua lista está vazia."
                         },
@@ -1737,6 +1857,11 @@ fun TasksListPanel(
                         val isRoutine = meta?.recurrence?.isRoutine == true
                         val routineShortText = meta?.recurrence?.shortLabel().orEmpty()
                         val isRunning = meta?.isTimerRunning == true
+                        val isLocked = meta?.lockConfig?.isLocked == true
+                        val unlockCost = meta?.lockConfig?.unlockCostPoints ?: 0
+                        val missingUnlockPts = TaskPointsEngine.missingPointsToUnlock(pointsSummary.balance, unlockCost)
+                        val nearLock = meta?.let { TaskPointsEngine.nearLockInfo(it, nowMs) }
+                        val isReqExpanded = task.id in expandedReqTaskIds
                         val elapsedMs = meta?.currentElapsedMs(nowMs) ?: 0L
                         val hasPausedElapsed = !isRunning && elapsedMs > 0L
                         val elapsedClock = if (isRunning || hasPausedElapsed) {
@@ -2011,24 +2136,40 @@ fun TasksListPanel(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalArrangement = Arrangement.Center,
                                 ) {
-                                    // Grupo 1: Execução & edição (Play, Pause, V, X, Editar, Excluir) — sempre visíveis
+                                    // Grupo 1: Execução & edição (Play/Bloqueada, Pause, V, X, Adiar, Editar, Excluir) — sempre visíveis
                                     IconButton(
                                         onClick = {
                                             nowMs = System.currentTimeMillis()
                                             onStartTask?.invoke(task.id)
                                         },
                                         enabled = !isRunning,
-                                        modifier = Modifier.testTag("task_play_${task.id}"),
+                                        modifier = Modifier.testTag(if (isLocked) "task_locked_play_${task.id}" else "task_play_${task.id}"),
                                     ) {
                                         Surface(
-                                            color = if (!isRunning) ChispaSuccessSoft else ChispaCream,
+                                            color = when {
+                                                isLocked -> ChispaDangerSoft
+                                                !isRunning -> ChispaSuccessSoft
+                                                else -> ChispaCream
+                                            },
                                             shape = RoundedCornerShape(8.dp),
-                                            border = if (!isRunning) BorderStroke(1.dp, ChispaSuccess.copy(alpha = 0.4f)) else null,
+                                            border = when {
+                                                isLocked -> BorderStroke(1.dp, ChispaDanger.copy(alpha = 0.5f))
+                                                !isRunning -> BorderStroke(1.dp, ChispaSuccess.copy(alpha = 0.4f))
+                                                else -> null
+                                            },
                                         ) {
                                             Icon(
-                                                Icons.Default.PlayArrow,
-                                                contentDescription = if (hasPausedElapsed) "Retomar tarefa" else "Iniciar tarefa",
-                                                tint = if (!isRunning) ChispaSuccess else ChispaInkMuted.copy(alpha = 0.4f),
+                                                imageVector = if (isLocked) Icons.Default.Lock else Icons.Default.PlayArrow,
+                                                contentDescription = when {
+                                                    isLocked -> "Tarefa bloqueada ($unlockCost pts)"
+                                                    hasPausedElapsed -> "Retomar tarefa"
+                                                    else -> "Iniciar tarefa"
+                                                },
+                                                tint = when {
+                                                    isLocked -> ChispaDanger
+                                                    !isRunning -> ChispaSuccess
+                                                    else -> ChispaInkMuted.copy(alpha = 0.4f)
+                                                },
                                                 modifier = Modifier.padding(4.dp).size(18.dp),
                                             )
                                         }
@@ -2081,6 +2222,19 @@ fun TasksListPanel(
                                             tint = ChispaDanger,
                                             modifier = Modifier.size(19.dp),
                                         )
+                                    }
+                                    if (onPostponeTask != null && !task.isCompleted) {
+                                        IconButton(
+                                            onClick = { onPostponeTask(task.id) },
+                                            modifier = Modifier.testTag("task_postpone_${task.id}"),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Schedule,
+                                                contentDescription = "Adiar tarefa (${TaskPointsEngine.PTS_POSTPONED} pts)",
+                                                tint = ChispaAmberDark,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
                                     }
                                     IconButton(
                                         onClick = { editingTask = task },
@@ -2170,6 +2324,234 @@ fun TasksListPanel(
                                                 tint = if (canMoveDown) ChispaSparkDark else ChispaInkMuted.copy(alpha = 0.3f),
                                                 modifier = Modifier.size(17.dp),
                                             )
+                                        }
+                                    }
+                                }
+
+                                // Badges de pontuação, bloqueio na vitrine e alerta de negativos
+                                val lastDelta = meta?.lastPointsDelta
+                                if (isLocked || nearLock?.isNearLock == true || (lastDelta != null && lastDelta != 0)) {
+                                    FlowRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (lastDelta != null && lastDelta != 0) {
+                                            Surface(
+                                                color = if (lastDelta > 0) ChispaSuccessSoft else ChispaDangerSoft,
+                                                shape = RoundedCornerShape(999.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (lastDelta > 0) "+$lastDelta pts" else "$lastDelta pts",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = if (lastDelta > 0) ChispaSuccess else ChispaDanger,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp,
+                                                    ),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                        if (nearLock?.isNearLock == true) {
+                                            Surface(
+                                                color = ChispaAmberSoft,
+                                                shape = RoundedCornerShape(999.dp),
+                                            ) {
+                                                Text(
+                                                    text = "⚠ ${nearLock.currentNegatives}/${nearLock.threshold} neg. (${nearLock.windowDays}d)",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = ChispaAmberText,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontSize = 10.sp,
+                                                    ),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                        if (isLocked) {
+                                            Surface(
+                                                color = ChispaDangerSoft,
+                                                shape = RoundedCornerShape(999.dp),
+                                                border = BorderStroke(1.dp, ChispaDanger.copy(alpha = 0.4f)),
+                                            ) {
+                                                Text(
+                                                    text = "🔒 $unlockCost pts" + if (missingUnlockPts > 0) " · faltam $missingUnlockPts" else " · pronto!",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = ChispaDanger,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp,
+                                                    ),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                            if (onUnlockTask != null) {
+                                                TextButton(
+                                                    onClick = { onUnlockTask(task.id) },
+                                                    enabled = missingUnlockPts == 0,
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("task_unlock_${task.id}"),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.LockOpen,
+                                                        contentDescription = "Desbloquear tarefa",
+                                                        tint = if (missingUnlockPts == 0) ChispaSuccess else ChispaInkMuted,
+                                                        modifier = Modifier.size(15.dp),
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = if (missingUnlockPts == 0) "Desbloquear" else "Faltam $missingUnlockPts pts",
+                                                        fontSize = 11.sp,
+                                                        color = if (missingUnlockPts == 0) ChispaSuccess else ChispaInkMuted,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Requisitos sempre acessíveis no card (mesmo sem iniciar a tarefa)
+                                val cardReqs = meta?.requirements.orEmpty()
+                                val checkedReqs = cardReqs.count { it.isChecked }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                if (isReqExpanded) expandedReqTaskIds.remove(task.id)
+                                                else expandedReqTaskIds.add(task.id)
+                                            }
+                                            .padding(horizontal = 4.dp)
+                                            .testTag("task_req_toggle_${task.id}"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = if (cardReqs.isEmpty()) "Requisitos · + adicionar" else "Requisitos ($checkedReqs/${cardReqs.size})",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = if (cardReqs.isNotEmpty()) ChispaInk else ChispaInkMuted,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                        )
+                                        Icon(
+                                            imageVector = if (isReqExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                            contentDescription = if (isReqExpanded) "Reduzir requisitos" else "Expandir requisitos",
+                                            tint = ChispaInkSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    if (isReqExpanded) {
+                                        var inlineReqText by remember(task.id) { mutableStateOf("") }
+                                        var inlineReqType by remember(task.id) { mutableStateOf(RequirementType.INFRA) }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            cardReqs.forEach { req ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .heightIn(min = 48.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(ChispaCream)
+                                                        .clickable { onToggleRequirement?.invoke(task.id, req.id) }
+                                                        .padding(end = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Checkbox(
+                                                        checked = req.isChecked,
+                                                        onCheckedChange = { onToggleRequirement?.invoke(task.id, req.id) },
+                                                        colors = CheckboxDefaults.colors(checkedColor = ChispaSuccess),
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = req.text,
+                                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                                color = if (req.isChecked) ChispaInkMuted else ChispaInk,
+                                                                textDecoration = if (req.isChecked) TextDecoration.LineThrough else TextDecoration.None,
+                                                            ),
+                                                        )
+                                                        Text(
+                                                            text = "${req.type.shortLabel} +${req.type.bonusPoints} pts",
+                                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                                color = ChispaInkMuted,
+                                                                fontSize = 10.sp,
+                                                            ),
+                                                        )
+                                                    }
+                                                    if (onRemoveRequirement != null) {
+                                                        IconButton(
+                                                            onClick = { onRemoveRequirement(task.id, req.id) },
+                                                            modifier = Modifier.testTag("task_req_del_${req.id}"),
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.DeleteOutline,
+                                                                contentDescription = "Remover requisito",
+                                                                tint = ChispaDanger,
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (onAddRequirement != null) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    RequirementType.entries.forEach { rType ->
+                                                        FilterChip(
+                                                            selected = inlineReqType == rType,
+                                                            onClick = { inlineReqType = rType },
+                                                            label = { Text("${rType.shortLabel}+${rType.bonusPoints}", fontSize = 10.sp) },
+                                                            modifier = Modifier.heightIn(min = 48.dp),
+                                                        )
+                                                    }
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    OutlinedTextField(
+                                                        value = inlineReqText,
+                                                        onValueChange = { inlineReqText = it },
+                                                        placeholder = { Text("Novo requisito…", fontSize = 12.sp) },
+                                                        singleLine = true,
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .testTag("task_req_input_${task.id}"),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                    )
+                                                    IconButton(
+                                                        onClick = {
+                                                            val clean = inlineReqText.trim()
+                                                            if (clean.isNotEmpty()) {
+                                                                onAddRequirement(task.id, clean, inlineReqType)
+                                                                inlineReqText = ""
+                                                            }
+                                                        },
+                                                        enabled = inlineReqText.isNotBlank(),
+                                                        modifier = Modifier.testTag("task_req_add_${task.id}"),
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Add,
+                                                            contentDescription = "Adicionar requisito",
+                                                            tint = if (inlineReqText.isNotBlank()) ChispaSpark else ChispaInkMuted,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2456,35 +2838,86 @@ fun TasksListPanel(
                                                 }
                                             }
                                         }
-                                        if (meta != null && meta.requirements.isNotEmpty()) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        // Notas de melhoria (+8 pts ao sustentar na próxima repetição)
+                                        if (meta != null && (meta.improvementNotes.isNotEmpty() || onAddImprovementNote != null)) {
+                                            var inlineImpText by remember(task.id) { mutableStateOf("") }
+                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 Text(
-                                                    text = "Requisitos:",
+                                                    text = "Notas de melhoria (+${TaskPointsEngine.PTS_SUSTAINED_IMPROVEMENT} pts sustentada):",
                                                     style = MaterialTheme.typography.labelSmall.copy(
                                                         color = ChispaInk,
                                                         fontWeight = FontWeight.SemiBold,
                                                     ),
                                                 )
-                                                meta.requirements.forEach { req ->
+                                                meta.improvementNotes.forEach { note ->
                                                     Row(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
-                                                            .heightIn(min = 48.dp)
-                                                            .clickable { onToggleRequirement?.invoke(task.id, req.id) },
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(ChispaCream)
+                                                            .padding(start = 8.dp, end = 2.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                     ) {
-                                                        Checkbox(
-                                                            checked = req.isChecked,
-                                                            onCheckedChange = { onToggleRequirement?.invoke(task.id, req.id) },
-                                                            colors = CheckboxDefaults.colors(checkedColor = ChispaSuccess),
+                                                        Column(modifier = Modifier.weight(1f).padding(vertical = 4.dp)) {
+                                                            Text(
+                                                                text = note.text,
+                                                                style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
+                                                            )
+                                                            if (note.sustainedCount > 0) {
+                                                                Text(
+                                                                    text = "Sustentada ${note.sustainedCount}x",
+                                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                                        color = ChispaSuccess,
+                                                                        fontSize = 10.sp,
+                                                                    ),
+                                                                )
+                                                            }
+                                                        }
+                                                        if (onRemoveImprovementNote != null) {
+                                                            IconButton(onClick = { onRemoveImprovementNote(task.id, note.id) }) {
+                                                                Icon(
+                                                                    Icons.Default.DeleteOutline,
+                                                                    contentDescription = "Remover melhoria",
+                                                                    tint = ChispaDanger,
+                                                                    modifier = Modifier.size(16.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if (onAddImprovementNote != null) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    ) {
+                                                        OutlinedTextField(
+                                                            value = inlineImpText,
+                                                            onValueChange = { inlineImpText = it },
+                                                            placeholder = { Text("Adicionar melhoria…", fontSize = 12.sp) },
+                                                            singleLine = true,
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .testTag("task_imp_input_${task.id}"),
+                                                            shape = RoundedCornerShape(10.dp),
                                                         )
-                                                        Text(
-                                                            text = req.text,
-                                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                                color = if (req.isChecked) ChispaInkMuted else ChispaInk,
-                                                                textDecoration = if (req.isChecked) TextDecoration.LineThrough else TextDecoration.None,
-                                                            ),
-                                                        )
+                                                        IconButton(
+                                                            onClick = {
+                                                                val clean = inlineImpText.trim()
+                                                                if (clean.isNotEmpty()) {
+                                                                    onAddImprovementNote(task.id, clean)
+                                                                    inlineImpText = ""
+                                                                }
+                                                            },
+                                                            enabled = inlineImpText.isNotBlank(),
+                                                            modifier = Modifier.testTag("task_imp_add_${task.id}"),
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.Add,
+                                                                contentDescription = "Adicionar nota de melhoria",
+                                                                tint = if (inlineImpText.isNotBlank()) ChispaSuccess else ChispaInkMuted,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }

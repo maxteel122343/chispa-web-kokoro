@@ -37,6 +37,9 @@ data class TaskRequirement(
     val id: String,
     val text: String,
     val isChecked: Boolean = false,
+    val type: RequirementType = RequirementType.INFRA,
+    val awardedPoints: Boolean = false,
+    val checkedBeforeStart: Boolean = false,
 )
 
 const val WORLD_BOARD_SCALE: Float = 2f // 2x width x 2x height = 4x visible area
@@ -260,6 +263,14 @@ data class FurnitureTaskState(
     val lastTriggeredByTitle: String? = null,
     val aiGuidanceText: String? = null,
     val aiGuidanceLoading: Boolean = false,
+    // Pontuação, melhorias sustentáveis, vitrine e bloqueio por negativos
+    val improvementNotes: List<TaskImprovementNote> = emptyList(),
+    val lockConfig: TaskLockConfig = TaskLockConfig(),
+    val negativeRecords: List<TaskNegativeRecord> = emptyList(),
+    val lastPointsDelta: Int = 0,
+    val lastPointsSummary: String = "",
+    val lastIdlePenaltyAtMs: Long? = null,
+    val lastMissedPenaltyDateIso: String? = null,
 ) {
     val isRoutineTask: Boolean
         get() = recurrence.isRoutine
@@ -369,6 +380,8 @@ data class MultiBoardLousaSnapshot(
     val activeDailyPackId: String? = null,
     val boards: List<LousaBoardPage> = emptyList(),
     val currentBoardIndex: Int = 0,
+    // Saldo e histórico de pontos do sistema de gamificação
+    val points: TaskPointsSummary = TaskPointsSummary(),
     // Cache de histórico/configurações por taskId para preservar dados ao gerar novas lousas
     val taskMetadataCache: Map<String, FurnitureTaskState> = emptyMap(),
 ) {

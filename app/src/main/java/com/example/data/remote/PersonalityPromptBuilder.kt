@@ -240,6 +240,7 @@ object PersonalityPromptBuilder {
                         isTaskContext = isTaskContext,
                     ),
                 )
+                add("- BANK MANDATE: Use the bank expressions above directly (with at most light adaptation for task name/idle time/error). Do NOT soften them and do NOT fall back to milder self-generated phrasing — the bank is the source of intensity, not just inspiration.")
             }
             add(buildMandatoryToneRules(blockProfanity))
         }.joinToString("\n")

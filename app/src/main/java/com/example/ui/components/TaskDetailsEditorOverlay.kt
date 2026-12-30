@@ -67,9 +67,13 @@ import com.example.data.local.TaskItemEntity
 import com.example.data.model.TaskPriority
 import com.example.lousa.model.FurnitureTaskState
 import com.example.lousa.model.RecurrenceType
+import com.example.lousa.model.RequirementType
 import com.example.lousa.model.TaskAlarmConfig
 import com.example.lousa.model.TaskCategory
+import com.example.lousa.model.TaskImprovementNote
 import com.example.lousa.model.TaskLinkRule
+import com.example.lousa.model.TaskLockConfig
+import com.example.lousa.model.TaskPointsEngine
 import com.example.lousa.model.TaskRecurrenceRule
 import com.example.lousa.model.TaskRequirement
 import com.example.lousa.model.TaskScheduleType
@@ -118,6 +122,8 @@ data class TaskEditorPayload(
     val links: List<TaskLinkRule> = emptyList(),
     val parentTaskId: String? = null,
     val newSubtaskTitles: List<String> = emptyList(),
+    val improvementNotes: List<TaskImprovementNote> = emptyList(),
+    val lockConfig: TaskLockConfig = TaskLockConfig(),
 )
 
 /**
@@ -224,10 +230,36 @@ fun TaskEditorInBoxOverlay(
             mutableStateOf(metadata?.alarm?.notificationRepeatMinutes)
         }
         var newReqText by remember(seedKey, visible) { mutableStateOf("") }
+        var newReqType by remember(seedKey, visible) { mutableStateOf(RequirementType.INFRA) }
         val reqDrafts = remember(seedKey, visible) {
             mutableStateListOf<TaskRequirement>().apply {
                 metadata?.requirements?.let { addAll(it) }
             }
+        }
+        var newImprovementText by remember(seedKey, visible) { mutableStateOf("") }
+        val improvementDrafts = remember(seedKey, visible) {
+            mutableStateListOf<TaskImprovementNote>().apply {
+                metadata?.improvementNotes?.let { addAll(it) }
+            }
+        }
+        var isShowcaseItem by remember(seedKey, visible) {
+            mutableStateOf(metadata?.lockConfig?.isShowcaseItem ?: false)
+        }
+        var isTaskLocked by remember(seedKey, visible) {
+            mutableStateOf(metadata?.lockConfig?.isLocked ?: false)
+        }
+        var unlockCostText by remember(seedKey, visible) {
+            val v = metadata?.lockConfig?.unlockCostPoints ?: 25
+            mutableStateOf(if (v > 0) v.toString() else "25")
+        }
+        var autoUnlockPriceText by remember(seedKey, visible) {
+            mutableStateOf((metadata?.lockConfig?.autoUnlockPrice ?: 25).toString())
+        }
+        var negThresholdText by remember(seedKey, visible) {
+            mutableStateOf((metadata?.lockConfig?.negativeThreshold ?: 3).toString())
+        }
+        var negWindowDaysText by remember(seedKey, visible) {
+            mutableStateOf((metadata?.lockConfig?.windowDays ?: 7).toString())
         }
         var timerOnClick by remember(seedKey, visible) {
             mutableStateOf(metadata?.timerOnClick ?: false)
@@ -787,15 +819,34 @@ fun TaskEditorInBoxOverlay(
                             }
                         }
 
-                        // Requisitos / Regras
+                        // Requisitos / Regras (com tipo e pontuação)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "Requisitos / Regras",
+                                text = "Requisitos / Regras (não cumprir não perde pts)",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     color = ChispaInk,
                                     fontWeight = FontWeight.SemiBold,
                                 ),
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                RequirementType.entries.forEach { rType ->
+                                    val selected = newReqType == rType
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { newReqType = rType },
+                                        label = {
+                                            Text(
+                                                "${rType.shortLabel} +${rType.bonusPoints}",
+                                                fontSize = 11.sp,
+                                            )
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -815,7 +866,13 @@ fun TaskEditorInBoxOverlay(
                                     onClick = {
                                         val clean = newReqText.trim()
                                         if (clean.isNotEmpty()) {
-                                            reqDrafts.add(TaskRequirement(UUID.randomUUID().toString(), clean))
+                                            reqDrafts.add(
+                                                TaskRequirement(
+                                                    id = UUID.randomUUID().toString(),
+                                                    text = clean,
+                                                    type = newReqType,
+                                                ),
+                                            )
                                             newReqText = ""
                                         }
                                     },
@@ -841,13 +898,21 @@ fun TaskEditorInBoxOverlay(
                                         onCheckedChange = { checked -> reqDrafts[idx] = req.copy(isChecked = checked) },
                                         colors = CheckboxDefaults.colors(checkedColor = ChispaSuccess),
                                     )
-                                    Text(
-                                        text = req.text,
-                                        style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = req.text,
+                                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${req.type.label} (+${req.type.bonusPoints} pts)",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = ChispaInkMuted,
+                                                fontSize = 10.sp,
+                                            ),
+                                        )
+                                    }
                                     IconButton(onClick = { reqDrafts.removeAt(idx) }) {
                                         Icon(
                                             Icons.Default.DeleteOutline,
@@ -856,6 +921,183 @@ fun TaskEditorInBoxOverlay(
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        // Notas de melhoria (+8 pts ao sustentar na próxima repetição)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Notas de melhoria (+${TaskPointsEngine.PTS_SUSTAINED_IMPROVEMENT} pts por repetição sustentada)",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    color = ChispaInk,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = newImprovementText,
+                                    onValueChange = { newImprovementText = it },
+                                    placeholder = { Text("Ex.: deixar material separado na noite anterior") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("task_editor_improvement_input"),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                Button(
+                                    onClick = {
+                                        val clean = newImprovementText.trim()
+                                        if (clean.isNotEmpty()) {
+                                            improvementDrafts.add(TaskImprovementNote(text = clean))
+                                            newImprovementText = ""
+                                        }
+                                    },
+                                    enabled = newImprovementText.isNotBlank(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ChispaSuccess),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "Adicionar nota de melhoria")
+                                }
+                            }
+                            improvementDrafts.forEachIndexed { idx, note ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ChispaCream)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = note.text,
+                                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (note.sustainedCount > 0) {
+                                            Text(
+                                                text = "Sustentada ${note.sustainedCount}x",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = ChispaSuccess,
+                                                    fontSize = 10.sp,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    IconButton(onClick = { improvementDrafts.removeAt(idx) }) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Remover melhoria",
+                                            tint = ChispaDanger,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Vitrine e bloqueio automático por negativos
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ChispaCream,
+                            border = BorderStroke(1.dp, ChispaBorder),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Vitrine e bloqueio por negativos",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = ChispaInk,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("Exibir na vitrine", style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk))
+                                    Switch(
+                                        checked = isShowcaseItem,
+                                        onCheckedChange = { isShowcaseItem = it },
+                                        colors = SwitchDefaults.colors(checkedTrackColor = ChispaSpark),
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = negThresholdText,
+                                        onValueChange = { negThresholdText = it.filter(Char::isDigit).take(2) },
+                                        label = { Text("Neg. p/ bloquear", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = negWindowDaysText,
+                                        onValueChange = { negWindowDaysText = it.filter(Char::isDigit).take(2) },
+                                        label = { Text("Período (dias)", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = autoUnlockPriceText,
+                                        onValueChange = { autoUnlockPriceText = it.filter(Char::isDigit).take(4) },
+                                        label = { Text("Preço auto (pts)", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("Bloqueada agora (não inicia)", style = MaterialTheme.typography.bodySmall.copy(color = ChispaInk))
+                                    Switch(
+                                        checked = isTaskLocked,
+                                        onCheckedChange = {
+                                            isTaskLocked = it
+                                            if (it) isShowcaseItem = true
+                                        },
+                                        colors = SwitchDefaults.colors(checkedTrackColor = ChispaDanger),
+                                    )
+                                }
+                                if (isTaskLocked) {
+                                    OutlinedTextField(
+                                        value = unlockCostText,
+                                        onValueChange = { unlockCostText = it.filter(Char::isDigit).take(4) },
+                                        label = { Text("Custo para desbloquear (pontos)") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("task_editor_unlock_cost_input"),
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                }
+                                val currentNegCount = metadata?.let { TaskPointsEngine.activeNegativeCount(it, nowMs) } ?: 0
+                                if (currentNegCount > 0) {
+                                    Text(
+                                        text = "Negativos ativos na janela: $currentNegCount/${negThresholdText.toIntOrNull() ?: 3}",
+                                        style = MaterialTheme.typography.labelSmall.copy(color = ChispaDanger),
+                                    )
                                 }
                             }
                         }
@@ -992,6 +1234,21 @@ fun TaskEditorInBoxOverlay(
                                             links = linkRulesDraft.toList(),
                                             parentTaskId = selectedParentTaskId,
                                             newSubtaskTitles = newSubtaskTitles.toList(),
+                                            improvementNotes = improvementDrafts.toList(),
+                                            lockConfig = (metadata?.lockConfig ?: TaskLockConfig()).copy(
+                                                isShowcaseItem = isShowcaseItem || isTaskLocked,
+                                                isLocked = isTaskLocked,
+                                                unlockCostPoints = if (isTaskLocked) {
+                                                    unlockCostText.toIntOrNull()?.coerceAtLeast(0)
+                                                        ?: autoUnlockPriceText.toIntOrNull()?.coerceAtLeast(5)
+                                                        ?: 25
+                                                } else {
+                                                    0
+                                                },
+                                                autoUnlockPrice = autoUnlockPriceText.toIntOrNull()?.coerceAtLeast(5) ?: 25,
+                                                negativeThreshold = negThresholdText.toIntOrNull()?.coerceIn(1, 30) ?: 3,
+                                                windowDays = negWindowDaysText.toIntOrNull()?.coerceIn(1, 90) ?: 7,
+                                            ),
                                         ),
                                     )
                                 }

@@ -215,6 +215,14 @@ class ChispaRepository(
                 lastActiveDate = today,
             ),
         )
+        preferencesStore.addSpendableXp(xpDelta)
+    }
+
+    suspend fun updateCefrLevel(languageCode: String, level: CefrLevel) {
+        val lang = db.userLanguageDao().getByCode(languageCode) ?: return
+        if (lang.cefrLevel != level.code) {
+            db.userLanguageDao().upsert(lang.copy(cefrLevel = level.code))
+        }
     }
 
     suspend fun getRecentMessages(conversationId: Long, limit: Int = 8): List<MessageEntity> =

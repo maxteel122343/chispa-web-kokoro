@@ -46,6 +46,7 @@ class VoiceSpeechEngine(private val context: Context) {
     private var shortSegmentMergeStartMs: Long = 0L
     private var activeSilenceProfile: VoiceSilenceProfile? = null
     private var activeWarmupProtectionMs: Long = 0L
+    private var activeExpectedTargetTokens: Set<String> = emptySet()
     @Volatile
     private var activeEnableLatencyDebugLog: Boolean = false
     private var readyForSpeechMs: Long = 0L
@@ -148,6 +149,7 @@ class VoiceSpeechEngine(private val context: Context) {
         muteCueSounds: Boolean = true,
         warmupProtectionMs: Long = 0L,
         enableLatencyDebugLog: Boolean = false,
+        expectedTargetTokens: Set<String> = emptySet(),
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onLevel: (Float) -> Unit,
@@ -157,6 +159,10 @@ class VoiceSpeechEngine(private val context: Context) {
         activeMuteCueSounds = muteCueSounds
         activeWarmupProtectionMs = warmupProtectionMs.coerceAtLeast(0L)
         activeEnableLatencyDebugLog = enableLatencyDebugLog
+        activeExpectedTargetTokens = expectedTargetTokens
+            .map(::normalizeToken)
+            .filter { it.isNotEmpty() }
+            .toSet()
         if (!isAvailable()) {
             onError("Reconhecimento de voz não disponível neste dispositivo. Use o botão Type.", true)
             return false
@@ -419,7 +425,9 @@ class VoiceSpeechEngine(private val context: Context) {
                 if (activeMuteCueSounds) {
                     muteSystemCueStreamsBriefly(350L)
                 }
-                val fullSoFar = if (patientUtteranceMode) buildFullTranscript() else transcript.trim()
+                val deferred = deferredWarmupPartial.trim()
+                val fullSoFar = (if (patientUtteranceMode) buildFullTranscript() else transcript.trim())
+                    .ifBlank { deferred }
                 val hadPartial = fullSoFar.isNotBlank()
                 destroyRecognizerDeferred()
 
@@ -459,8 +467,20 @@ class VoiceSpeechEngine(private val context: Context) {
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                        if (hadPartial) logCaptureOutcome(fullSoFar)
-                        mainHandler.post { onEnd(hadPartial) }
+                        if (hadPartial) {
+                            logCaptureOutcome(fullSoFar)
+                            val promoteAsFinal = matchesExpectedTargetWord(fullSoFar) ||
+                                (transcript.isBlank() && deferred.isNotEmpty() && fullSoFar.length >= 2)
+                            if (promoteAsFinal) {
+                                transcript = fullSoFar
+                                deferredWarmupPartial = ""
+                                mainHandler.post { onFinal(fullSoFar) }
+                            } else {
+                                mainHandler.post { onEnd(true) }
+                            }
+                        } else {
+                            mainHandler.post { onEnd(false) }
+                        }
                     }
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                         mainHandler.post { onError("Permissão de microfone negada. Libere nas configurações do app ou use Type.", true) }
@@ -501,10 +521,12 @@ class VoiceSpeechEngine(private val context: Context) {
                 val best = pickBestHypothesis(results)
                 if (patientUtteranceMode) {
                     val now = System.currentTimeMillis()
-                    val mergedSeg = mergeSegmentText(currentSegmentText, best)
+                    val candidateBest = best.ifEmpty { deferredWarmupPartial.trim() }
+                    val mergedSeg = mergeSegmentText(currentSegmentText, candidateBest)
                     if (mergedSeg.isNotBlank()) {
                         commitSegment(mergedSeg)
                         currentSegmentText = ""
+                        deferredWarmupPartial = ""
                         lastSegmentResultMs = now
                         lastPartialMs = now
                         lastVoiceEnergyMs = now
@@ -623,11 +645,12 @@ class VoiceSpeechEngine(private val context: Context) {
                     val sinceSegReady = if (readyForSpeechMs > 0L) now - readyForSpeechMs else Long.MAX_VALUE
 
                     // Post-TTS warmup guard: hold very short/unstable partials briefly so echo tails
-                    // never trigger premature endpointing, while keeping real words if they continue.
+                    // never trigger premature endpointing, while never suppressing an expected target word.
                     if (isInitialSegment &&
                         activeWarmupProtectionMs > 0L &&
                         sinceSegReady in 0L until activeWarmupProtectionMs &&
-                        (wordCount <= 1 || partial.length < 6)
+                        (wordCount <= 1 || partial.length < 6) &&
+                        !matchesExpectedTargetWord(partial)
                     ) {
                         ignoredWarmupPartialsCount += 1
                         deferredWarmupPartial = partial
@@ -765,8 +788,9 @@ class VoiceSpeechEngine(private val context: Context) {
             if (myToken != sessionToken.get()) return@Runnable
             val candidate = deferredWarmupPartial.trim()
             deferredWarmupPartial = ""
-            // Drop ultra-short echo blips; only promote if it looks like a real word (>= 4 chars).
-            if (candidate.length < 4 || transcript.isNotBlank()) return@Runnable
+            // Drop ultra-short echo blips; keep expected target words (>= 2 chars) or regular words (>= 4 chars).
+            val minCandidateLen = if (matchesExpectedTargetWord(candidate)) 2 else 4
+            if (candidate.length < minCandidateLen || transcript.isNotBlank()) return@Runnable
             val now = System.currentTimeMillis()
             if (firstPartialAfterReadyMs == 0L) {
                 firstPartialAfterReadyMs = now
@@ -1017,7 +1041,9 @@ class VoiceSpeechEngine(private val context: Context) {
             .map(::normalizeToken)
             .filter { it.isNotEmpty() }
             .joinToString(" ")
-        if (wordCount == 1 && normalizedPhrase in QUICK_SINGLE_WORD_COMMANDS) return true
+        if (wordCount == 1 && (normalizedPhrase in QUICK_SINGLE_WORD_COMMANDS || matchesExpectedTargetWord(text))) {
+            return true
+        }
         return normalizedPhrase in QUICK_COMPLETE_SHORT_PHRASES
     }
 
@@ -1264,11 +1290,36 @@ class VoiceSpeechEngine(private val context: Context) {
         return false
     }
 
-    private fun normalizeToken(raw: String): String =
-        raw.lowercase().trim { !it.isLetterOrDigit() }
+    private fun normalizeToken(raw: String): String {
+        val noDiacritics = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        return noDiacritics.lowercase().trim { !it.isLetterOrDigit() }
+    }
+
+    private fun matchesExpectedTargetWord(text: String): Boolean {
+        if (activeExpectedTargetTokens.isEmpty()) return false
+        val tokens = text.trim()
+            .split(Regex("\\s+"))
+            .map(::normalizeToken)
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || tokens.size > 3) return false
+        return tokens.any { userTok ->
+            activeExpectedTargetTokens.any { targetTok ->
+                userTok == targetTok || (
+                    userTok.length >= 4 &&
+                        targetTok.length >= 4 &&
+                        kotlin.math.abs(userTok.length - targetTok.length) <= 2 &&
+                        (userTok.startsWith(targetTok) || targetTok.startsWith(userTok))
+                    )
+            }
+        }
+    }
+
+    fun lastCapturedTranscript(): String =
+        buildFullTranscript().ifBlank { transcript.trim() }.ifBlank { deferredWarmupPartial.trim() }
 
     fun finishListening(): String {
-        val captured = buildFullTranscript().ifBlank { transcript.trim() }
+        val captured = lastCapturedTranscript()
         stopListening()
         return captured
     }
