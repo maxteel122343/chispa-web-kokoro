@@ -248,6 +248,20 @@ object DuoBanterBank {
         "Seu vagabundo.",
         "Tá de sacanagem.",
         "Seu merda.",
+        "Seu filho da puta.",
+        "Seu corno.",
+        "Seu salafrário.",
+        "Seu doente.",
+        "Seu retardado.",
+        "Seu maluco.",
+        "Saiu do hospício hoje?",
+        "Tomou seu remédio hoje?",
+        "Passaram trator em você?",
+        "Comeu comida estragada foi?",
+        "Tá com a cabeça fora do lugar.",
+        "Seu louco.",
+        "Fugiu do manicômio?",
+        "Bateu a cabeça de novo?",
     )
 
     val XINGAMENTO_ENTRE_ELES: List<String> = listOf(
@@ -278,6 +292,14 @@ object DuoBanterBank {
         "mole",
         "chato",
         "insuportável",
+        "filho da puta",
+        "corno",
+        "salafrário",
+        "doente",
+        "retardado",
+        "maluco",
+        "louco",
+        "doido",
     )
 
     private val EXCUSE_PATTERNS = listOf(
