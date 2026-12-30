@@ -14,6 +14,11 @@ object DuoBanterBank {
         ERRO_REPETIDO,
         ENROLACAO,
         CONVERSA_ENTRE_ELES,
+        CONVERSA_TRIVIAL,
+        FALAR_MAL_DE_OUTRA_IA,
+        ELOGIO_USUARIO,
+        XINGAMENTO_USUARIO,
+        XINGAMENTO_ENTRE_ELES,
     }
 
     val SILENCIO: List<String> = listOf(
@@ -23,6 +28,15 @@ object DuoBanterBank {
         "Silêncio de cemitério, caralho.",
         "Ô, fala alguma coisa. Travou o cérebro?",
         "Olha lá, sumiu de novo.",
+        "Vai ficar calado até quando?",
+        "Silêncio não é resposta, porra.",
+        "Tá aí ou evaporou?",
+        "Fala, caralho. Não vou adivinhar.",
+        "Congelou de vez?",
+        "Mais um minuto mudo e eu desisto.",
+        "Ô, o microfone tá ligado ou é decoração?",
+        "Sumiu no meio da frase.",
+        "Tá pensando ou só parou?",
     )
 
     val SILENCIO_CLEAN: List<String> = listOf(
@@ -32,6 +46,15 @@ object DuoBanterBank {
         "Silêncio de cemitério hoje.",
         "Ô, fala alguma coisa. Travou?",
         "Olha lá, congelou de novo.",
+        "Vai ficar calado até quando?",
+        "Silêncio não é resposta.",
+        "Tá aí ou evaporou?",
+        "Fala alguma coisa. Não vou adivinhar.",
+        "Congelou de vez?",
+        "Mais um minuto mudo e eu desisto.",
+        "O microfone tá ligado ou é decoração?",
+        "Sumiu no meio da frase.",
+        "Tá pensando ou só parou?",
     )
 
     val DESCULPA_RECUSA: List<String> = listOf(
@@ -41,6 +64,14 @@ object DuoBanterBank {
         "Depois é o caralho, fala agora.",
         "Lá vem o mimimi de cansaço de novo.",
         "Se não queria praticar, abriu essa merda pra quê?",
+        "Cansaço não apaga a tarefa.",
+        "Não quero ouvir desculpa. Quero a frase.",
+        "Depois é quando? Quando for tarde?",
+        "Tá cansado de quê? De não fazer nada?",
+        "Mais uma dessa e eu corto.",
+        "Desculpa não conta como resposta.",
+        "Para de enrolar com história.",
+        "Se não quer, fala que não quer e pronto.",
     )
 
     val DESCULPA_RECUSA_CLEAN: List<String> = listOf(
@@ -50,6 +81,14 @@ object DuoBanterBank {
         "Depois nada, fala agora.",
         "Lá vem o mimimi de cansaço de novo.",
         "Se não queria praticar, abriu pra quê?",
+        "Cansaço não apaga a tarefa.",
+        "Não quero ouvir desculpa. Quero a frase.",
+        "Depois é quando?",
+        "Tá cansado de quê?",
+        "Mais uma dessa e eu corto.",
+        "Desculpa não conta como resposta.",
+        "Para de enrolar com história.",
+        "Se não quer, fala que não quer e pronto.",
     )
 
     val ERRO_REPETIDO: List<String> = listOf(
@@ -59,6 +98,13 @@ object DuoBanterBank {
         "Eu falei três vezes e ele errou igual.",
         "Caralho, isso já virou piada.",
         "Errar uma vai, errar toda hora é sacanagem.",
+        "De novo esse erro? Sério?",
+        "Não aprende nem por osmose.",
+        "Quantas vezes precisa ouvir a mesma coisa?",
+        "Tá de propósito ou é dom?",
+        "Mesmo erro, mesma cara de paisagem.",
+        "Já cansei de repetir isso.",
+        "Erro de novo e eu mudo de assunto.",
     )
 
     val ERRO_REPETIDO_CLEAN: List<String> = listOf(
@@ -68,6 +114,13 @@ object DuoBanterBank {
         "Eu falei três vezes e ele errou igual.",
         "Isso já tá virando piada.",
         "Errar uma vai, errar toda hora não dá.",
+        "De novo esse erro? Sério?",
+        "Não aprende.",
+        "Quantas vezes precisa ouvir a mesma coisa?",
+        "Tá de propósito?",
+        "Mesmo erro de novo.",
+        "Já cansei de repetir isso.",
+        "Erro de novo e eu mudo de assunto.",
     )
 
     val ENROLACAO: List<String> = listOf(
@@ -77,6 +130,12 @@ object DuoBanterBank {
         "Responde direto, sem novela.",
         "Mais cinco segundos enrolando e eu desisto.",
         "Vai ficar fugindo até quando?",
+        "Chega de rodeio.",
+        "Fala logo, caralho.",
+        "Tá enrolando de propósito.",
+        "Para de história e fala a palavra.",
+        "Enrolação não vai te salvar.",
+        "Anda logo, seu folgado.",
     )
 
     val ENROLACAO_CLEAN: List<String> = listOf(
@@ -86,6 +145,12 @@ object DuoBanterBank {
         "Responde direto, sem novela.",
         "Mais cinco segundos enrolando e eu desisto.",
         "Vai ficar fugindo até quando?",
+        "Chega de rodeio.",
+        "Fala logo.",
+        "Tá enrolando de propósito.",
+        "Para de história e fala a palavra.",
+        "Enrolação não vai te salvar.",
+        "Anda logo.",
     )
 
     val CONVERSA_ENTRE_ELES: List<String> = listOf(
@@ -99,6 +164,10 @@ object DuoBanterBank {
         "Vi, porra. Quase desliguei sozinho.",
         "Me paga hora extra pra aturar isso.",
         "Nossa, ele tá pior que ontem.",
+        "Você que começou a cobrar, agora aguenta.",
+        "Não empurra pra mim.",
+        "Calma, deixa ele tentar.",
+        "Tentar o quê? Ele não tá nem aí.",
     )
 
     val CONVERSA_ENTRE_ELES_CLEAN: List<String> = listOf(
@@ -112,6 +181,103 @@ object DuoBanterBank {
         "Vi. Quase apaguei sozinho.",
         "Me paga hora extra pra aturar isso.",
         "Nossa, ele tá pior que ontem.",
+        "Você que começou a cobrar, agora aguenta.",
+        "Não empurra pra mim.",
+        "Calma, deixa ele tentar.",
+        "Tentar o quê? Ele não tá nem aí.",
+    )
+
+    val CONVERSA_TRIVIAL: List<String> = listOf(
+        "Esse jogo tá uma merda hoje.",
+        "Você que joga mal.",
+        "Alguém viu o Kai? Sumiu de novo.",
+        "A Mira só aparece pra encher o saco.",
+        "Tô com fome. Alguém pede alguma coisa?",
+        "Que dia longo, hein.",
+        "O Rex reclamou de novo. Surpresa zero.",
+        "Vou desligar daqui a pouco.",
+        "Esse app trava toda hora.",
+        "Alguém mais tá de saco cheio?",
+        "Bora mudar de assunto.",
+        "Tá chovendo aí ou é só aqui?",
+        "Eu vi uma notícia absurda hoje.",
+        "Não conta, vai ser chato.",
+        "Você que é chato.",
+    )
+
+    val FALAR_MAL_DE_OUTRA_IA: List<String> = listOf(
+        "A Luna se acha demais.",
+        "O Kai some quando precisa.",
+        "O Rex só sabe reclamar.",
+        "A Mira fala demais e ajuda pouco.",
+        "O Dante é grosso à toa.",
+        "A Nix fica calada e depois critica.",
+        "Esse aí não aguenta pressão.",
+        "Fala mal da gente e some.",
+        "Só aparece pra dar pitaco.",
+        "Não confio nesse aí.",
+        "Deixa ele quieto.",
+        "Mais um que se acha tutor.",
+    )
+
+    val ELOGIO_USUARIO: List<String> = listOf(
+        "Essa saiu limpa.",
+        "Até que enfim.",
+        "Melhorou, hein.",
+        "Agora sim.",
+        "Falou direito dessa vez.",
+        "Não errou. Milagre.",
+        "Boa. Continua assim.",
+        "Essa ficou decente.",
+        "Pelo menos tentou de verdade.",
+        "Melhor que da última vez.",
+        "Ok, essa eu aceito.",
+        "Ficou menos torto.",
+    )
+
+    val XINGAMENTO_USUARIO: List<String> = listOf(
+        "Seu folgado.",
+        "Seu preguiçoso do caralho.",
+        "Para de se fazer de burro.",
+        "Seu enrolão.",
+        "Seu teimoso.",
+        "Seu lerdo.",
+        "Cabeça dura pra caralho.",
+        "Seu desocupado.",
+        "Para de frescura.",
+        "Seu vagabundo.",
+        "Tá de sacanagem.",
+        "Seu merda.",
+    )
+
+    val XINGAMENTO_ENTRE_ELES: List<String> = listOf(
+        "Cala a boca, sua chata.",
+        "Você que é mole.",
+        "Não enche.",
+        "Para de reclamar.",
+        "Você que me chamou.",
+        "Aguenta agora.",
+        "Não empurra pra mim, porra.",
+        "Você é insuportável.",
+        "Fica quieta.",
+        "Você que começou.",
+        "Não me culpa.",
+        "Sua folgada.",
+    )
+
+    val ADJETIVOS: List<String> = listOf(
+        "folgado",
+        "teimoso",
+        "lerdo",
+        "enrolão",
+        "preguiçoso",
+        "cabeça dura",
+        "desocupado",
+        "vagabundo",
+        "distraído",
+        "mole",
+        "chato",
+        "insuportável",
     )
 
     private val EXCUSE_PATTERNS = listOf(
@@ -138,12 +304,14 @@ object DuoBanterBank {
             add(Category.CONVERSA_ENTRE_ELES)
             if (isNudge || norm.isEmpty()) {
                 add(Category.SILENCIO)
+                add(Category.CONVERSA_TRIVIAL)
             }
             if (norm.isNotEmpty() && EXCUSE_PATTERNS.any { it in norm }) {
                 add(Category.DESCULPA_RECUSA)
             }
             if (consecutiveMistakes >= 1 || repeatAttemptCount >= 1) {
                 add(Category.ERRO_REPETIDO)
+                add(Category.XINGAMENTO_USUARIO)
             }
             if (norm.isNotEmpty() && (STALLING_PATTERNS.any { it in norm } || norm.split(Regex("\\s+")).size <= 2)) {
                 add(Category.ENROLACAO)
@@ -151,99 +319,6 @@ object DuoBanterBank {
         }
     }
 
-    private fun pickFresh(
-        items: List<String>,
-        count: Int,
-        recentLower: List<String>,
-        seedOffset: Int,
-    ): List<String> {
-        val fresh = items.filter { item ->
-            val key = item.lowercase().take(18)
-            recentLower.none { key in it }
-        }
-        val pool = if (fresh.size >= count) fresh else (fresh + items).distinct()
-        if (pool.isEmpty()) return emptyList()
-        val start = ((seedOffset % pool.size) + pool.size) % pool.size
-        return List(count.coerceAtMost(pool.size)) { idx ->
-            pool[(start + idx) % pool.size]
-        }
-    }
-
-    /**
-     * Monta uma referência enxuta do Banco Duo para o prompt do LLM,
-     * priorizando as categorias compatíveis com o comportamento atual do usuário
-     * e sempre incluindo falas de conversa direta entre os dois fogos.
-     */
-    fun buildPromptReference(
-        recentAssistantReplies: List<String> = emptyList(),
-        userText: String = "",
-        isNudge: Boolean = false,
-        consecutiveMistakes: Int = 0,
-        repeatAttemptCount: Int = 0,
-        blockProfanity: Boolean = false,
-        rotationSeed: Int = recentAssistantReplies.size,
-    ): String {
-        val recentLower = recentAssistantReplies
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-            .takeLast(4)
-        val categories = detectCategories(userText, isNudge, consecutiveMistakes, repeatAttemptCount)
-
-        val silenceBank = if (blockProfanity) SILENCIO_CLEAN else SILENCIO
-        val excuseBank = if (blockProfanity) DESCULPA_RECUSA_CLEAN else DESCULPA_RECUSA
-        val errorBank = if (blockProfanity) ERRO_REPETIDO_CLEAN else ERRO_REPETIDO
-        val stallBank = if (blockProfanity) ENROLACAO_CLEAN else ENROLACAO
-        val mutualBank = if (blockProfanity) CONVERSA_ENTRE_ELES_CLEAN else CONVERSA_ENTRE_ELES
-
-        return buildList {
-            add("BANCO DUO (EXCLUSIVO DO MODO DUO — use para alimentar falas curtas entre Voz A e Voz B):")
-            add("- Misture ou adapte livremente estas falas ao contexto real, sem repetir a mesma frase em seguida.")
-            if (Category.SILENCIO in categories) {
-                val picks = pickFresh(silenceBank, 2, recentLower, rotationSeed)
-                add("- Silêncio do usuário: ${picks.joinToString(" | ") { "\"$it\"" }}")
-            }
-            if (Category.DESCULPA_RECUSA in categories) {
-                val picks = pickFresh(excuseBank, 2, recentLower, rotationSeed + 1)
-                add("- Desculpa / recusa: ${picks.joinToString(" | ") { "\"$it\"" }}")
-            }
-            if (Category.ERRO_REPETIDO in categories) {
-                val picks = pickFresh(errorBank, 2, recentLower, rotationSeed + 2)
-                add("- Erro repetido / burrice: ${picks.joinToString(" | ") { "\"$it\"" }}")
-            }
-            if (Category.ENROLACAO in categories) {
-                val picks = pickFresh(stallBank, 2, recentLower, rotationSeed + 3)
-                add("- Enrolação: ${picks.joinToString(" | ") { "\"$it\"" }}")
-            }
-            val mutualPicks = pickFresh(mutualBank, 3, recentLower, rotationSeed + 4)
-            add("- Comentário entre os dois sobre o usuário (falando um com o outro): ${mutualPicks.joinToString(" | ") { "\"$it\"" }}")
-        }.joinToString("\n")
-    }
-
-    /**
-     * Retorna um par curto [VOZ_A, VOZ_B] local do Banco Duo para reações rápidas/fallback.
-     */
-    fun pickQuickBanterPair(
-        category: Category,
-        blockProfanity: Boolean = false,
-        seed: Int = 0,
-    ): Pair<String, String> {
-        val mutual = if (blockProfanity) CONVERSA_ENTRE_ELES_CLEAN else CONVERSA_ENTRE_ELES
-        val opener = when (category) {
-            Category.SILENCIO -> if (blockProfanity) SILENCIO_CLEAN else SILENCIO
-            Category.DESCULPA_RECUSA -> if (blockProfanity) DESCULPA_RECUSA_CLEAN else DESCULPA_RECUSA
-            Category.ERRO_REPETIDO -> if (blockProfanity) ERRO_REPETIDO_CLEAN else ERRO_REPETIDO
-            Category.ENROLACAO -> if (blockProfanity) ENROLACAO_CLEAN else ENROLACAO
-            Category.CONVERSA_ENTRE_ELES -> mutual
-        }
-        val a = opener[((seed % opener.size) + opener.size) % opener.size]
-        val b = mutual[(((seed + 1) % mutual.size) + mutual.size) % mutual.size]
-        return a to b
-    }
-
-    /**
-     * Roteiro curto de 4 falas alternadas (A -> B -> A -> B) em tom cômico-agressivo
-     * para quando o usuário fica em silêncio no Modo Duo (fallback rápido / offline).
-     */
     fun pickSilenceBanterScript(
         blockProfanity: Boolean = false,
         seed: Int = 0,
@@ -267,6 +342,18 @@ object DuoBanterBank {
                 false to "O que a gente vai fazer com esse cara?",
                 true to "Chuta o microfone que eu quero ir embora.",
             ),
+            listOf(
+                false to "Esse jogo tá uma merda hoje.",
+                true to "Você que joga mal, sua folgada.",
+                false to "Cala a boca. O Kai sumiu de novo.",
+                true to "Deixa ele. A Mira é que enche o saco.",
+            ),
+            listOf(
+                false to "Até que enfim ele falou alguma coisa.",
+                true to "Milagre. Não errou.",
+                false to "Não acostuma. Daqui a pouco trava de novo.",
+                true to "Você que é pessimista.",
+            ),
         )
         val scriptsClean = listOf(
             listOf(
@@ -286,6 +373,18 @@ object DuoBanterBank {
                 true to "Nossa, ele tá pior que ontem. Não solta uma palavra.",
                 false to "O que a gente vai fazer com esse cara?",
                 true to "Chacoalha o microfone que eu quero ir embora.",
+            ),
+            listOf(
+                false to "Esse jogo tá chato hoje.",
+                true to "Você que joga mal.",
+                false to "O Kai sumiu de novo.",
+                true to "Deixa ele. A Mira é que fala demais.",
+            ),
+            listOf(
+                false to "Até que enfim ele falou alguma coisa.",
+                true to "Não errou dessa vez.",
+                false to "Não acostuma. Daqui a pouco trava de novo.",
+                true to "Você que é pessimista.",
             ),
         )
         val pool = if (blockProfanity) scriptsClean else scriptsRaw
