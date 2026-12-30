@@ -225,6 +225,7 @@ class KokoroTtsClient(
         val text: String,
         val voiceId: String? = null,
         val languageCode: String? = null,
+        val speed: Float? = null,
     )
 
     class ProgressiveSpeechSession internal constructor(
@@ -238,14 +239,23 @@ class KokoroTtsClient(
         fun enqueuedCount(): Int = _enqueuedCount.get()
 
         fun enqueueSegment(rawText: String) {
-            enqueueSegment(rawText = rawText, voiceId = null, languageCode = null)
+            enqueueSegment(rawText = rawText, voiceId = null, languageCode = null, speed = null)
         }
 
-        fun enqueueSegment(rawText: String, voiceId: String?, languageCode: String?) {
+        fun enqueueSegment(rawText: String, voiceId: String?, languageCode: String?, speed: Float? = null) {
             if (closed) return
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) return
-            if (channel.trySend(ProgressiveSegment(trimmed, voiceId?.trim()?.takeIf { it.isNotEmpty() }, languageCode?.trim()?.takeIf { it.isNotEmpty() })).isSuccess) {
+            val normalizedSpeed = speed?.let { com.example.data.model.sanitizeVoiceSpeed(it) }
+            if (channel.trySend(
+                    ProgressiveSegment(
+                        text = trimmed,
+                        voiceId = voiceId?.trim()?.takeIf { it.isNotEmpty() },
+                        languageCode = languageCode?.trim()?.takeIf { it.isNotEmpty() },
+                        speed = normalizedSpeed,
+                    ),
+                ).isSuccess
+            ) {
                 _enqueuedCount.incrementAndGet()
             }
         }
@@ -270,6 +280,7 @@ class KokoroTtsClient(
         languageCode: String,
         voiceMode: TtsVoiceMode,
         kokoroVoiceId: String?,
+        speechSpeed: Float = com.example.data.model.DEFAULT_VOICE_SPEED,
         onStarted: () -> Unit = {},
         onSegmentStarted: (Int) -> Unit = {},
         onFinished: (segmentCount: Int) -> Unit = {},
@@ -287,16 +298,19 @@ class KokoroTtsClient(
             },
         )
 
+        val baseSpeed = com.example.data.model.sanitizeVoiceSpeed(speechSpeed)
         if (voiceMode == TtsVoiceMode.SYSTEM) {
             activeJob = scope.launch(Dispatchers.IO) {
                 val collectedTexts = mutableListOf<String>()
                 val collectedLangs = mutableListOf<String>()
+                val collectedSpeeds = mutableListOf<Float>()
                 for (seg in channel) {
                     if (myToken != requestToken.get()) return@launch
                     val cleaned = sanitizeForSpeech(seg.text)
                     if (cleaned.isNotEmpty()) {
                         collectedTexts.add(cleaned)
                         collectedLangs.add(seg.languageCode ?: languageCode)
+                        collectedSpeeds.add(seg.speed ?: baseSpeed)
                     }
                 }
                 if (myToken != requestToken.get()) return@launch
@@ -307,6 +321,8 @@ class KokoroTtsClient(
                 speakSegmentsWithSystemTts(
                     segments = collectedTexts,
                     segmentLanguages = collectedLangs,
+                    segmentSpeeds = collectedSpeeds,
+                    defaultSpeed = baseSpeed,
                     myToken = myToken,
                     loopSingleSegment = false,
                     onStarted = onStarted,
@@ -331,13 +347,14 @@ class KokoroTtsClient(
                         val cleaned = sanitizeForSpeech(seg.text)
                         if (cleaned.isEmpty()) continue
                         val resolvedVoice = seg.voiceId ?: defaultVoice
+                        val resolvedSpeed = com.example.data.model.sanitizeVoiceSpeed(seg.speed ?: baseSpeed)
                         if (resolvedVoice.isEmpty()) {
                             prefetched.send(async { Result.failure(IllegalStateException("Nenhuma voz Kokoro configurada para este idioma.")) })
                             break
                         }
                         val deferred = async {
                             try {
-                                Result.success(fetchKokoroAudioBytes(cleaned, resolvedVoice))
+                                Result.success(fetchKokoroAudioBytes(cleaned, resolvedVoice, resolvedSpeed))
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -408,13 +425,19 @@ class KokoroTtsClient(
         .replace(Regex("\\s+"), " ")
         .trim()
 
-    private fun fetchKokoroAudioBytes(text: String, voice: String): ByteArray {
+    private fun fetchKokoroAudioBytes(
+        text: String,
+        voice: String,
+        speed: Float = com.example.data.model.DEFAULT_VOICE_SPEED,
+    ): ByteArray {
         val model = BuildConfig.KOKORO_TTS_MODEL.trim().ifEmpty { "kokoro" }
+        val clampedSpeed = com.example.data.model.sanitizeVoiceSpeed(speed)
         val payload = buildJsonObject {
             put("model", model)
             put("input", text)
             put("voice", voice)
             put("response_format", "mp3")
+            put("speed", clampedSpeed.toDouble())
         }
         val reqBuilder = Request.Builder()
             .url(speechEndpoint())
@@ -571,6 +594,7 @@ class KokoroTtsClient(
         languageCode: String,
         voiceMode: TtsVoiceMode,
         kokoroVoiceId: String?,
+        speechSpeed: Float = com.example.data.model.DEFAULT_VOICE_SPEED,
         onStarted: () -> Unit = {},
         onFinished: () -> Unit = {},
         onError: (String) -> Unit = {},
@@ -581,6 +605,7 @@ class KokoroTtsClient(
             languageCode = languageCode,
             voiceMode = voiceMode,
             kokoroVoiceId = kokoroVoiceId,
+            speechSpeed = speechSpeed,
             onStarted = onStarted,
             onSegmentStarted = {},
             onFinished = onFinished,
@@ -596,6 +621,8 @@ class KokoroTtsClient(
         kokoroVoiceId: String?,
         segmentKokoroVoices: List<String?>? = null,
         segmentLanguageCodes: List<String>? = null,
+        speechSpeed: Float = com.example.data.model.DEFAULT_VOICE_SPEED,
+        segmentSpeeds: List<Float?>? = null,
         loopSingleSegment: Boolean = false,
         onStarted: () -> Unit = {},
         onSegmentStarted: (Int) -> Unit = {},
@@ -612,12 +639,21 @@ class KokoroTtsClient(
             return
         }
 
+        val baseSpeed = com.example.data.model.sanitizeVoiceSpeed(speechSpeed)
         val resolvedLangCodes = indexedClean.map { (origIdx, _) ->
             segmentLanguageCodes?.getOrNull(origIdx)?.trim()?.takeIf { it.isNotEmpty() } ?: languageCode
         }
         val resolvedVoices = indexedClean.map { (origIdx, _) ->
             segmentKokoroVoices?.getOrNull(origIdx)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: kokoroVoiceId?.trim().orEmpty()
+        }
+        val resolvedSpeeds = indexedClean.map { (origIdx, _) ->
+            val custom = segmentSpeeds?.getOrNull(origIdx)
+            if (custom != null && custom > 0f && custom.isFinite()) {
+                com.example.data.model.sanitizeVoiceSpeed(custom, baseSpeed)
+            } else {
+                baseSpeed
+            }
         }
 
         stopAll()
@@ -627,6 +663,8 @@ class KokoroTtsClient(
             speakSegmentsWithSystemTts(
                 segments = cleanSegments,
                 segmentLanguages = resolvedLangCodes,
+                segmentSpeeds = resolvedSpeeds,
+                defaultSpeed = baseSpeed,
                 myToken = myToken,
                 loopSingleSegment = loopSingleSegment,
                 onStarted = onStarted,
@@ -647,7 +685,7 @@ class KokoroTtsClient(
             try {
                 nextDeferred = async {
                     try {
-                        Result.success(fetchKokoroAudioBytes(cleanSegments[0], resolvedVoices[0]))
+                        Result.success(fetchKokoroAudioBytes(cleanSegments[0], resolvedVoices[0], resolvedSpeeds[0]))
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -683,7 +721,13 @@ class KokoroTtsClient(
                     nextDeferred = if (idx + 1 < cleanSegments.size) {
                         async {
                             try {
-                                Result.success(fetchKokoroAudioBytes(cleanSegments[idx + 1], resolvedVoices[idx + 1]))
+                                Result.success(
+                                    fetchKokoroAudioBytes(
+                                        cleanSegments[idx + 1],
+                                        resolvedVoices[idx + 1],
+                                        resolvedSpeeds[idx + 1],
+                                    ),
+                                )
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -731,6 +775,8 @@ class KokoroTtsClient(
     private fun speakSegmentsWithSystemTts(
         segments: List<String>,
         segmentLanguages: List<String>,
+        segmentSpeeds: List<Float> = emptyList(),
+        defaultSpeed: Float = com.example.data.model.DEFAULT_VOICE_SPEED,
         myToken: Int,
         loopSingleSegment: Boolean,
         onStarted: () -> Unit,
@@ -754,6 +800,10 @@ class KokoroTtsClient(
                     if (langTag.isNotBlank()) {
                         runCatching { engine.language = Locale.forLanguageTag(langTag) }
                     }
+                    val segSpeed = com.example.data.model.sanitizeVoiceSpeed(
+                        segmentSpeeds.getOrNull(idx) ?: defaultSpeed,
+                    )
+                    runCatching { engine.setSpeechRate(segSpeed) }
                     val uttId = "${UUID.randomUUID()}_$idx"
                     runCatching {
                         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {

@@ -5,12 +5,14 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AdminFilterConfig
 import com.example.data.model.DEFAULT_MY_LANGUAGE_CODE
+import com.example.data.model.DEFAULT_VOICE_SPEED
 import com.example.data.model.FlameShopItemId
 import com.example.data.model.GlobalTutorPersonality
 import com.example.data.model.ReaderBackgroundTheme
@@ -23,6 +25,7 @@ import com.example.data.model.TtsVoiceMode
 import com.example.data.model.UserGender
 import com.example.data.model.UserPreferences
 import com.example.data.model.VoiceSilenceProfile
+import com.example.data.model.sanitizeVoiceSpeed
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -56,8 +59,10 @@ class PreferencesStore(private val context: Context) {
         val TTS_VOICE_MODE = stringPreferencesKey("tts_voice_mode")
         val KOKORO_VOICE_IDS = stringPreferencesKey("kokoro_voice_ids_json")
         val TUTOR_KOKORO_VOICE_ID = stringPreferencesKey("tutor_kokoro_voice_id")
+        val VOICE_SPEED = floatPreferencesKey("voice_speed")
         val DUO_MODE_ENABLED = booleanPreferencesKey("duo_mode_enabled")
         val DUO_SECONDARY_KOKORO_VOICE_ID = stringPreferencesKey("duo_secondary_kokoro_voice_id")
+        val DUO_SECONDARY_VOICE_SPEED = floatPreferencesKey("duo_secondary_voice_speed")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val ADMIN_FILTER_CONFIG = stringPreferencesKey("admin_filter_config_json")
         val READER_PREFERENCES = stringPreferencesKey("reader_preferences_json")
@@ -138,8 +143,12 @@ class PreferencesStore(private val context: Context) {
             ttsVoiceMode = voiceMode,
             kokoroVoiceIds = parsedVoices,
             tutorKokoroVoiceId = prefs[Keys.TUTOR_KOKORO_VOICE_ID].orEmpty(),
+            voiceSpeed = sanitizeVoiceSpeed(prefs[Keys.VOICE_SPEED] ?: DEFAULT_VOICE_SPEED),
             duoModeEnabled = prefs[Keys.DUO_MODE_ENABLED] ?: false,
             duoSecondaryKokoroVoiceId = prefs[Keys.DUO_SECONDARY_KOKORO_VOICE_ID].orEmpty(),
+            duoSecondaryVoiceSpeed = (prefs[Keys.DUO_SECONDARY_VOICE_SPEED] ?: 0f).let { raw ->
+                if (raw > 0f && raw.isFinite()) sanitizeVoiceSpeed(raw) else 0f
+            },
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             globalPersonality = parsedPersonality,
             adminFilterConfig = parsedAdminConfig,
@@ -204,6 +213,22 @@ class PreferencesStore(private val context: Context) {
                 prefs.remove(Keys.DUO_SECONDARY_KOKORO_VOICE_ID)
             } else {
                 prefs[Keys.DUO_SECONDARY_KOKORO_VOICE_ID] = trimmed
+            }
+        }
+    }
+
+    suspend fun setVoiceSpeed(speed: Float) {
+        context.chispaDataStore.edit { prefs ->
+            prefs[Keys.VOICE_SPEED] = sanitizeVoiceSpeed(speed)
+        }
+    }
+
+    suspend fun setDuoSecondaryVoiceSpeed(speed: Float) {
+        context.chispaDataStore.edit { prefs ->
+            if (speed <= 0f || !speed.isFinite()) {
+                prefs.remove(Keys.DUO_SECONDARY_VOICE_SPEED)
+            } else {
+                prefs[Keys.DUO_SECONDARY_VOICE_SPEED] = sanitizeVoiceSpeed(speed)
             }
         }
     }

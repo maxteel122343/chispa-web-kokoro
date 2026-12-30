@@ -1005,6 +1005,12 @@ class ChispaApiClient(
                 """.trimIndent()
             }
             p.userMatchedRepeat && p.justCompletedRepeatPhrase.isNotBlank() -> {
+                val cleanFirst = p.userName.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                val praiseSample = if (cleanFirst.isNotBlank()) {
+                    "\"Parabéns, $cleanFirst.\" or \"Você está se saindo bem, $cleanFirst.\""
+                } else {
+                    "\"Parabéns.\" or \"Você está se saindo bem.\""
+                }
                 val advanceLine = if (p.nextPlannedPhrase.isNotBlank()) {
                     "- Do NOT ask them to repeat \"${p.justCompletedRepeatPhrase}\" again! Advance IMMEDIATELY to the next ${p.cefrLevel} level phrase: \"${p.nextPlannedPhrase}\".\n- In [DESAFIO], say directly: \"Repete: ${p.nextPlannedPhrase}.\""
                 } else {
@@ -1014,17 +1020,19 @@ class ChispaApiClient(
                 REPEAT SUCCESS ON THIS TURN:
                 - The learner nailed "${p.justCompletedRepeatPhrase}"!
                 - Set [HUMOR] to happy.
-                - DINÂMICA DE ACERTO: Give brief genuine praise (max 4-6 words, e.g. "Boa! Mandou bem."), show brief trust, and do NOT drag it out.
+                - DINÂMICA DE ACERTO (DIRECT TO USER): Praise the learner DIRECTLY by name — use $praiseSample. AVOID generic praise and NEVER skip straight to AI-only chatter!
                 $advanceLine
                 - Set [ERRADO] and [CERTO] to none so the UI advances immediately to the next exercise (unless the user introduced a brand-new off-context phrase that needs correction).
                 """.trimIndent()
             }
             p.consecutiveWins >= 1 -> {
+                val cleanFirst = p.userName.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                val nameClause = if (cleanFirst.isNotBlank()) " using \"$cleanFirst\" directly (e.g., \"Parabéns, $cleanFirst.\" / \"Você está se saindo bem, $cleanFirst.\")" else ""
                 """
                 WIN STREAK / DINÂMICA DE ACERTO (streak=${p.consecutiveWins}):
-                - When the learner answers accurately on this turn, DO NOT stay grumpy! Give real praise and approval (even with an edgy personality, show a fierce proud smile).
+                - When the learner answers accurately on this turn, DO NOT stay grumpy! Give direct, real praise and approval$nameClause (avoid generic praise or only talking between AIs).
                 - Show momentary trust with light tension (e.g., "tô confiando em você agora — não estraga essa sequência").
-                - If they do make a mistake now, call out the slip sharply and pull them back to focus.
+                - If they do make a mistake now, call out the slip sharply${if (cleanFirst.isNotBlank()) " calling \"$cleanFirst\" by name" else ""} and pull them back to focus.
                 """.trimIndent()
             }
             else -> ""
@@ -1233,15 +1241,19 @@ class ChispaApiClient(
             ((p.duoPartnerFuelLevel - p.fuelLevel) >= 0.12f || p.duoPartnerWoodFeeds > p.woodFeeds + 1)
         val primaryMuchMoreFed = p.duoPartnerVisible &&
             ((p.fuelLevel - p.duoPartnerFuelLevel) >= 0.12f || p.woodFeeds > p.duoPartnerWoodFeeds + 1)
+        val recentAssistantReplies = p.recentHistory
+            .filter { it.role.equals("assistant", ignoreCase = true) }
+            .map { it.content }
+        val rotationSeed = recentAssistantReplies.size + p.consecutiveMistakes + p.repeatAttemptCount
+        val userSucceeded = p.userMatchedRepeat || p.userMatchedTargetWord
         val detectedCats = com.example.data.seed.DuoBanterBank.detectCategories(
             userText = p.userText,
             isNudge = p.isNudge,
             consecutiveMistakes = p.consecutiveMistakes,
             repeatAttemptCount = p.repeatAttemptCount,
+            userSucceeded = userSucceeded,
+            rotationSeed = rotationSeed,
         )
-        val recentAssistantReplies = p.recentHistory
-            .filter { it.role.equals("assistant", ignoreCase = true) }
-            .map { it.content }
         val summonJustified = p.isNudge ||
             p.consecutiveMistakes >= 1 ||
             p.repeatAttemptCount >= 1 ||
@@ -1262,8 +1274,9 @@ class ChispaApiClient(
             isNudge = p.isNudge,
             consecutiveMistakes = p.consecutiveMistakes,
             repeatAttemptCount = p.repeatAttemptCount,
+            userSucceeded = userSucceeded,
             blockProfanity = p.adminFilterConfig.blockProfanityTerms,
-            rotationSeed = recentAssistantReplies.size + p.consecutiveMistakes + p.repeatAttemptCount,
+            rotationSeed = rotationSeed,
         )
         return buildList {
             add("MODO DUO (TWO FLAME CHARACTERS — ${p.duoPrimaryName.uppercase()} & ${p.duoPartnerName.uppercase()}):")
@@ -1277,9 +1290,14 @@ class ChispaApiClient(
             add("- LINE LENGTH & KOKORO COMPENSATION: Max 1 short sentence per [VOZ_A]/[VOZ_B] line (~5-15 words). Because TTS cannot shout, convey edge with dry, clipped phrasing and strong punctuation (., ?, !).")
             add("- STAY IN SCENE: NEVER mention being in Duo mode, having two voices, or having a dialogue.")
             add(profanityRule)
-            add("- Use Banco Duo as a TONE and vocabulary reference — adapt naturally to the current context instead of copying lines verbatim every turn.")
+            add("- Use Banco Duo as a TONE and vocabulary reference — alternate between roasting the user, trivial chat, gossiping about other AIs, quick praise when deserved, and bickering between the two flames.")
+            add("- PUNCTUAL LAUGH RULE: Drop ONE short laugh (\"hahaha\", \"kkkk\", \"rs\", \"hehe\", \"hahaha sério?\", \"kkkk para\") mid-line or at the end ONLY when mocking, reacting to something absurd, or teasing each other. NEVER laugh on every line.")
             add(bankRef)
             add("- After any brief spat between ${p.duoPrimaryName} and ${p.duoPartnerName}, ALWAYS return together to give the user a concrete ${p.targetLanguageName} task.")
+            val duoUserName = p.userName.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+            if (duoUserName.isNotBlank()) {
+                add("- DIRECT NAME RULE IN MODO DUO: Never stay stuck only talking between ${p.duoPrimaryName} and ${p.duoPartnerName}! When praising OR directly roasting $duoUserName, ALWAYS speak directly to $duoUserName (e.g., \"Parabéns, $duoUserName.\" / \"Você está se saindo bem, $duoUserName.\" or calling \"$duoUserName\" out by name in the roast).")
+            }
             if (partnerMuchMoreFed) {
                 add("- FUEL IMBALANCE (${p.duoPartnerName} has MORE life than ${p.duoPrimaryName}!): ${p.duoPartnerName} MUST call out ${p.duoPrimaryName} for nagging/complaining too much, and ${p.duoPrimaryName} snaps back calling ${p.duoPartnerName} soft or lazy before both push the user.")
             } else if (primaryMuchMoreFed) {

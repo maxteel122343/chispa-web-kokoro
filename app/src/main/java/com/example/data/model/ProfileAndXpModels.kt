@@ -85,9 +85,9 @@ fun buildUserProfilePromptBlock(userName: String, userGender: UserGender): Strin
             "CONCORDÂNCIA NEUTRA OU DIRETA sem assumir gênero (ex.: 'você', 'que lerdeza', 'mandou bem demais', 'que vacilo', 'foco total', evitando 'idioto/idiota' ou 'ele/ela' sem confirmação)."
     }
     val nameRule = if (cleanName.isNotBlank()) {
-        "NOME DO USUÁRIO: \"$cleanName\". Chame o usuário pelo nome quando for dar bronca, cobrar atenção ou elogiar com impacto (sem repetir em toda frase)."
+        "NOME DO USUÁRIO: \"$cleanName\". OBRIGATÓRIO falar diretamente com $cleanName: ao acertar use \"Parabéns, $cleanName.\" ou \"Você está se saindo bem, $cleanName.\"; ao xingar ou cobrar atenção use o nome \"$cleanName\" direto na bronca. NUNCA dê elogio genérico sem falar com o usuário e não fique só conversando entre as IAs."
     } else {
-        "NOME DO USUÁRIO: não informado. Fale direto com 'você'."
+        "NOME DO USUÁRIO: não informado. Fale direto com 'você' ao elogiar (\"Parabéns!\", \"Você está se saindo bem.\") e ao cobrar atenção."
     }
     return buildString {
         appendLine("PERFIL DO USUÁRIO:")

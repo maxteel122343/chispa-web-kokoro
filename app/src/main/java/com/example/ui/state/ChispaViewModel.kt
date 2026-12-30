@@ -220,6 +220,11 @@ class ChispaViewModel(
     private var fuelMonitorJob: Job? = null
     private var propReactionJob: Job? = null
     private var propCaptionClearJob: Job? = null
+    private var lessonTimerJob: Job? = null
+    private var rewardToastClearJob: Job? = null
+    private var rewardToastSeq = 0
+    private var praiseVariantSeq = 0
+    private val lessonAudioFeedback = com.example.audio.LessonAudioFeedback()
     private var lastThreatSpeechMs: Long = 0L
     private var lastWoodBegMs: Long = 0L
     private var lastPropSpeechMs: Long = 0L
@@ -251,15 +256,219 @@ class ChispaViewModel(
         onBanner = { msg -> showBanner(msg) },
         historyDir = readerHistoryDir,
         originalLanguageCode = { preferences.value.effectiveExplanationLanguageCode() },
+        ttsVoiceSpeed = { preferences.value.effectiveVoiceSpeed() },
     )
 
     init {
         viewModelScope.launch {
             repository.ensureInitialized()
             _isBootstrapped.value = true
+            initLessonSessionIfNeeded()
             initAuth()
         }
         startFuelMonitor()
+        startLessonTimer()
+    }
+
+    private fun initLessonSessionIfNeeded() {
+        val currentCefr = CefrLevel.fromCode(activeLanguage.value.cefrLevel)
+        val mastered = preferences.value.masteredPhrases
+        _voiceState.update { prev ->
+            if (prev.lessonSession.completedPhrases == 0 && prev.lessonSession.errorCount == 0 &&
+                prev.lessonSession.phase == com.example.data.model.LessonPhase.ACTIVE
+            ) {
+                prev.copy(
+                    lessonSession = com.example.data.model.createLessonSession(
+                        level = currentCefr,
+                        masteredPhrases = mastered,
+                        lessonNumber = prev.lessonSession.lessonNumber,
+                    ),
+                )
+            } else {
+                prev
+            }
+        }
+    }
+
+    private fun startLessonTimer() {
+        lessonTimerJob?.cancel()
+        lessonTimerJob = viewModelScope.launch {
+            while (true) {
+                delay(1000L)
+                if (!isAppForeground || _currentRoute.value != AppRoute.SPEAK) continue
+                val currentLesson = _voiceState.value.lessonSession
+                if (currentLesson.phase != com.example.data.model.LessonPhase.ACTIVE) continue
+                val nextRemaining = (currentLesson.remainingSec - 1).coerceAtLeast(0)
+                _voiceState.update { prev ->
+                    if (prev.lessonSession.phase != com.example.data.model.LessonPhase.ACTIVE) prev
+                    else prev.copy(lessonSession = prev.lessonSession.copy(remainingSec = nextRemaining))
+                }
+                if (nextRemaining == 0) {
+                    triggerLessonWrapUp()
+                }
+            }
+        }
+    }
+
+    fun toggleLessonAmbientMusicMute() {
+        var shouldMute = false
+        _voiceState.update { prev ->
+            shouldMute = !prev.lessonSession.ambientMusicMuted
+            prev.copy(
+                lessonSession = prev.lessonSession.copy(
+                    ambientMusicMuted = shouldMute,
+                    isAmbientMusicPlaying = if (shouldMute) false else prev.lessonSession.phase == com.example.data.model.LessonPhase.READY_FOR_NEXT,
+                ),
+            )
+        }
+        if (shouldMute) {
+            lessonAudioFeedback.stopAmbientMusic()
+        } else if (_voiceState.value.lessonSession.phase == com.example.data.model.LessonPhase.READY_FOR_NEXT) {
+            lessonAudioFeedback.startAmbientMusic()
+        }
+    }
+
+    fun startNextLesson() {
+        lessonAudioFeedback.stopAmbientMusic()
+        ttsClient.stopAll()
+        _isSpeakingText.value = false
+        _speakingKey.value = null
+        val prevLesson = _voiceState.value.lessonSession
+        val currentCefr = CefrLevel.fromCode(activeLanguage.value.cefrLevel)
+        val mastered = preferences.value.masteredPhrases
+        val carryOver = com.example.data.model.computeRemainingLevelPhrases(currentCefr, mastered)
+            .ifEmpty { prevLesson.remainingLevelPhrases }
+        val nextSession = com.example.data.model.createLessonSession(
+            level = currentCefr,
+            masteredPhrases = mastered,
+            lessonNumber = prevLesson.lessonNumber + 1,
+            carryOverPhrases = carryOver,
+        )
+        _voiceState.update { prev ->
+            prev.copy(
+                phase = VoicePhase.IDLE,
+                audioLevel = 0f,
+                duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                duoTalkingToEachOther = false,
+                pendingRepeatPhrase = "",
+                repeatAttempts = 0,
+                lessonSession = nextSession,
+            )
+        }
+    }
+
+    private fun triggerLessonWrapUp() {
+        val snap = _voiceState.value
+        if (snap.lessonSession.phase != com.example.data.model.LessonPhase.ACTIVE) return
+        val prefs = preferences.value
+        val currentCefr = CefrLevel.fromCode(activeLanguage.value.cefrLevel)
+        val remainingPhrases = com.example.data.model.computeRemainingLevelPhrases(
+            level = currentCefr,
+            masteredPhrases = prefs.masteredPhrases,
+        )
+        val updatedBase = snap.lessonSession.copy(
+            remainingSec = 0,
+            remainingLevelPhrases = remainingPhrases,
+            phase = com.example.data.model.LessonPhase.WRAPPING_UP,
+            wrapUpNextButtonVisible = false,
+        )
+        val duoEnabled = prefs.duoModeEnabled
+        val wrapLines = com.example.data.model.buildLessonWrapUpScript(
+            session = updatedBase,
+            userName = prefs.userName,
+            userGender = prefs.userGender,
+            duoEnabled = duoEnabled,
+            primaryName = com.example.data.model.DUO_PRIMARY_NAME,
+            partnerName = com.example.data.model.DUO_PARTNER_NAME,
+        )
+
+        // Stop active mic/barge-in so wrap-up speaks cleanly to the user
+        bargeInArmJob?.cancel()
+        nudgeJob?.cancel()
+        restartListenJob?.cancel()
+        thinkingTimerJob?.cancel()
+        pendingVoiceSubmitJob?.cancel()
+        speechEngine.stopBargeInMonitor()
+        speechEngine.stopListening()
+        speechEngine.releaseMediaMuteNow()
+        conversationSessionActive = false
+
+        _voiceState.update { prev ->
+            prev.copy(
+                phase = VoicePhase.SPEAKING,
+                conversationSessionActive = false,
+                duoPartnerVisible = prev.duoPartnerVisible || duoEnabled,
+                thinkingCountdownSec = 0,
+                thinkingProgress = 0f,
+                lessonSession = updatedBase.copy(
+                    wrapUpLines = wrapLines,
+                    wrapUpActiveSpeakerIndex = 0,
+                ),
+            )
+        }
+
+        val explanationLang = prefs.effectiveExplanationLanguageCode()
+        val tutorVoice = resolvedTutorExplanationVoice() ?: resolvedKokoroVoiceFor(activeLanguage.value.code)
+        val partnerVoice = if (duoEnabled) (resolvedDuoPartnerVoice() ?: tutorVoice) else tutorVoice
+
+        fun finishWrapUpWaitingState() {
+            val muted = _voiceState.value.lessonSession.ambientMusicMuted
+            val shouldPlayMusic = !muted && isAppForeground && _currentRoute.value == AppRoute.SPEAK
+            if (shouldPlayMusic) {
+                lessonAudioFeedback.startAmbientMusic()
+            }
+            _isSpeakingText.value = false
+            _speakingKey.value = null
+            _voiceState.update { prev ->
+                prev.copy(
+                    phase = VoicePhase.IDLE,
+                    audioLevel = 0f,
+                    duoActiveSpeaker = com.example.data.model.DuoSpeaker.NONE,
+                    duoTalkingToEachOther = false,
+                    lessonSession = prev.lessonSession.copy(
+                        phase = com.example.data.model.LessonPhase.READY_FOR_NEXT,
+                        wrapUpNextButtonVisible = true,
+                        wrapUpActiveSpeakerIndex = -1,
+                        isAmbientMusicPlaying = shouldPlayMusic,
+                    ),
+                )
+            }
+        }
+
+        val session = ttsClient.openProgressiveSession(
+            scope = viewModelScope,
+            languageCode = explanationLang,
+            voiceMode = prefs.ttsVoiceMode,
+            kokoroVoiceId = tutorVoice,
+            speechSpeed = prefs.effectiveVoiceSpeed(),
+            onStarted = {
+                _isSpeakingText.value = true
+            },
+            onSegmentStarted = { idx ->
+                val line = wrapLines.getOrNull(idx)
+                val speaker = if (line?.isPartner == true) {
+                    com.example.data.model.DuoSpeaker.VOICE_B
+                } else {
+                    com.example.data.model.DuoSpeaker.VOICE_A
+                }
+                _voiceState.update { prev ->
+                    prev.copy(
+                        duoActiveSpeaker = speaker,
+                        duoTalkingToEachOther = line?.isPartner == true,
+                        lessonSession = prev.lessonSession.copy(wrapUpActiveSpeakerIndex = idx),
+                    )
+                }
+            },
+            onFinished = { finishWrapUpWaitingState() },
+            onError = { finishWrapUpWaitingState() },
+        )
+
+        wrapLines.forEach { line ->
+            val vId = if (line.isPartner) partnerVoice else tutorVoice
+            val speed = if (line.isPartner) prefs.resolveDuoPartnerVoiceSpeed() else prefs.effectiveVoiceSpeed()
+            session.enqueueSegment(line.text, vId, explanationLang, speed)
+        }
+        session.markInputComplete()
     }
 
     private fun startFuelMonitor() {
@@ -467,6 +676,7 @@ class ChispaViewModel(
                     languageCode = explanationLang,
                     voiceMode = preferences.value.ttsVoiceMode,
                     kokoroVoiceId = partnerVoice,
+                    speechSpeed = preferences.value.resolveDuoPartnerVoiceSpeed(),
                     onStarted = {
                         _voiceState.update {
                             it.copy(
@@ -544,11 +754,13 @@ class ChispaViewModel(
                     SpeechChunk("Para de xingar o cara o tempo todo, sua insuportável.", explanationLang, partnerVoice, com.example.data.model.DuoSpeaker.VOICE_B),
                     SpeechChunk("Você que tá mole, seu folgado.", explanationLang, tutorVoice, com.example.data.model.DuoSpeaker.VOICE_A),
                 )
+                val prefsNow = preferences.value
                 val session = ttsClient.openProgressiveSession(
                     scope = viewModelScope,
                     languageCode = explanationLang,
-                    voiceMode = preferences.value.ttsVoiceMode,
+                    voiceMode = prefsNow.ttsVoiceMode,
                     kokoroVoiceId = partnerVoice,
+                    speechSpeed = prefsNow.effectiveVoiceSpeed(),
                     onStarted = {
                         _voiceState.update {
                             it.copy(
@@ -584,7 +796,14 @@ class ChispaViewModel(
                         }
                     },
                 )
-                banter.forEach { session.enqueueSegment(it.text, it.voiceId, it.langCode) }
+                banter.forEach {
+                    val segSpeed = if (it.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                        prefsNow.resolveDuoPartnerVoiceSpeed()
+                    } else {
+                        prefsNow.effectiveVoiceSpeed()
+                    }
+                    session.enqueueSegment(it.text, it.voiceId, it.langCode, segSpeed)
+                }
                 session.markInputComplete()
             }
         }
@@ -633,6 +852,7 @@ class ChispaViewModel(
                         languageCode = explanationLang,
                         voiceMode = prefs.ttsVoiceMode,
                         kokoroVoiceId = kokoroVoice,
+                        speechSpeed = prefs.effectiveVoiceSpeed(),
                         onStarted = {
                             _isSpeakingText.value = true
                             _voiceState.update { it.copy(phase = VoicePhase.SPEAKING, audioLevel = 0.42f) }
@@ -699,8 +919,14 @@ class ChispaViewModel(
         if (!inForeground) {
             propReactionJob?.cancel()
             propCaptionClearJob?.cancel()
+            lessonAudioFeedback.stopAmbientMusic()
             endConversationLoop()
             readerController.pausePlayback()
+        } else if (_currentRoute.value == AppRoute.SPEAK &&
+            _voiceState.value.lessonSession.phase == com.example.data.model.LessonPhase.READY_FOR_NEXT &&
+            !_voiceState.value.lessonSession.ambientMusicMuted
+        ) {
+            lessonAudioFeedback.startAmbientMusic()
         }
         syncFoguinhoKeepAlive()
     }
@@ -710,6 +936,7 @@ class ChispaViewModel(
         if (_currentRoute.value == AppRoute.SPEAK && route != AppRoute.SPEAK) {
             propReactionJob?.cancel()
             propCaptionClearJob?.cancel()
+            lessonAudioFeedback.stopAmbientMusic()
             endConversationLoop()
         }
         if (_currentRoute.value == AppRoute.READER && route != AppRoute.READER) {
@@ -1071,6 +1298,14 @@ class ChispaViewModel(
 
     fun setDuoSecondaryKokoroVoiceId(voiceId: String) {
         viewModelScope.launch { repository.preferencesStore.setDuoSecondaryKokoroVoiceId(voiceId) }
+    }
+
+    fun setVoiceSpeed(speed: Float) {
+        viewModelScope.launch { repository.preferencesStore.setVoiceSpeed(speed) }
+    }
+
+    fun setDuoSecondaryVoiceSpeed(speed: Float) {
+        viewModelScope.launch { repository.preferencesStore.setDuoSecondaryVoiceSpeed(speed) }
     }
 
     /** Strictly for target study language pronunciation (flashcards, phrasebook, games, drills). */
@@ -1753,6 +1988,7 @@ class ChispaViewModel(
                         languageCode = explanationLang,
                         voiceMode = prefs.ttsVoiceMode,
                         kokoroVoiceId = tutorKokoroVoice,
+                        speechSpeed = prefs.effectiveVoiceSpeed(),
                         onStarted = {
                             val now = System.currentTimeMillis()
                             firstAudioStartedMsRef.compareAndSet(null, now)
@@ -1878,6 +2114,14 @@ class ChispaViewModel(
                                     voiceMode = TtsVoiceMode.SYSTEM,
                                     kokoroVoiceId = null,
                                     segmentLanguageCodes = fallbackChunks.map { it.langCode },
+                                    speechSpeed = prefs.effectiveVoiceSpeed(),
+                                    segmentSpeeds = fallbackChunks.map {
+                                        if (it.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                                            prefs.resolveDuoPartnerVoiceSpeed()
+                                        } else {
+                                            prefs.effectiveVoiceSpeed()
+                                        }
+                                    },
                                     onStarted = {
                                         _isSpeakingText.value = true
                                         _voiceState.update {
@@ -1979,7 +2223,12 @@ class ChispaViewModel(
                             )
                             chunks.forEach { chunk ->
                                 enqueuedChunks.add(chunk)
-                                session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                                val segSpeed = if (chunk.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                                    prefs.resolveDuoPartnerVoiceSpeed()
+                                } else {
+                                    prefs.effectiveVoiceSpeed()
+                                }
+                                session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode, segSpeed)
                             }
                         },
                     )
@@ -2004,7 +2253,12 @@ class ChispaViewModel(
                         }
                         chunks.forEach { chunk ->
                             enqueuedChunks.add(chunk)
-                            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                            val segSpeed = if (chunk.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                                prefs.resolveDuoPartnerVoiceSpeed()
+                            } else {
+                                prefs.effectiveVoiceSpeed()
+                            }
+                            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode, segSpeed)
                         }
                     }
 
@@ -2100,12 +2354,90 @@ class ChispaViewModel(
                     )
                 }
 
+                // Track lesson progress, AI-created phrases, hits/errors, XP burst toast, & reward chime
+                val normalizedJustCompleted = com.example.data.model.CefrPhrasePlan.normalizePhraseKey(justCompletedPhrase)
+                val normalizedAiSuggested = com.example.data.model.CefrPhrasePlan.normalizePhraseKey(nextPendingRepeat)
+                val bankKeysForLevel = com.example.data.model.CefrPhrasePlan.phrasesFor(CefrLevel.fromCode(activeLang.cefrLevel))
+                    .map { com.example.data.model.CefrPhrasePlan.normalizePhraseKey(it.english) }
+                    .toSet()
+                val isNewAiPersonalizedPhrase = normalizedAiSuggested.isNotBlank() &&
+                    normalizedAiSuggested !in bankKeysForLevel
+                val turnXpAward = if (matchedRepeat) reply.xpAwarded.coerceAtLeast(15) else reply.xpAwarded
+                val realSpokenError = !matchedRepeat && !userMatchedTargetWord &&
+                    (rawReply.wrongPhrase.isNotBlank() || (currentPendingRepeat.isNotEmpty() && !reachedLimit))
+                val errorSnippet = when {
+                    rawReply.wrongPhrase.isNotBlank() -> rawReply.wrongPhrase.trim().take(48)
+                    currentPendingRepeat.isNotEmpty() -> currentPendingRepeat.trim().take(48)
+                    else -> ""
+                }
+                val updatedRemainingPhrases = com.example.data.model.computeRemainingLevelPhrases(
+                    level = CefrLevel.fromCode(activeLang.cefrLevel),
+                    masteredPhrases = effectiveMastered,
+                )
+                var rewardToShow: com.example.data.model.LessonRewardToast? = null
+                _voiceState.update { prev ->
+                    val ls = prev.lessonSession
+                    val newPersonalizedKeys = if (isNewAiPersonalizedPhrase) {
+                        ls.personalizedPhraseKeys + normalizedAiSuggested
+                    } else {
+                        ls.personalizedPhraseKeys
+                    }
+                    val extraFromNewPersonalized = if (isNewAiPersonalizedPhrase && normalizedAiSuggested !in ls.personalizedPhraseKeys) {
+                        1
+                    } else {
+                        0
+                    }
+                    val nextCompleted = if (matchedRepeat) ls.completedPhrases + 1 else ls.completedPhrases
+                    val nextTarget = maxOf(ls.targetPhraseCount + extraFromNewPersonalized, nextCompleted)
+                    val nextCorrect = if (matchedRepeat) ls.correctCount + 1 else ls.correctCount
+                    val nextErrors = if (realSpokenError) ls.errorCount + 1 else ls.errorCount
+                    val nextMissed = if (realSpokenError && errorSnippet.isNotBlank()) {
+                        (listOf(errorSnippet) + ls.missedWords).distinct().take(4)
+                    } else {
+                        ls.missedWords
+                    }
+                    if (matchedRepeat) {
+                        rewardToShow = com.example.data.model.LessonRewardToast(
+                            token = ++rewardToastSeq,
+                            xpAmount = turnXpAward,
+                            headline = com.example.data.model.buildDirectPraiseHeadline(
+                                userName = prefs.userName,
+                                userGender = prefs.userGender,
+                                variantIndex = praiseVariantSeq++,
+                            ),
+                            subtitle = if (normalizedJustCompleted.isNotBlank()) "+$turnXpAward XP · Frase dominada" else "+$turnXpAward XP",
+                        )
+                    }
+                    prev.copy(
+                        lessonSession = ls.copy(
+                            targetPhraseCount = nextTarget,
+                            completedPhrases = nextCompleted,
+                            correctCount = nextCorrect,
+                            errorCount = nextErrors,
+                            xpEarnedInLesson = ls.xpEarnedInLesson + if (matchedRepeat) turnXpAward else 0,
+                            personalizedPhraseKeys = newPersonalizedKeys,
+                            missedWords = nextMissed,
+                            remainingLevelPhrases = updatedRemainingPhrases,
+                        ),
+                        rewardToast = rewardToShow ?: prev.rewardToast,
+                    )
+                }
+                if (rewardToShow != null) {
+                    lessonAudioFeedback.playRewardChime()
+                    rewardToastClearJob?.cancel()
+                    val toastToken = rewardToShow!!.token
+                    rewardToastClearJob = viewModelScope.launch {
+                        delay(2600L)
+                        _voiceState.update { prev ->
+                            if (prev.rewardToast?.token == toastToken) prev.copy(rewardToast = null) else prev
+                        }
+                    }
+                }
+
                 // Track mastered phrases & auto-advance CEFR only on sustained clean win streaks
                 if (matchedRepeat && justCompletedPhrase.isNotBlank()) {
                     viewModelScope.launch {
-                        repository.preferencesStore.markPhraseMastered(
-                            com.example.data.model.CefrPhrasePlan.normalizePhraseKey(justCompletedPhrase),
-                        )
+                        repository.preferencesStore.markPhraseMastered(normalizedJustCompleted)
                     }
                 }
                 val updatedStreak = _voiceState.value.consecutiveWins
@@ -2130,7 +2462,7 @@ class ChispaViewModel(
                             source = if (situation != null) "situation" else "voice",
                             situation = situation,
                             grammarContext = grammarContext,
-                            reply = reply,
+                            reply = if (matchedRepeat) reply.copy(xpAwarded = turnXpAward) else reply,
                         )
                         voiceConversationId = savedConvId
                     } catch (e: CancellationException) {
@@ -2347,6 +2679,7 @@ class ChispaViewModel(
                         languageCode = explanationLang,
                         voiceMode = prefs.ttsVoiceMode,
                         kokoroVoiceId = tutorKokoroVoice,
+                        speechSpeed = prefs.effectiveVoiceSpeed(),
                         onStarted = {
                             val now = System.currentTimeMillis()
                             firstAudioStartedMsRef.compareAndSet(null, now)
@@ -2462,6 +2795,7 @@ class ChispaViewModel(
                                     languageCode = explanationLang,
                                     voiceMode = TtsVoiceMode.SYSTEM,
                                     kokoroVoiceId = null,
+                                    speechSpeed = prefs.effectiveVoiceSpeed(),
                                     onStarted = {
                                         _isSpeakingText.value = true
                                         _voiceState.update {
@@ -2494,7 +2828,14 @@ class ChispaViewModel(
                                         }
                                     },
                                 )
-                                fallbackChunks.forEach { sysSession.enqueueSegment(it.text, null, it.langCode) }
+                                fallbackChunks.forEach {
+                                    val segSpeed = if (it.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                                        prefs.resolveDuoPartnerVoiceSpeed()
+                                    } else {
+                                        prefs.effectiveVoiceSpeed()
+                                    }
+                                    sysSession.enqueueSegment(it.text, null, it.langCode, segSpeed)
+                                }
                                 sysSession.markInputComplete()
                             } else {
                                 _isSpeakingText.value = false
@@ -2564,7 +2905,12 @@ class ChispaViewModel(
                             )
                             chunks.forEach { chunk ->
                                 enqueuedChunks.add(chunk)
-                                session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                                val segSpeed = if (chunk.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                                    prefs.resolveDuoPartnerVoiceSpeed()
+                                } else {
+                                    prefs.effectiveVoiceSpeed()
+                                }
+                                session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode, segSpeed)
                             }
                         },
                     )
@@ -2585,7 +2931,12 @@ class ChispaViewModel(
                         }
                         chunks.forEach { chunk ->
                             enqueuedChunks.add(chunk)
-                            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+                            val segSpeed = if (chunk.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                                prefs.resolveDuoPartnerVoiceSpeed()
+                            } else {
+                                prefs.effectiveVoiceSpeed()
+                            }
+                            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode, segSpeed)
                         }
                     }
                     hasSuggestionRef.set(pendingRepeat.isNotEmpty() || reply.suggestedPhrase.isNotBlank())
@@ -2912,6 +3263,7 @@ class ChispaViewModel(
             languageCode = explanationLang,
             voiceMode = prefs.ttsVoiceMode,
             kokoroVoiceId = tutorKokoroVoice,
+            speechSpeed = prefs.effectiveVoiceSpeed(),
             onStarted = {
                 thinkingTimerJob?.cancel()
                 _isSpeakingText.value = true
@@ -3005,6 +3357,7 @@ class ChispaViewModel(
                         languageCode = explanationLang,
                         voiceMode = TtsVoiceMode.SYSTEM,
                         kokoroVoiceId = null,
+                        speechSpeed = prefs.effectiveVoiceSpeed(),
                         onStarted = {
                             _isSpeakingText.value = true
                             _voiceState.update {
@@ -3037,7 +3390,14 @@ class ChispaViewModel(
                             }
                         },
                     )
-                    chunks.forEach { sysSession.enqueueSegment(it.text, null, it.langCode) }
+                    chunks.forEach {
+                        val segSpeed = if (it.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                            prefs.resolveDuoPartnerVoiceSpeed()
+                        } else {
+                            prefs.effectiveVoiceSpeed()
+                        }
+                        sysSession.enqueueSegment(it.text, null, it.langCode, segSpeed)
+                    }
                     sysSession.markInputComplete()
                 } else {
                     _isSpeakingText.value = false
@@ -3056,7 +3416,12 @@ class ChispaViewModel(
             },
         )
         chunks.forEach { chunk ->
-            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode)
+            val segSpeed = if (chunk.speaker == com.example.data.model.DuoSpeaker.VOICE_B) {
+                prefs.resolveDuoPartnerVoiceSpeed()
+            } else {
+                prefs.effectiveVoiceSpeed()
+            }
+            session.enqueueSegment(chunk.text, chunk.voiceId, chunk.langCode, segSpeed)
         }
         session.markInputComplete()
     }
@@ -3108,6 +3473,7 @@ class ChispaViewModel(
                 languageCode = explanationLang,
                 voiceMode = prefs.ttsVoiceMode,
                 kokoroVoiceId = voiceByCharacterId[firstTurn.characterId],
+                speechSpeed = prefs.effectiveVoiceSpeed(),
                 onStarted = {
                     _isSpeakingText.value = true
                 },
@@ -3148,11 +3514,18 @@ class ChispaViewModel(
                     }
                 },
             )
+            val primaryCharId = activeSpecs.firstOrNull()?.id
             turns.forEach { turn ->
+                val segSpeed = if (turn.characterId == primaryCharId) {
+                    prefs.effectiveVoiceSpeed()
+                } else {
+                    prefs.resolveDuoPartnerVoiceSpeed()
+                }
                 session.enqueueSegment(
                     rawText = turn.text,
                     voiceId = voiceByCharacterId[turn.characterId],
                     languageCode = explanationLang,
+                    speed = segSpeed,
                 )
             }
             session.markInputComplete()
@@ -3178,6 +3551,7 @@ class ChispaViewModel(
             languageCode = languageCode,
             voiceMode = prefs.ttsVoiceMode,
             kokoroVoiceId = resolvedKokoroVoiceFor(languageCode),
+            speechSpeed = prefs.effectiveVoiceSpeed(),
             onStarted = { _isSpeakingText.value = true },
             onFinished = {
                 _isSpeakingText.value = false
@@ -3639,6 +4013,9 @@ class ChispaViewModel(
     }
 
     override fun onCleared() {
+        lessonTimerJob?.cancel()
+        rewardToastClearJob?.cancel()
+        lessonAudioFeedback.stopAmbientMusic()
         apiClient.stopKeepAlive(owner = "foguinho")
         ttsClient.stopKeepAlive()
         endConversationLoop()

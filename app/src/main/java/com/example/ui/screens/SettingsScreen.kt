@@ -120,8 +120,10 @@ fun SettingsScreen(
     onSetVoiceMode: (TtsVoiceMode) -> Unit,
     onSetKokoroVoiceId: (String, String) -> Unit,
     onSetTutorKokoroVoiceId: (String) -> Unit,
+    onSetVoiceSpeed: (Float) -> Unit = {},
     onSetDuoModeEnabled: (Boolean) -> Unit = {},
     onSetDuoSecondaryKokoroVoiceId: (String) -> Unit = {},
+    onSetDuoSecondaryVoiceSpeed: (Float) -> Unit = {},
     onLoadKokoroVoices: () -> Unit,
     onAddMemory: (String, MemoryCategory) -> Unit,
     onDeleteMemory: (Long) -> Unit,
@@ -680,6 +682,58 @@ fun SettingsScreen(
                         }
                     }
 
+                    HorizontalDivider(color = ChispaBorder)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Velocidade da voz",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        )
+                        Text(
+                            "Padrão: 1.3x. Aplicada na fala do Kokoro e na voz offline do sistema.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = ChispaInkMuted),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val activeSpeed = preferences.effectiveVoiceSpeed()
+                            com.example.data.model.VOICE_SPEED_OPTIONS.forEach { speedOption ->
+                                val selected = kotlin.math.abs(activeSpeed - speedOption) < 0.01f
+                                val label = com.example.data.model.formatVoiceSpeedLabel(speedOption)
+                                Surface(
+                                    onClick = { onSetVoiceSpeed(speedOption) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) ChispaSpark else ChispaCream,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) ChispaSpark else ChispaBorder,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_voice_speed_${label.replace('.', '_')}"),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (selected) Color.White else ChispaInk,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = ChispaBorder)
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -912,6 +966,78 @@ fun SettingsScreen(
                                         Icons.Default.ExpandMore,
                                         contentDescription = "Abrir seletor de voz do segundo personagem",
                                     )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Velocidade do 2º personagem (Voz B)",
+                                style = MaterialTheme.typography.labelMedium.copy(color = ChispaInk),
+                            )
+                            val useGlobalPartnerSpeed = preferences.duoSecondaryVoiceSpeed <= 0f
+                            val globalLabel = com.example.data.model.formatVoiceSpeedLabel(preferences.effectiveVoiceSpeed())
+                            Surface(
+                                onClick = { onSetDuoSecondaryVoiceSpeed(0f) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (useGlobalPartnerSpeed) ChispaSpark else ChispaCream,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (useGlobalPartnerSpeed) ChispaSpark else ChispaBorder,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_duo_voice_speed_global"),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Usar mesma global ($globalLabel)",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (useGlobalPartnerSpeed) Color.White else ChispaInk,
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                com.example.data.model.VOICE_SPEED_OPTIONS.forEach { speedOption ->
+                                    val selected = !useGlobalPartnerSpeed &&
+                                        kotlin.math.abs(preferences.duoSecondaryVoiceSpeed - speedOption) < 0.01f
+                                    val label = com.example.data.model.formatVoiceSpeedLabel(speedOption)
+                                    Surface(
+                                        onClick = { onSetDuoSecondaryVoiceSpeed(speedOption) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (selected) ChispaSpark else ChispaCream,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) ChispaSpark else ChispaBorder,
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_duo_voice_speed_${label.replace('.', '_')}"),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (selected) Color.White else ChispaInk,
+                                                ),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

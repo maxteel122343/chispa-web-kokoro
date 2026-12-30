@@ -123,4 +123,53 @@ class DuoBanterBankTest {
         assertTrue(clean.none { it.second.lowercase().contains("porra") })
         assertTrue(clean.none { it.second.lowercase().contains("merda") })
     }
+
+    @Test
+    fun expandedListsAndRisadaArePresentAndRespectedByProfanityFilter() {
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("filho da puta") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("corno") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("salafrário") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("hospício") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("remédio") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("leso", ignoreCase = true) })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("tchê") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO.any { it.contains("mano", ignoreCase = true) })
+
+        assertTrue(DuoBanterBank.ADJETIVOS.size >= 25)
+        assertTrue(DuoBanterBank.CONVERSA_TRIVIAL.isNotEmpty())
+        assertTrue(DuoBanterBank.FALAR_MAL_DE_OUTRA_IA.isNotEmpty())
+        assertTrue(DuoBanterBank.ELOGIO_USUARIO.isNotEmpty())
+        assertTrue(DuoBanterBank.XINGAMENTO_ENTRE_ELES.isNotEmpty())
+        assertTrue(DuoBanterBank.RISADA.contains("hahaha"))
+        assertTrue(DuoBanterBank.RISADA.contains("kkkkk"))
+        assertTrue(DuoBanterBank.RISADA.contains("kkkk"))
+        assertTrue(DuoBanterBank.RISADA.contains("rs"))
+        assertTrue(DuoBanterBank.RISADA.contains("hehe"))
+        assertTrue(DuoBanterBank.RISADA.any { it.contains("hahaha caralho") })
+        assertTrue(DuoBanterBank.RISADA.any { it.contains("kkkk que merda") })
+        assertTrue(DuoBanterBank.RISADA.any { it.contains("hahaha sério?") })
+        assertTrue(DuoBanterBank.RISADA.any { it.contains("kkkk para") })
+
+        assertTrue(DuoBanterBank.RISADA_CLEAN.none { it.contains("caralho") || it.contains("merda") })
+        assertTrue(DuoBanterBank.XINGAMENTO_USUARIO_CLEAN.none { it.contains("puta") || it.contains("corno") || it.contains("caralho") })
+
+        val firstPick = DuoBanterBank.pickFresh(DuoBanterBank.Category.RISADA, emptyList(), blockProfanity = true, count = 2, seed = 0)
+        val secondPick = DuoBanterBank.pickFresh(DuoBanterBank.Category.RISADA, firstPick, blockProfanity = true, count = 2, seed = 0)
+        assertTrue(secondPick.none { it in firstPick })
+
+        val ref = DuoBanterBank.buildPromptReference(
+            userText = "",
+            isNudge = true,
+            userSucceeded = true,
+            blockProfanity = true,
+            rotationSeed = 1,
+        )
+        assertTrue(ref.contains("Risada pontual"))
+        assertTrue(ref.contains("Conversa trivial"))
+        assertTrue(ref.contains("Falar mal de outra IA"))
+        assertTrue(ref.contains("Elogio usuário"))
+        assertFalse(ref.lowercase().contains("caralho"))
+        assertFalse(ref.lowercase().contains("porra"))
+        assertFalse(ref.lowercase().contains("merda"))
+    }
 }

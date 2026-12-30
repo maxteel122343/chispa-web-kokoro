@@ -482,6 +482,17 @@ enum class SwearModeLevel(val label: String) {
     }
 }
 
+const val DEFAULT_VOICE_SPEED = 1.3f
+const val MIN_VOICE_SPEED = 0.5f
+const val MAX_VOICE_SPEED = 2.0f
+val VOICE_SPEED_OPTIONS: List<Float> = listOf(0.5f, 1.0f, 1.3f, 1.5f, 2.0f)
+
+fun sanitizeVoiceSpeed(raw: Float, fallback: Float = DEFAULT_VOICE_SPEED): Float =
+    if (raw.isFinite() && raw > 0f) raw.coerceIn(MIN_VOICE_SPEED, MAX_VOICE_SPEED) else fallback
+
+fun formatVoiceSpeedLabel(speed: Float): String =
+    String.format(java.util.Locale.US, "%.1fx", sanitizeVoiceSpeed(speed))
+
 data class UserPreferences(
     val nativeLanguage: String = DEFAULT_MY_LANGUAGE_CODE,
     val explanationLanguage: String = "",
@@ -497,8 +508,10 @@ data class UserPreferences(
     val ttsVoiceMode: TtsVoiceMode = TtsVoiceMode.KOKORO_FASTAPI,
     val kokoroVoiceIds: Map<String, String> = emptyMap(),
     val tutorKokoroVoiceId: String = "",
+    val voiceSpeed: Float = DEFAULT_VOICE_SPEED,
     val duoModeEnabled: Boolean = false,
     val duoSecondaryKokoroVoiceId: String = "",
+    val duoSecondaryVoiceSpeed: Float = 0f,
     val onboardingCompleted: Boolean = false,
     val globalPersonality: GlobalTutorPersonality = GlobalTutorPersonality(),
     val adminFilterConfig: AdminFilterConfig = AdminFilterConfig(),
@@ -514,6 +527,15 @@ data class UserPreferences(
 ) {
     fun effectiveExplanationLanguageCode(): String =
         explanationLanguage.trim().ifEmpty { nativeLanguage.trim().ifEmpty { DEFAULT_MY_LANGUAGE_CODE } }
+
+    fun effectiveVoiceSpeed(): Float = sanitizeVoiceSpeed(voiceSpeed)
+
+    fun resolveDuoPartnerVoiceSpeed(): Float =
+        if (duoSecondaryVoiceSpeed > 0f && duoSecondaryVoiceSpeed.isFinite()) {
+            sanitizeVoiceSpeed(duoSecondaryVoiceSpeed, effectiveVoiceSpeed())
+        } else {
+            effectiveVoiceSpeed()
+        }
 }
 
 enum class DuoSpeaker {
@@ -570,6 +592,8 @@ data class VoiceInteractionState(
     val activeCharacterSpeakerId: String = "",
     val characterFuelLevels: Map<String, Float> = emptyMap(),
     val lastBanterLine: String = "",
+    val lessonSession: LessonSessionState = LessonSessionState(),
+    val rewardToast: LessonRewardToast? = null,
 )
 
 data class AuthUser(

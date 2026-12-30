@@ -130,6 +130,9 @@ import com.example.ui.components.FlameXpShopSheet
 import com.example.ui.components.InlineErrorBanner
 import com.example.ui.components.LanguageFlagButton
 import com.example.ui.components.LanguagePickerDialog
+import com.example.ui.components.LessonProgressHud
+import com.example.ui.components.LessonWrapUpOverlay
+import com.example.ui.components.LessonXpRewardOverlay
 import com.example.ui.components.PlannedRepeatPhraseCard
 import com.example.ui.components.StructuredReplyCards
 import com.example.ui.components.WaterCupPropArt
@@ -189,6 +192,8 @@ fun VoiceHomeScreen(
     onUnlockCharacterTrio: (CharacterTrioBundle) -> Unit = {},
     onToggleActiveCharacter: (String) -> Unit = {},
     onSwapActiveCharacter: (enterId: String, exitId: String) -> Unit = { _, _ -> },
+    onStartNextLesson: () -> Unit = {},
+    onToggleLessonMusicMute: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -469,6 +474,14 @@ fun VoiceHomeScreen(
             (effectiveStage != CorrectionStage.HIDDEN) &&
             (voiceState.phase != VoicePhase.LISTENING || hasPendingRepeat)
 
+        // Compact lesson progress counter (e.g. 3/15) and CEFR-scaled countdown timer
+        LessonProgressHud(
+            session = voiceState.lessonSession,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 8.dp, start = 80.dp, end = 80.dp),
+        )
+
         // Top Duo life bars (Chispa & Brasa) cleanly framed between corner props
         if (showDuoPair) {
             val partnerSpeakingTop = voiceState.phase == VoicePhase.SPEAKING &&
@@ -486,7 +499,7 @@ fun VoiceHomeScreen(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .widthIn(max = 460.dp)
-                    .padding(top = 18.dp, start = 80.dp, end = 80.dp)
+                    .padding(top = 56.dp, start = 80.dp, end = 80.dp)
                     .testTag("duo_top_health_bars"),
             )
         }
@@ -517,7 +530,7 @@ fun VoiceHomeScreen(
                 .fillMaxWidth()
                 .widthIn(max = 520.dp)
                 .padding(horizontal = 24.dp)
-                .padding(top = if (showDuoPair) 82.dp else 42.dp),
+                .padding(top = if (showDuoPair) 118.dp else 64.dp),
         ) {
             CorrectionSpotlight(
                 wrongPhrase = displayWrong,
@@ -537,7 +550,7 @@ fun VoiceHomeScreen(
                 .fillMaxWidth()
                 .widthIn(max = 460.dp)
                 .padding(horizontal = 78.dp)
-                .padding(top = if (showDuoPair) 82.dp else 18.dp),
+                .padding(top = if (showDuoPair) 118.dp else 60.dp),
         ) {
             PlannedRepeatPhraseCard(
                 cefrLevel = currentCefr,
@@ -1296,6 +1309,22 @@ fun VoiceHomeScreen(
                 )
             }
         }
+
+        // Animated "Parabéns" + rising "+XP" celebration pop on correct answers
+        LessonXpRewardOverlay(
+            toast = voiceState.rewardToast,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(bottom = 176.dp, start = 24.dp, end = 24.dp),
+        )
+
+        // End-of-lesson wrap-up summary, casual tutor banter, waiting music & next lesson CTA
+        LessonWrapUpOverlay(
+            session = voiceState.lessonSession,
+            onStartNextLesson = onStartNextLesson,
+            onToggleAmbientMusicMute = onToggleLessonMusicMute,
+            modifier = Modifier.align(Alignment.Center),
+        )
     }
 
     // All secondary controls, transcript, feedback cards, Type input, Modo Conversa, Settings & Progress

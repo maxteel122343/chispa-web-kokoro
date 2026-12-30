@@ -264,6 +264,8 @@ fun ChispaApp(
                         onUnlockCharacterTrio = viewModel::unlockCharacterTrio,
                         onToggleActiveCharacter = viewModel::toggleActiveCharacter,
                         onSwapActiveCharacter = viewModel::swapActiveCharacter,
+                        onStartNextLesson = viewModel::startNextLesson,
+                        onToggleLessonMusicMute = viewModel::toggleLessonAmbientMusicMute,
                     )
                     AppRoute.CHAT -> ChatScreen(
                         activeLanguage = activeLanguage,
@@ -423,8 +425,10 @@ fun ChispaApp(
                         onSetVoiceMode = viewModel::setTtsVoiceMode,
                         onSetKokoroVoiceId = viewModel::setKokoroVoiceId,
                         onSetTutorKokoroVoiceId = viewModel::setTutorKokoroVoiceId,
+                        onSetVoiceSpeed = viewModel::setVoiceSpeed,
                         onSetDuoModeEnabled = viewModel::setDuoModeEnabled,
                         onSetDuoSecondaryKokoroVoiceId = viewModel::setDuoSecondaryKokoroVoiceId,
+                        onSetDuoSecondaryVoiceSpeed = viewModel::setDuoSecondaryVoiceSpeed,
                         onLoadKokoroVoices = viewModel::loadKokoroVoices,
                         onAddMemory = viewModel::addMemory,
                         onDeleteMemory = viewModel::deleteMemory,

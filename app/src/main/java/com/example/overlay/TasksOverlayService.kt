@@ -976,6 +976,7 @@ class TasksOverlayService :
                     languageCode = normalizeSpeechLang(langCode),
                     voiceMode = prefs.ttsVoiceMode,
                     kokoroVoiceId = voiceId,
+                    speechSpeed = prefs.effectiveVoiceSpeed(),
                     onStarted = {
                         val now = System.currentTimeMillis()
                         if (firstAudioStartedMs == null) {
@@ -1117,6 +1118,7 @@ class TasksOverlayService :
             languageCode = normalizeSpeechLang(langCode),
             voiceMode = prefs.ttsVoiceMode,
             kokoroVoiceId = voiceId,
+            speechSpeed = prefs.effectiveVoiceSpeed(),
             onStarted = {
                 _voiceStatus.value = TaskVoiceStatus.SPEAKING
                 app.tasksRepository.alarmEngine.markSpeechPlaybackStarted()
@@ -1138,6 +1140,7 @@ class TasksOverlayService :
                         languageCode = normalizeSpeechLang(langCode),
                         voiceMode = TtsVoiceMode.SYSTEM,
                         kokoroVoiceId = null,
+                        speechSpeed = prefs.effectiveVoiceSpeed(),
                         onStarted = {
                             app.tasksRepository.alarmEngine.markSpeechPlaybackStarted()
                         },

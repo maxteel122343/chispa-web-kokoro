@@ -207,6 +207,7 @@ fun TasksBoardScreen(
                         languageCode = langTag,
                         voiceMode = prefs.ttsVoiceMode,
                         kokoroVoiceId = voiceId,
+                        speechSpeed = prefs.effectiveVoiceSpeed(),
                         onStarted = {
                             val now = System.currentTimeMillis()
                             if (firstAudioStartedMs == null) {

@@ -65,6 +65,7 @@ class ReaderController(
     private val onBanner: (String) -> Unit,
     private val historyDir: File? = null,
     private val originalLanguageCode: () -> String = activeTargetLanguageCode,
+    private val ttsVoiceSpeed: () -> Float = { com.example.data.model.DEFAULT_VOICE_SPEED },
 ) {
     val preferences: StateFlow<ReaderPreferences> = preferencesStore.readerPreferencesFlow
         .stateIn(scope, SharingStarted.Eagerly, ReaderPreferences())
@@ -1444,6 +1445,7 @@ class ReaderController(
             kokoroVoiceId = firstVoice,
             segmentKokoroVoices = segmentVoices,
             segmentLanguageCodes = segmentLanguageCodes,
+            speechSpeed = ttsVoiceSpeed(),
             loopSingleSegment = loopCurrentBlock,
             onStarted = {
                 _state.update { it.copy(ttsPlaying = true) }
