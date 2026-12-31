@@ -20,16 +20,20 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +51,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,6 +62,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -73,8 +80,10 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
@@ -84,6 +93,7 @@ import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -104,10 +114,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -129,6 +141,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -157,32 +170,61 @@ import com.example.data.model.ReaderTtsTarget
 import com.example.data.model.ReaderUiState
 import com.example.data.model.ReaderViewMode
 import com.example.data.model.ReaderWordAlignment
+import com.example.data.model.DEFAULT_READER_SPEECH_SPEED
+import com.example.data.model.MAX_READER_SPEECH_SPEED
+import com.example.data.model.MIN_READER_SPEECH_SPEED
+import com.example.data.model.READER_SPEECH_SPEED_STEP
+import com.example.data.model.formatReaderSpeechSpeed
 import com.example.data.model.getTargetLanguage
 import com.example.data.model.resolveReaderBlockVisibility
+import com.example.data.model.sanitizeReaderSpeechSpeed
 import com.example.data.reader.EyeGestureEvent
 import com.example.data.reader.EyeTrackingSnapshot
 import com.example.data.reader.EyeTrackingUiStatus
 import com.example.data.reader.LocalEyeTracker
 import com.example.data.reader.ReaderChromocodeEngine
 import com.example.data.reader.ReaderWordEngine
+import com.example.data.model.KokoroHelpers
+import com.example.data.model.KokoroVoice
 import com.example.data.model.ReaderHistoryItem
-import com.example.ui.components.ChromocodeLegendCard
+import com.example.data.model.parseChromocodeBgArgb
+import com.example.ui.components.ChromocodeLegendDockedBar
+import com.example.ui.components.ChromocodeLegendOverlay
 import com.example.ui.components.ChromocodeTitleLine
+import com.example.ui.components.KokoroVoicePickerSheet
+import com.example.ui.components.ReaderChromocodeLettersParagraph
 import com.example.ui.components.ReaderChromocodeParagraphCells
 import com.example.ui.components.ReaderEyePreviewPopup
 import com.example.ui.components.ReaderHistorySheet
 import com.example.ui.components.ReaderInteractiveWordFlow
 import com.example.ui.components.ReaderPalette
+import com.example.ui.components.ReaderSentencePopupData
+import com.example.ui.components.ReaderSentenceTranslationPopup
 import com.example.ui.components.ReaderSettingsSheet
+import com.example.ui.components.ReaderUnalignedGrayParagraph
 import com.example.ui.components.ReaderWordControlsBar
-import com.example.ui.components.buildChromocodeAnnotatedText
+import com.example.ui.components.ReaderWordPopupData
+import com.example.ui.components.ReaderWordTranslationPopup
 import com.example.ui.components.readerFontFamilyFor
 import com.example.ui.components.readerPaletteFor
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.ReaderTtsFollowState
+import com.example.data.model.ReaderWordTimerState
 import com.example.ui.theme.ChispaSpark
 import com.example.ui.theme.ChispaSparkDark
 import com.example.ui.theme.DisplayFontFamily
 import com.example.ui.theme.MonoFontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+private data class ReaderSegmentLookup(
+    val translations: Map<Int, String>,
+    val alignments: Map<Int, ReaderWordAlignment>,
+)
 
 @Composable
 fun ReaderScreen(
@@ -206,6 +248,15 @@ fun ReaderScreen(
     onSetShowOriginalWhenChromocodeEnabled: (Boolean) -> Unit,
     onSetChromocodeMode: (ReaderChromocodeMode) -> Unit,
     onSetChromocodeColorStyle: (ReaderChromocodeColorStyle) -> Unit,
+    onSetChromocodeShowOrderNumbers: (Boolean) -> Unit,
+    onSetChromocodeUseDefaultBgForUncolored: (Boolean) -> Unit,
+    onSetChromocodeDefaultBgHex: (String) -> Unit,
+    onSetChromocodeLegendPinned: (Boolean) -> Unit,
+    onSetChromocodeLegendDocked: (Boolean) -> Unit,
+    onSetChromocodeLegendMinimized: (Boolean) -> Unit,
+    onSetChromocodeLegendGeometry: (Float, Float, Float) -> Unit,
+    onSetShowWordTranslationOnClick: (Boolean) -> Unit,
+    onSetShowSentenceTranslationOnClick: (Boolean) -> Unit,
     onSetShowOnlyTranslation: (Boolean) -> Unit,
     onSetCharsPerPartLimit: (Int) -> Unit,
     onSetAutoTranslateFirstPartEnabled: (Boolean) -> Unit,
@@ -213,6 +264,9 @@ fun ReaderScreen(
     onSetAutoFollowPlayback: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
     onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
+    onSetReaderSpeechSpeed: (Float, Boolean) -> Unit,
+    onSetFollowByWordEnabled: (Boolean) -> Unit,
+    onSetFollowBySentenceEnabled: (Boolean) -> Unit,
     onSetAutoAdvanceEnabled: (Boolean) -> Unit,
     onSetWordTimeLimitSec: (Float) -> Unit,
     onSetEyeTrackingEnabled: (Boolean) -> Unit,
@@ -257,6 +311,15 @@ fun ReaderScreen(
     onSelectTranslationLanguage: (String) -> Unit,
     onRetranslateInLanguage: (String) -> Unit,
     onAlignMissingChromocode: () -> Unit,
+    kokoroVoices: List<KokoroVoice> = emptyList(),
+    isLoadingKokoroVoices: Boolean = false,
+    kokoroVoicesError: String? = null,
+    savedKokoroVoiceIds: Map<String, String> = emptyMap(),
+    onSelectKokoroVoice: (languageCode: String, voiceId: String) -> Unit = { _, _ -> },
+    onLoadKokoroVoices: () -> Unit = {},
+    ttsFollowStateFlow: StateFlow<ReaderTtsFollowState>? = null,
+    wordTimerStateFlow: StateFlow<ReaderWordTimerState>? = null,
+    audioPositionMsFlow: StateFlow<Long>? = null,
 ) {
     // Back exits fullscreen first before navigating away from Reader.
     BackHandler {
@@ -277,6 +340,12 @@ fun ReaderScreen(
     var eyeStatusExpanded by remember { mutableStateOf(false) }
     var translationPanelExpanded by remember(state.fileName) { mutableStateOf(false) }
     var showChromocodeLegend by remember { mutableStateOf(false) }
+    var voicePickerLangCode by remember { mutableStateOf<String?>(null) }
+    var wordPopupData by remember { mutableStateOf<ReaderWordPopupData?>(null) }
+    var sentencePopupData by remember { mutableStateOf<ReaderSentencePopupData?>(null) }
+    val customDefaultUncoloredBgColor = remember(preferences.chromocodeDefaultBgHex) {
+        Color(parseChromocodeBgArgb(preferences.chromocodeDefaultBgHex))
+    }
     val hasEyeError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
     LaunchedEffect(hasEyeError) {
         if (hasEyeError) eyeStatusExpanded = true
@@ -400,6 +469,8 @@ fun ReaderScreen(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showLanguagePickerDialog by remember { mutableStateOf(false) }
+    var showSpeedControl by remember { mutableStateOf(false) }
+    var speedSliderDraft by remember { mutableStateOf<Float?>(null) }
 
     val pdfPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -414,6 +485,83 @@ fun ReaderScreen(
     }
 
     val allSegments = remember(state.parts) { state.allSegments }
+    val segmentIndexByGlobalId = remember(allSegments) {
+        allSegments.withIndex().associate { it.value.globalIndex to it.index }
+    }
+    val segmentLookup = remember(state.parts) {
+        val translations = HashMap<Int, String>()
+        val alignments = HashMap<Int, ReaderWordAlignment>()
+        for (part in state.parts) {
+            val partTranslations = part.translatedSegments
+            val partAlignments = part.translatedWordAlignments
+            if (partTranslations != null) {
+                for (i in part.segments.indices) {
+                    val segId = part.segments[i].globalIndex
+                    partTranslations.getOrNull(i)?.let { translations[segId] = it }
+                }
+            }
+            if (partAlignments != null) {
+                for (i in part.segments.indices) {
+                    val segId = part.segments[i].globalIndex
+                    partAlignments.getOrNull(i)?.let { alignments[segId] = it }
+                }
+            }
+        }
+        ReaderSegmentLookup(translations = translations, alignments = alignments)
+    }
+    val activeSegment = remember(allSegments, segmentIndexByGlobalId, state.activeLineIndex) {
+        segmentIndexByGlobalId[state.activeLineIndex]?.let { allSegments.getOrNull(it) }
+    }
+    val blockDurationsByGlobalIndex by produceState(
+        initialValue = emptyMap<Int, Long>(),
+        key1 = state.fileName,
+        key2 = allSegments,
+        key3 = state.blockStatsMap,
+    ) {
+        value = if (state.blockStatsMap.isEmpty() || allSegments.isEmpty()) {
+            emptyMap()
+        } else {
+            withContext(Dispatchers.Default) {
+                val result = HashMap<Int, Long>()
+                for (seg in allSegments) {
+                    val key = ReaderWordEngine.buildBlockKey(state.fileName, seg.globalIndex, seg.text)
+                    val stats = state.blockStatsMap[key]
+                    val durationMs = stats?.lastAttemptMs ?: stats?.bestRecordMs
+                    if (durationMs != null && durationMs >= 500L) {
+                        result[seg.globalIndex] = durationMs
+                    }
+                }
+                result
+            }
+        }
+    }
+    val hasMissingChromocodeAlignment by produceState(
+        initialValue = false,
+        key1 = state.parts,
+        key2 = preferences.chromocodeEnabled,
+    ) {
+        value = if (!preferences.chromocodeEnabled || state.parts.isEmpty()) {
+            false
+        } else {
+            withContext(Dispatchers.Default) {
+                state.parts.any { part ->
+                    if (!part.isTranslated) return@any false
+                    val translations = part.translatedSegments ?: return@any true
+                    val alignments = part.translatedWordAlignments ?: return@any true
+                    if (alignments.size != part.segments.size) return@any true
+                    part.segments.indices.any { idx ->
+                        val tr = translations.getOrNull(idx) ?: return@any true
+                        val al = alignments.getOrNull(idx)
+                        !ReaderChromocodeEngine.isValidAlignment(
+                            al,
+                            ReaderWordEngine.splitIntoWords(part.segments[idx].text).size,
+                            ReaderWordEngine.splitIntoWords(tr).size,
+                        )
+                    }
+                }
+            }
+        }
+    }
     val virtualPages = remember(
         allSegments,
         preferences.fontSizeSp,
@@ -441,49 +589,80 @@ fun ReaderScreen(
         initialPage = safePageIndex,
         pageCount = { totalPages },
     )
+    var lastSyncedViewMode by remember { mutableStateOf(preferences.viewMode) }
+    var lastSyncedActiveLineIndex by remember { mutableStateOf(state.activeLineIndex) }
+    val latestCurrentPageIndex by rememberUpdatedState(state.currentPageIndex)
+    val latestOnSetPageIndex by rememberUpdatedState(onSetPageIndex)
 
-    // Keep HorizontalPager synced when state.currentPageIndex changes programmatically (e.g., TTS auto-follow).
-    LaunchedEffect(activePageOfLine, preferences.viewMode, virtualPages.size) {
+    // Keep HorizontalPager synced when activeLineIndex or viewMode changes programmatically,
+    // without ever fighting an in-progress horizontal swipe or yanking the user back on menu toggles.
+    LaunchedEffect(activePageOfLine, state.activeLineIndex, preferences.viewMode) {
         if (preferences.viewMode == ReaderViewMode.PAGED && virtualPages.isNotEmpty()) {
-            val target = activePageOfLine.coerceIn(0, totalPages - 1)
-            if (target != pagerState.currentPage) {
-                pagerState.animateScrollToPage(target)
-            }
-            if (target != state.currentPageIndex) {
-                onSetPageIndex(target)
+            val justSwitchedMode = lastSyncedViewMode != ReaderViewMode.PAGED
+            val lineChanged = lastSyncedActiveLineIndex != state.activeLineIndex
+            lastSyncedViewMode = ReaderViewMode.PAGED
+            lastSyncedActiveLineIndex = state.activeLineIndex
+            if ((justSwitchedMode || lineChanged) && !pagerState.isScrollInProgress) {
+                val target = activePageOfLine.coerceIn(0, totalPages - 1)
+                if (target != pagerState.currentPage) {
+                    if (justSwitchedMode || abs(target - pagerState.currentPage) > 3) {
+                        pagerState.scrollToPage(target)
+                    } else {
+                        pagerState.animateScrollToPage(target)
+                    }
+                }
+                if (target != latestCurrentPageIndex) {
+                    latestOnSetPageIndex(target)
+                }
             }
         }
     }
-    // Sync user horizontal swipe back into ReaderController state.
-    LaunchedEffect(pagerState.currentPage, preferences.viewMode) {
-        if (preferences.viewMode == ReaderViewMode.PAGED && pagerState.currentPage != state.currentPageIndex) {
-            onSetPageIndex(pagerState.currentPage)
+    // Sync user horizontal swipe back into ReaderController state only after page settles (never mid-drag).
+    LaunchedEffect(pagerState, preferences.viewMode) {
+        if (preferences.viewMode == ReaderViewMode.PAGED) {
+            snapshotFlow { pagerState.settledPage }
+                .distinctUntilChanged()
+                .collect { settled ->
+                    if (settled != latestCurrentPageIndex) {
+                        latestOnSetPageIndex(settled)
+                    }
+                }
         }
     }
 
     val continuousListState = rememberLazyListState()
     LaunchedEffect(state.activeLineIndex, preferences.viewMode, preferences.smoothFollowReadingEnabled) {
         if (preferences.viewMode == ReaderViewMode.CONTINUOUS && allSegments.isNotEmpty()) {
-            val targetIdx = allSegments.indexOfFirst { it.globalIndex == state.activeLineIndex }
+            val justSwitchedMode = lastSyncedViewMode != ReaderViewMode.CONTINUOUS
+            lastSyncedViewMode = ReaderViewMode.CONTINUOUS
+            val targetIdx = segmentIndexByGlobalId[state.activeLineIndex] ?: -1
             if (targetIdx >= 0) {
-                val layoutInfo = continuousListState.layoutInfo
-                val visibleItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }
-                if (visibleItem == null) {
-                    continuousListState.animateScrollToItem(targetIdx)
-                } else {
-                    val deltaPx = ReaderWordEngine.computeContinuousScrollDeltaPx(
-                        itemTopPx = visibleItem.offset,
-                        itemHeightPx = visibleItem.size,
-                        viewportStartPx = layoutInfo.viewportStartOffset,
-                        viewportEndPx = layoutInfo.viewportEndOffset,
-                        smoothFollowEnabled = preferences.smoothFollowReadingEnabled,
-                    )
-                    if (deltaPx != 0f) {
-                        val durationMs = if (preferences.smoothFollowReadingEnabled) 380 else 240
-                        continuousListState.animateScrollBy(
-                            value = deltaPx,
-                            animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
+                if (justSwitchedMode) {
+                    continuousListState.scrollToItem(targetIdx)
+                } else if (!continuousListState.isScrollInProgress) {
+                    val layoutInfo = continuousListState.layoutInfo
+                    val visibleItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }
+                    if (visibleItem == null) {
+                        if (abs(targetIdx - continuousListState.firstVisibleItemIndex) > 8) {
+                            continuousListState.scrollToItem(targetIdx)
+                        } else {
+                            continuousListState.animateScrollToItem(targetIdx)
+                        }
+                    } else {
+                        val deltaPx = ReaderWordEngine.computeContinuousScrollDeltaPx(
+                            itemTopPx = visibleItem.offset,
+                            itemHeightPx = visibleItem.size,
+                            viewportStartPx = layoutInfo.viewportStartOffset,
+                            viewportEndPx = layoutInfo.viewportEndOffset,
+                            smoothFollowEnabled = preferences.smoothFollowReadingEnabled,
                         )
+                        if (deltaPx != 0f) {
+                            val durationMs = if (preferences.smoothFollowReadingEnabled) 380 else 240
+                            continuousListState.animateScrollBy(
+                                value = deltaPx,
+                                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
+                            )
+                        }
                     }
                 }
             }
@@ -567,12 +746,8 @@ fun ReaderScreen(
                             } else {
                                 null
                             }
-                            val titleTranslation = remember(firstSeg?.globalIndex, state.parts) {
-                                firstSeg?.let { state.translationForSegment(it.globalIndex) }
-                            }
-                            val titleAlignment = remember(firstSeg?.globalIndex, state.parts) {
-                                firstSeg?.let { state.wordAlignmentForSegment(it.globalIndex) }
-                            }
+                            val titleTranslation = firstSeg?.let { segmentLookup.translations[it.globalIndex] }
+                            val titleAlignment = firstSeg?.let { segmentLookup.alignments[it.globalIndex] }
                             val titleVisibility = resolveReaderBlockVisibility(
                                 display = state.contentDisplay,
                                 chromocodeEnabled = preferences.chromocodeEnabled,
@@ -619,6 +794,8 @@ fun ReaderScreen(
                                         fontFamily = DisplayFontFamily,
                                         fontSizeSp = 16f,
                                         palette = palette,
+                                        useDefaultBgForUncolored = preferences.chromocodeUseDefaultBgForUncolored,
+                                        defaultUncoloredBgColor = customDefaultUncoloredBgColor,
                                     )
                                 }
                             } else {
@@ -939,6 +1116,8 @@ fun ReaderScreen(
                         onSetChromocodeEnabled = onSetChromocodeEnabled,
                         onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
                         onSetLoopBlockAudioEnabled = onSetLoopBlockAudioEnabled,
+                        onSetFollowByWordEnabled = onSetFollowByWordEnabled,
+                        onSetFollowBySentenceEnabled = onSetFollowBySentenceEnabled,
                         onOpenSettings = { showSettingsSheet = true },
                         onOpenHistory = {
                             onRefreshCloudAvailability()
@@ -948,27 +1127,18 @@ fun ReaderScreen(
                             state.activeDocumentKey?.let(onBackupDocument)
                         },
                         onOpenLanguagePicker = { showLanguagePickerDialog = true },
+                        onOpenVoicePicker = { langCode ->
+                            if (kokoroVoices.isEmpty() && !isLoadingKokoroVoices) {
+                                onLoadKokoroVoices()
+                            }
+                            voicePickerLangCode = langCode
+                        },
+                        savedKokoroVoiceIds = savedKokoroVoiceIds,
+                        kokoroVoices = kokoroVoices,
                         onRetranslateInLanguage = onRetranslateInLanguage,
                         onAlignMissingChromocode = onAlignMissingChromocode,
+                        hasMissingChromocodeAlignment = hasMissingChromocodeAlignment,
                     )
-
-                    val hasMissingChromocodeAlignment = remember(state.parts, preferences.chromocodeEnabled) {
-                        preferences.chromocodeEnabled && state.parts.any { part ->
-                            if (!part.isTranslated) return@any false
-                            val translations = part.translatedSegments ?: return@any true
-                            val alignments = part.translatedWordAlignments ?: return@any true
-                            if (alignments.size != part.segments.size) return@any true
-                            part.segments.indices.any { idx ->
-                                val tr = translations.getOrNull(idx) ?: return@any true
-                                val al = alignments.getOrNull(idx)
-                                !ReaderChromocodeEngine.isValidAlignment(
-                                    al,
-                                    ReaderWordEngine.splitIntoWords(part.segments[idx].text).size,
-                                    ReaderWordEngine.splitIntoWords(tr).size,
-                                )
-                            }
-                        }
-                    }
 
                     AnimatedVisibility(visible = hasMissingChromocodeAlignment && state.translatedPartCount > 0 && !state.isBusy) {
                         Surface(
@@ -1013,18 +1183,7 @@ fun ReaderScreen(
                         }
                     }
 
-                    AnimatedVisibility(visible = preferences.chromocodeEnabled && showChromocodeLegend) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
-                        ) {
-                            ChromocodeLegendCard(
-                                mode = preferences.chromocodeMode,
-                                palette = palette,
-                            )
-                        }
-                    }
+                    // Floating legend is rendered over the full Reader stage below so it stays fixed while scrolling.
 
                     // Compact live local eye-tracking status bar (collapsed behind eye icon unless expanded or error).
                     val showEyeBar = (state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()) &&
@@ -1121,7 +1280,7 @@ fun ReaderScreen(
                         }
                     }
 
-                    val activeSeg = state.activeSegment
+                    val activeSeg = activeSegment
                     if (state.wordStudyExpanded && activeSeg != null) {
                         ReaderWordControlsBar(
                             segment = activeSeg,
@@ -1132,6 +1291,7 @@ fun ReaderScreen(
                             onAdvanceWord = onAdvanceWord,
                             onTogglePause = onToggleWordStudyPause,
                             onRepeatBlock = onRepeatBlock,
+                            wordTimerStateFlow = wordTimerStateFlow,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
                         )
                     }
@@ -1157,8 +1317,17 @@ fun ReaderScreen(
                     } else {
                         Alignment.TopEnd
                     }
+                    val pagerFlingBehavior = PagerDefaults.flingBehavior(
+                        state = pagerState,
+                        pagerSnapDistance = PagerSnapDistance.atMost(1),
+                        snapPositionalThreshold = 0.25f,
+                    )
                     HorizontalPager(
                         state = pagerState,
+                        beyondViewportPageCount = 1,
+                        flingBehavior = pagerFlingBehavior,
+                        userScrollEnabled = true,
+                        key = { pageIdx -> virtualPages.getOrNull(pageIdx)?.firstOrNull()?.globalIndex ?: pageIdx },
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("reader_horizontal_pager"),
@@ -1182,6 +1351,21 @@ fun ReaderScreen(
                                         .padding(horizontal = 18.dp, vertical = 16.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
+                                    if (state.hasDocument &&
+                                        state.sourceKind == ReaderSourceKind.PDF &&
+                                        preferences.chromocodeEnabled &&
+                                        showChromocodeLegend &&
+                                        preferences.chromocodeLegendDocked
+                                    ) {
+                                        ChromocodeLegendDockedBar(
+                                            mode = preferences.chromocodeMode,
+                                            palette = palette,
+                                            minimized = preferences.chromocodeLegendMinimized,
+                                            onSetMinimized = onSetChromocodeLegendMinimized,
+                                            onUndockToFloating = { onSetChromocodeLegendDocked(false) },
+                                            onHide = { showChromocodeLegend = false },
+                                        )
+                                    }
                                     val pdfPageNum = pageSegments.firstOrNull()?.pageNumber
                                     if (pdfPageNum != null) {
                                         Text(
@@ -1193,21 +1377,51 @@ fun ReaderScreen(
                                         )
                                     }
                                     pageSegments.forEach { seg ->
+                                        val isActiveSeg = seg.globalIndex == state.activeLineIndex
+                                        val isTtsActiveSeg = seg.globalIndex == state.ttsActiveSegmentIndex
+                                        val isTtsPlayingHere = isTtsActiveSeg && state.ttsPlaying
+                                        val segTranslation = segmentLookup.translations[seg.globalIndex]
+                                        val segAlignment = segmentLookup.alignments[seg.globalIndex]
                                         ReaderLineBlock(
                                             segment = seg,
-                                            translation = state.translationForSegment(seg.globalIndex),
-                                            wordAlignment = state.wordAlignmentForSegment(seg.globalIndex),
+                                            translation = segTranslation,
+                                            wordAlignment = segAlignment,
                                             display = state.contentDisplay,
-                                            isActive = seg.globalIndex == state.activeLineIndex,
-                                            isTtsActive = seg.globalIndex == state.ttsActiveSegmentIndex,
+                                            isActive = isActiveSeg,
+                                            isTtsActive = isTtsActiveSeg,
                                             wordStudyEnabled = state.wordStudyExpanded,
-                                            readerState = state,
+                                            blockDurationMs = blockDurationsByGlobalIndex[seg.globalIndex],
+                                            activeWordStudyState = if (isActiveSeg && state.wordStudyExpanded) state else null,
+                                            isTtsPlayingOnThisBlock = isTtsPlayingHere,
+                                            ttsTarget = if (isTtsPlayingHere) state.ttsTarget else ReaderTtsTarget.ORIGINAL,
+                                            ttsActiveWordIndex = if (isTtsPlayingHere) state.ttsActiveWordIndex else null,
+                                            ttsActiveSentenceWordRange = if (isTtsPlayingHere) state.ttsActiveSentenceWordRange else null,
+                                            ttsFollowStateFlow = if (isTtsPlayingHere) ttsFollowStateFlow else null,
+                                            wordTimerStateFlow = if (isActiveSeg && state.wordStudyExpanded) wordTimerStateFlow else null,
                                             preferences = preferences,
                                             fontFamily = readerFont,
                                             fontSizeSp = preferences.clampedFontSizeSp(),
                                             wordSpacingDp = preferences.clampedWordSpacingDp(),
                                             palette = palette,
                                             onSelectWord = onSelectWord,
+                                            onWordTranslationTap = { wordIdx, word, targetIndices, hasAlign ->
+                                                val targetWords = segTranslation?.let { ReaderWordEngine.splitIntoWords(it) }.orEmpty()
+                                                val mapped = targetIndices.mapNotNull { targetWords.getOrNull(it) }.joinToString(" ")
+                                                wordPopupData = ReaderWordPopupData(
+                                                    sourceWord = word,
+                                                    wordOrderNumber = wordIdx + 1,
+                                                    translatedWord = mapped.takeIf { it.isNotBlank() },
+                                                    hasAlignment = hasAlign,
+                                                    sentenceOriginal = seg.text,
+                                                    sentenceTranslation = segTranslation,
+                                                )
+                                            },
+                                            onSentenceTranslationTap = {
+                                                sentencePopupData = ReaderSentencePopupData(
+                                                    sentenceOriginal = seg.text,
+                                                    sentenceTranslation = segTranslation,
+                                                )
+                                            },
                                             onClick = { onSelectLine(seg.globalIndex) },
                                         )
                                     }
@@ -1227,12 +1441,34 @@ fun ReaderScreen(
                             .align(Alignment.TopCenter)
                             .testTag("reader_continuous_list"),
                     ) {
-                        LazyColumn(
-                            state = continuousListState,
-                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            itemsIndexed(allSegments, key = { _, seg -> seg.globalIndex }) { idx, seg ->
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (state.hasDocument &&
+                                state.sourceKind == ReaderSourceKind.PDF &&
+                                preferences.chromocodeEnabled &&
+                                showChromocodeLegend &&
+                                preferences.chromocodeLegendDocked
+                            ) {
+                                ChromocodeLegendDockedBar(
+                                    mode = preferences.chromocodeMode,
+                                    palette = palette,
+                                    minimized = preferences.chromocodeLegendMinimized,
+                                    onSetMinimized = onSetChromocodeLegendMinimized,
+                                    onUndockToFloating = { onSetChromocodeLegendDocked(false) },
+                                    onHide = { showChromocodeLegend = false },
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                )
+                            }
+                            LazyColumn(
+                                state = continuousListState,
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                            itemsIndexed(
+                                items = allSegments,
+                                key = { _, seg -> seg.globalIndex },
+                                contentType = { _, _ -> "reader_line_block" },
+                            ) { idx, seg ->
                                 val prevPage = allSegments.getOrNull(idx - 1)?.pageNumber
                                 if (prevPage != seg.pageNumber) {
                                     if (idx > 0) {
@@ -1249,24 +1485,55 @@ fun ReaderScreen(
                                         ),
                                     )
                                 }
+                                val isActiveSeg = seg.globalIndex == state.activeLineIndex
+                                val isTtsActiveSeg = seg.globalIndex == state.ttsActiveSegmentIndex
+                                val isTtsPlayingHere = isTtsActiveSeg && state.ttsPlaying
+                                val segTranslation = segmentLookup.translations[seg.globalIndex]
+                                val segAlignment = segmentLookup.alignments[seg.globalIndex]
                                 ReaderLineBlock(
                                     segment = seg,
-                                    translation = state.translationForSegment(seg.globalIndex),
-                                    wordAlignment = state.wordAlignmentForSegment(seg.globalIndex),
+                                    translation = segTranslation,
+                                    wordAlignment = segAlignment,
                                     display = state.contentDisplay,
-                                    isActive = seg.globalIndex == state.activeLineIndex,
-                                    isTtsActive = seg.globalIndex == state.ttsActiveSegmentIndex,
+                                    isActive = isActiveSeg,
+                                    isTtsActive = isTtsActiveSeg,
                                     wordStudyEnabled = state.wordStudyExpanded,
-                                    readerState = state,
+                                    blockDurationMs = blockDurationsByGlobalIndex[seg.globalIndex],
+                                    activeWordStudyState = if (isActiveSeg && state.wordStudyExpanded) state else null,
+                                    isTtsPlayingOnThisBlock = isTtsPlayingHere,
+                                    ttsTarget = if (isTtsPlayingHere) state.ttsTarget else ReaderTtsTarget.ORIGINAL,
+                                    ttsActiveWordIndex = if (isTtsPlayingHere) state.ttsActiveWordIndex else null,
+                                    ttsActiveSentenceWordRange = if (isTtsPlayingHere) state.ttsActiveSentenceWordRange else null,
+                                    ttsFollowStateFlow = if (isTtsPlayingHere) ttsFollowStateFlow else null,
+                                    wordTimerStateFlow = if (isActiveSeg && state.wordStudyExpanded) wordTimerStateFlow else null,
                                     preferences = preferences,
                                     fontFamily = readerFont,
                                     fontSizeSp = preferences.clampedFontSizeSp(),
                                     wordSpacingDp = preferences.clampedWordSpacingDp(),
                                     palette = palette,
                                     onSelectWord = onSelectWord,
+                                    onWordTranslationTap = { wordIdx, word, targetIndices, hasAlign ->
+                                        val targetWords = segTranslation?.let { ReaderWordEngine.splitIntoWords(it) }.orEmpty()
+                                        val mapped = targetIndices.mapNotNull { targetWords.getOrNull(it) }.joinToString(" ")
+                                        wordPopupData = ReaderWordPopupData(
+                                            sourceWord = word,
+                                            wordOrderNumber = wordIdx + 1,
+                                            translatedWord = mapped.takeIf { it.isNotBlank() },
+                                            hasAlignment = hasAlign,
+                                            sentenceOriginal = seg.text,
+                                            sentenceTranslation = segTranslation,
+                                        )
+                                    },
+                                    onSentenceTranslationTap = {
+                                        sentencePopupData = ReaderSentencePopupData(
+                                            sentenceOriginal = seg.text,
+                                            sentenceTranslation = segTranslation,
+                                        )
+                                    },
                                     onClick = { onSelectLine(seg.globalIndex) },
                                 )
                             }
+                        }
                         }
                     }
                 }
@@ -1365,6 +1632,30 @@ fun ReaderScreen(
                                 )
                             }
                         }
+                        if (preferences.chromocodeEnabled) {
+                            Surface(
+                                onClick = { showChromocodeLegend = !showChromocodeLegend },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (showChromocodeLegend) palette.activeBg else palette.pageBg.copy(alpha = 0.94f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showChromocodeLegend) palette.activeBorder else palette.border,
+                                ),
+                                shadowElevation = 3.dp,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reader_fullscreen_legend_toggle"),
+                            ) {
+                                Text(
+                                    "Chave",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = palette.ink,
+                                        fontWeight = if (showChromocodeLegend) FontWeight.Bold else FontWeight.Medium,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                         Surface(
                             onClick = onRevealControls,
                             shape = RoundedCornerShape(999.dp),
@@ -1413,8 +1704,13 @@ fun ReaderScreen(
                 ) {
                     Column {
                         HorizontalDivider(color = palette.border)
-                        AnimatedVisibility(visible = state.ttsPlaying && !state.ttsStatusNotice.isNullOrBlank()) {
-                            val autoFollowSuffix = if (!preferences.autoFollowPlayback) " · Rolagem pausada" else ""
+                        AnimatedVisibility(visible = (state.ttsPlaying || state.ttsLoading) && !state.ttsStatusNotice.isNullOrBlank()) {
+                            val autoFollowSuffix = if (!preferences.autoFollowPlayback && !state.ttsLoading) " · Rolagem pausada" else ""
+                            val statusText = if (state.ttsLoading) {
+                                "Aguarde alguns segundos… · ${state.ttsStatusNotice.orEmpty()}"
+                            } else {
+                                "${state.ttsStatusNotice.orEmpty()}$autoFollowSuffix"
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1423,17 +1719,27 @@ fun ReaderScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.VolumeUp,
-                                    contentDescription = null,
-                                    tint = ChispaSpark,
-                                    modifier = Modifier.size(13.dp),
-                                )
+                                if (state.ttsLoading) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        color = ChispaSpark,
+                                        modifier = Modifier
+                                            .size(12.dp)
+                                            .testTag("reader_tts_loading_spinner"),
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.VolumeUp,
+                                        contentDescription = null,
+                                        tint = ChispaSpark,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
                                 Text(
-                                    text = "${state.ttsStatusNotice.orEmpty()}$autoFollowSuffix",
+                                    text = statusText,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = MonoFontFamily,
-                                        color = palette.muted,
+                                        color = if (state.ttsLoading) palette.ink else palette.muted,
                                         fontSize = 10.sp,
                                     ),
                                     maxLines = 1,
@@ -1442,9 +1748,149 @@ fun ReaderScreen(
                             }
                         }
 
+                        // Expandable fine-grained speed slider (0.20x..2.00x in 0.05x steps)
+                        val displayedSpeed = sanitizeReaderSpeechSpeed(
+                            speedSliderDraft ?: preferences.clampedReaderSpeechSpeed(),
+                        )
+                        AnimatedVisibility(
+                            visible = showSpeedControl,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.stageBg)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("reader_tts_speed_panel"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            speedSliderDraft = null
+                                            val next = sanitizeReaderSpeechSpeed(
+                                                preferences.clampedReaderSpeechSpeed() - READER_SPEECH_SPEED_STEP,
+                                            )
+                                            onSetReaderSpeechSpeed(next, true)
+                                        },
+                                        enabled = displayedSpeed > MIN_READER_SPEECH_SPEED + 0.001f,
+                                        modifier = Modifier.testTag("reader_tts_speed_minus"),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Remove,
+                                            contentDescription = "Diminuir velocidade da leitura",
+                                            tint = palette.ink,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Slider(
+                                        value = displayedSpeed,
+                                        onValueChange = { raw ->
+                                            val snapped = sanitizeReaderSpeechSpeed(raw)
+                                            speedSliderDraft = snapped
+                                        },
+                                        onValueChangeFinished = {
+                                            val finalSpeed = sanitizeReaderSpeechSpeed(
+                                                speedSliderDraft ?: preferences.clampedReaderSpeechSpeed(),
+                                            )
+                                            speedSliderDraft = null
+                                            onSetReaderSpeechSpeed(finalSpeed, true)
+                                        },
+                                        valueRange = MIN_READER_SPEECH_SPEED..MAX_READER_SPEECH_SPEED,
+                                        steps = 35,
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = ChispaSpark,
+                                            activeTrackColor = ChispaSpark,
+                                            inactiveTrackColor = palette.border,
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("reader_tts_speed_slider"),
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            speedSliderDraft = null
+                                            val next = sanitizeReaderSpeechSpeed(
+                                                preferences.clampedReaderSpeechSpeed() + READER_SPEECH_SPEED_STEP,
+                                            )
+                                            onSetReaderSpeechSpeed(next, true)
+                                        },
+                                        enabled = displayedSpeed < MAX_READER_SPEECH_SPEED - 0.001f,
+                                        modifier = Modifier.testTag("reader_tts_speed_plus"),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Add,
+                                            contentDescription = "Aumentar velocidade da leitura",
+                                            tint = palette.ink,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            speedSliderDraft = null
+                                            onSetReaderSpeechSpeed(DEFAULT_READER_SPEECH_SPEED, true)
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = palette.activeBg,
+                                        border = BorderStroke(1.dp, palette.activeBorder.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("reader_tts_speed_reset"),
+                                    ) {
+                                        Text(
+                                            text = formatReaderSpeechSpeed(displayedSpeed),
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.ink,
+                                            ),
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "0.20x",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = MonoFontFamily,
+                                            color = palette.muted,
+                                            fontSize = 10.sp,
+                                        ),
+                                    )
+                                    Text(
+                                        "Toque no valor para 1.00x",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = palette.muted,
+                                            fontSize = 10.sp,
+                                        ),
+                                    )
+                                    Text(
+                                        "2.00x",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = MonoFontFamily,
+                                            color = palette.muted,
+                                            fontSize = 10.sp,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+
                         // Compact single bottom row saving ~50dp of vertical reading space.
-                        val origPlaying = state.ttsPlaying && state.ttsTarget == ReaderTtsTarget.ORIGINAL
-                        val transPlaying = state.ttsPlaying && state.ttsTarget == ReaderTtsTarget.TRANSLATED
+                        val origPlaying = (state.ttsPlaying || state.ttsLoading) && state.ttsTarget == ReaderTtsTarget.ORIGINAL
+                        val transPlaying = (state.ttsPlaying || state.ttsLoading) && state.ttsTarget == ReaderTtsTarget.TRANSLATED
+                        val origLoading = state.ttsLoading && state.ttsTarget == ReaderTtsTarget.ORIGINAL
+                        val transLoading = state.ttsLoading && state.ttsTarget == ReaderTtsTarget.TRANSLATED
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1499,7 +1945,7 @@ fun ReaderScreen(
                             }
                             OutlinedButton(
                                 onClick = { onPlayPdfTts(ReaderTtsTarget.ORIGINAL) },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
@@ -1507,17 +1953,25 @@ fun ReaderScreen(
                                     .testTag("reader_tts_original_button"),
                                 border = BorderStroke(1.dp, if (origPlaying) ChispaSpark else palette.border),
                             ) {
-                                Icon(
-                                    when {
-                                        origPlaying -> Icons.Default.Stop
-                                        preferences.loopBlockAudioEnabled -> Icons.Default.Repeat
-                                        else -> Icons.AutoMirrored.Filled.VolumeUp
-                                    },
-                                    contentDescription = null,
-                                    tint = if (origPlaying) ChispaSpark else palette.ink,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                if (origLoading) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        color = ChispaSpark,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        when {
+                                            origPlaying -> Icons.Default.Stop
+                                            preferences.loopBlockAudioEnabled -> Icons.Default.Repeat
+                                            else -> Icons.AutoMirrored.Filled.VolumeUp
+                                        },
+                                        contentDescription = null,
+                                        tint = if (origPlaying) ChispaSpark else palette.ink,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(3.dp))
                                 Text(
                                     if (origPlaying) "Parar" else "Original",
                                     color = palette.ink,
@@ -1529,7 +1983,7 @@ fun ReaderScreen(
                             Button(
                                 onClick = { onPlayPdfTts(ReaderTtsTarget.TRANSLATED) },
                                 enabled = state.translatedPartCount > 0 || transPlaying,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
@@ -1540,21 +1994,66 @@ fun ReaderScreen(
                                     contentColor = Color.White,
                                 ),
                             ) {
-                                Icon(
-                                    when {
-                                        transPlaying -> Icons.Default.Stop
-                                        preferences.loopBlockAudioEnabled -> Icons.Default.Repeat
-                                        else -> Icons.AutoMirrored.Filled.VolumeUp
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                if (transLoading) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        color = Color.White,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        when {
+                                            transPlaying -> Icons.Default.Stop
+                                            preferences.loopBlockAudioEnabled -> Icons.Default.Repeat
+                                            else -> Icons.AutoMirrored.Filled.VolumeUp
+                                        },
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(3.dp))
                                 Text(
                                     if (transPlaying) "Parar" else "Tradução",
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { showSpeedControl = !showSpeedControl },
+                                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showSpeedControl || displayedSpeed != DEFAULT_READER_SPEECH_SPEED) {
+                                        palette.activeBorder
+                                    } else {
+                                        palette.border
+                                    },
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(36.dp)
+                                    .testTag("reader_tts_speed_button"),
+                            ) {
+                                Icon(
+                                    Icons.Default.Speed,
+                                    contentDescription = "Ajustar velocidade da voz",
+                                    tint = if (showSpeedControl || displayedSpeed != DEFAULT_READER_SPEECH_SPEED) {
+                                        palette.activeBorder
+                                    } else {
+                                        palette.ink
+                                    },
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = formatReaderSpeechSpeed(displayedSpeed),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.ink,
+                                    ),
+                                    maxLines = 1,
                                 )
                             }
                             if (state.ttsPlaying) {
@@ -1607,22 +2106,32 @@ fun ReaderScreen(
                             "Transcrição automática indisponível neste app até configurar um serviço STT (ex.: Whisper) com timestamps reais.",
                             style = MaterialTheme.typography.bodySmall.copy(color = palette.muted),
                         )
-                        Slider(
-                            value = state.audioPositionMs.toFloat().coerceIn(0f, state.audioDurationMs.coerceAtLeast(1L).toFloat()),
-                            onValueChange = { onSeekAudio(it.toLong()) },
-                            valueRange = 0f..state.audioDurationMs.coerceAtLeast(1L).toFloat(),
-                            enabled = state.audioReady && state.audioDurationMs > 0L,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("reader_audio_slider"),
-                            colors = SliderDefaults.colors(thumbColor = ChispaSpark, activeTrackColor = ChispaSpark),
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(formatDuration(state.audioPositionMs), style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = palette.muted))
-                            Text(formatDuration(state.audioDurationMs), style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = palette.muted))
+                        if (audioPositionMsFlow != null) {
+                            ReaderAudioScrubber(
+                                positionFlow = audioPositionMsFlow,
+                                durationMs = state.audioDurationMs,
+                                enabled = state.audioReady && state.audioDurationMs > 0L,
+                                palette = palette,
+                                onSeekAudio = onSeekAudio,
+                            )
+                        } else {
+                            Slider(
+                                value = state.audioPositionMs.toFloat().coerceIn(0f, state.audioDurationMs.coerceAtLeast(1L).toFloat()),
+                                onValueChange = { onSeekAudio(it.toLong()) },
+                                valueRange = 0f..state.audioDurationMs.coerceAtLeast(1L).toFloat(),
+                                enabled = state.audioReady && state.audioDurationMs > 0L,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("reader_audio_slider"),
+                                colors = SliderDefaults.colors(thumbColor = ChispaSpark, activeTrackColor = ChispaSpark),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(formatDuration(state.audioPositionMs), style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = palette.muted))
+                                Text(formatDuration(state.audioDurationMs), style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = palette.muted))
+                            }
                         }
                         Button(
                             onClick = onToggleAudioPlayback,
@@ -1660,6 +2169,60 @@ fun ReaderScreen(
                 onHidePreview = onToggleEyeCameraPreview,
             )
         }
+
+        // Floating, movable, resizable, pinnable, minimizable, and hidable Chromocode legend overlay.
+        if (state.hasDocument &&
+            state.sourceKind == ReaderSourceKind.PDF &&
+            preferences.chromocodeEnabled &&
+            showChromocodeLegend &&
+            !preferences.chromocodeLegendDocked
+        ) {
+            ChromocodeLegendOverlay(
+                mode = preferences.chromocodeMode,
+                palette = palette,
+                containerWidth = screenWidth,
+                containerHeight = screenHeight,
+                pinned = preferences.chromocodeLegendPinned,
+                minimized = preferences.chromocodeLegendMinimized,
+                savedWidthDp = preferences.chromocodeLegendWidthDp,
+                savedOffsetXFraction = preferences.chromocodeLegendOffsetXFraction,
+                savedOffsetYFraction = preferences.chromocodeLegendOffsetYFraction,
+                onSetPinned = onSetChromocodeLegendPinned,
+                onSetMinimized = onSetChromocodeLegendMinimized,
+                onDockInsidePage = { onSetChromocodeLegendDocked(true) },
+                onGeometryCommit = onSetChromocodeLegendGeometry,
+                onHide = { showChromocodeLegend = false },
+            )
+        }
+    }
+
+    val activeWordPopup = wordPopupData
+    if (activeWordPopup != null) {
+        ReaderWordTranslationPopup(
+            data = activeWordPopup,
+            palette = palette,
+            onDismiss = { wordPopupData = null },
+            onShowFullSentence = if (!activeWordPopup.sentenceTranslation.isNullOrBlank()) {
+                {
+                    wordPopupData = null
+                    sentencePopupData = ReaderSentencePopupData(
+                        sentenceOriginal = activeWordPopup.sentenceOriginal,
+                        sentenceTranslation = activeWordPopup.sentenceTranslation,
+                    )
+                }
+            } else {
+                null
+            },
+        )
+    }
+
+    val activeSentencePopup = sentencePopupData
+    if (activeSentencePopup != null) {
+        ReaderSentenceTranslationPopup(
+            data = activeSentencePopup,
+            palette = palette,
+            onDismiss = { sentencePopupData = null },
+        )
     }
 
     if (showSettingsSheet) {
@@ -1676,6 +2239,11 @@ fun ReaderScreen(
             onSetShowOriginalWhenChromocodeEnabled = onSetShowOriginalWhenChromocodeEnabled,
             onSetChromocodeMode = onSetChromocodeMode,
             onSetChromocodeColorStyle = onSetChromocodeColorStyle,
+            onSetChromocodeShowOrderNumbers = onSetChromocodeShowOrderNumbers,
+            onSetChromocodeUseDefaultBgForUncolored = onSetChromocodeUseDefaultBgForUncolored,
+            onSetChromocodeDefaultBgHex = onSetChromocodeDefaultBgHex,
+            onSetShowWordTranslationOnClick = onSetShowWordTranslationOnClick,
+            onSetShowSentenceTranslationOnClick = onSetShowSentenceTranslationOnClick,
             onSetShowOnlyTranslation = onSetShowOnlyTranslation,
             onSetCharsPerPartLimit = onSetCharsPerPartLimit,
             onSetAutoTranslateFirstPartEnabled = onSetAutoTranslateFirstPartEnabled,
@@ -1683,6 +2251,8 @@ fun ReaderScreen(
             onSetAutoFollowPlayback = onSetAutoFollowPlayback,
             onSetSmoothFollowReadingEnabled = onSetSmoothFollowReadingEnabled,
             onSetLoopBlockAudioEnabled = onSetLoopBlockAudioEnabled,
+            onSetFollowByWordEnabled = onSetFollowByWordEnabled,
+            onSetFollowBySentenceEnabled = onSetFollowBySentenceEnabled,
             onSetAutoAdvanceEnabled = onSetAutoAdvanceEnabled,
             onSetWordTimeLimitSec = onSetWordTimeLimitSec,
             eyeTrackingEnabled = state.eyeTrackingEnabled,
@@ -1724,14 +2294,47 @@ fun ReaderScreen(
             ?: state.targetLanguageCodeUsed
                 .ifBlank { preferences.preferredTranslationLanguageCode.orEmpty() }
                 .ifBlank { activeLanguage.code }
+        val currentVoiceId = KokoroHelpers.resolveStrictLanguageVoice(
+            languageCode = currentLanguageCode,
+            savedVoiceId = savedKokoroVoiceIds[currentLanguageCode],
+            availableVoices = kokoroVoices,
+        )
         ReaderTranslationLanguageDialog(
             selectedCode = currentLanguageCode,
+            selectedVoiceId = currentVoiceId,
             palette = palette,
+            onOpenVoicePicker = {
+                if (kokoroVoices.isEmpty() && !isLoadingKokoroVoices) {
+                    onLoadKokoroVoices()
+                }
+                voicePickerLangCode = currentLanguageCode
+            },
             onSelect = { code ->
                 showLanguagePickerDialog = false
                 onSelectTranslationLanguage(code)
             },
             onDismiss = { showLanguagePickerDialog = false },
+        )
+    }
+
+    val activeVoicePickerLang = voicePickerLangCode
+    if (activeVoicePickerLang != null) {
+        val targetLang = getTargetLanguage(activeVoicePickerLang)
+        val savedVoice = savedKokoroVoiceIds[activeVoicePickerLang].orEmpty()
+        KokoroVoicePickerSheet(
+            title = "Voz · ${targetLang.flagEmoji} ${targetLang.name}",
+            subtitle = "Escolha a voz usada ao ouvir a tradução em ${targetLang.name}.",
+            voices = kokoroVoices,
+            selectedVoiceId = savedVoice,
+            preferredLanguageCode = activeVoicePickerLang,
+            isLoading = isLoadingKokoroVoices,
+            errorMessage = kokoroVoicesError,
+            onSelectVoice = { voice ->
+                onSelectKokoroVoice(activeVoicePickerLang, voice.id)
+                voicePickerLangCode = null
+            },
+            onRefresh = onLoadKokoroVoices,
+            onDismiss = { voicePickerLangCode = null },
         )
     }
 }
@@ -1986,16 +2589,43 @@ private fun PdfControlsHeader(
     onSetChromocodeEnabled: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
     onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
+    onSetFollowByWordEnabled: (Boolean) -> Unit,
+    onSetFollowBySentenceEnabled: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenHistory: () -> Unit,
     onBackupActiveDocument: () -> Unit,
     onOpenLanguagePicker: () -> Unit,
+    onOpenVoicePicker: (String) -> Unit,
+    savedKokoroVoiceIds: Map<String, String>,
+    kokoroVoices: List<KokoroVoice>,
     onRetranslateInLanguage: (String) -> Unit,
     onAlignMissingChromocode: () -> Unit,
+    hasMissingChromocodeAlignment: Boolean,
 ) {
     val showTranslationControl = state.hasDocument && state.sourceKind == ReaderSourceKind.PDF
     val showEyeStatusIcon = state.eyeTrackingEnabled || !state.eyeTrackingError.isNullOrBlank()
     val isEyeError = !state.eyeTrackingError.isNullOrBlank() && !state.eyeTrackingEnabled
+    val chipColors = FilterChipDefaults.filterChipColors(
+        containerColor = if (palette.isDark) Color(0xFF14161B) else palette.pageBg,
+        labelColor = palette.ink,
+        iconColor = palette.muted,
+        selectedContainerColor = palette.activeBg,
+        selectedLabelColor = palette.ink,
+        selectedLeadingIconColor = ChispaSpark,
+        selectedTrailingIconColor = palette.ink,
+    )
+    val chipBorder = FilterChipDefaults.filterChipBorder(
+        enabled = true,
+        selected = false,
+        borderColor = palette.border,
+        selectedBorderColor = palette.activeBorder,
+    )
+    val selectedChipBorder = FilterChipDefaults.filterChipBorder(
+        enabled = true,
+        selected = true,
+        borderColor = palette.border,
+        selectedBorderColor = palette.activeBorder,
+    )
     val eyeDotColor = when {
         isEyeError -> Color(0xFFEF4444)
         state.eyeTrackingStatus == EyeTrackingUiStatus.ACTIVE && state.eyeTrackingFaceDetected -> Color(0xFF22C55E)
@@ -2031,10 +2661,8 @@ private fun PdfControlsHeader(
                         .minimumInteractiveComponentSize()
                         .height(32.dp)
                         .testTag("reader_quick_mode_paged"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.activeBg,
-                        selectedLabelColor = palette.ink,
-                    ),
+                    colors = chipColors,
+                    border = if (isPaged) selectedChipBorder else chipBorder,
                 )
                 FilterChip(
                     selected = !isPaged,
@@ -2045,10 +2673,8 @@ private fun PdfControlsHeader(
                         .minimumInteractiveComponentSize()
                         .height(32.dp)
                         .testTag("reader_quick_mode_continuous"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.activeBg,
-                        selectedLabelColor = palette.ink,
-                    ),
+                    colors = chipColors,
+                    border = if (!isPaged) selectedChipBorder else chipBorder,
                 )
                 FilterChip(
                     selected = state.wordStudyExpanded,
@@ -2058,10 +2684,8 @@ private fun PdfControlsHeader(
                         .minimumInteractiveComponentSize()
                         .height(32.dp)
                         .testTag("reader_toggle_word_study"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.activeBg,
-                        selectedLabelColor = palette.ink,
-                    ),
+                    colors = chipColors,
+                    border = if (state.wordStudyExpanded) selectedChipBorder else chipBorder,
                 )
                 FilterChip(
                     selected = preferences.chromocodeEnabled,
@@ -2078,11 +2702,8 @@ private fun PdfControlsHeader(
                         .minimumInteractiveComponentSize()
                         .height(32.dp)
                         .testTag("reader_quick_chromocode_toggle"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.activeBg,
-                        selectedLabelColor = palette.ink,
-                        selectedLeadingIconColor = ChispaSpark,
-                    ),
+                    colors = chipColors,
+                    border = if (preferences.chromocodeEnabled) selectedChipBorder else chipBorder,
                 )
                 if (preferences.chromocodeEnabled) {
                     FilterChip(
@@ -2093,10 +2714,8 @@ private fun PdfControlsHeader(
                             .minimumInteractiveComponentSize()
                             .height(32.dp)
                             .testTag("reader_quick_chromocode_legend_toggle"),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = palette.activeBg,
-                            selectedLabelColor = palette.ink,
-                        ),
+                        colors = chipColors,
+                        border = if (showChromocodeLegend) selectedChipBorder else chipBorder,
                     )
                 }
                 FilterChip(
@@ -2107,10 +2726,8 @@ private fun PdfControlsHeader(
                         .minimumInteractiveComponentSize()
                         .height(32.dp)
                         .testTag("reader_quick_smooth_follow"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.activeBg,
-                        selectedLabelColor = palette.ink,
-                    ),
+                    colors = chipColors,
+                    border = if (preferences.smoothFollowReadingEnabled) selectedChipBorder else chipBorder,
                 )
                 FilterChip(
                     selected = preferences.loopBlockAudioEnabled,
@@ -2121,10 +2738,30 @@ private fun PdfControlsHeader(
                         .minimumInteractiveComponentSize()
                         .height(32.dp)
                         .testTag("reader_quick_loop_audio"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = palette.activeBg,
-                        selectedLabelColor = palette.ink,
-                    ),
+                    colors = chipColors,
+                    border = if (preferences.loopBlockAudioEnabled) selectedChipBorder else chipBorder,
+                )
+                FilterChip(
+                    selected = preferences.followByWordEnabled,
+                    onClick = { onSetFollowByWordEnabled(!preferences.followByWordEnabled) },
+                    label = { Text("Por palavra", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_follow_word"),
+                    colors = chipColors,
+                    border = if (preferences.followByWordEnabled) selectedChipBorder else chipBorder,
+                )
+                FilterChip(
+                    selected = preferences.followBySentenceEnabled,
+                    onClick = { onSetFollowBySentenceEnabled(!preferences.followBySentenceEnabled) },
+                    label = { Text("Por frase", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .testTag("reader_quick_follow_sentence"),
+                    colors = chipColors,
+                    border = if (preferences.followBySentenceEnabled) selectedChipBorder else chipBorder,
                 )
                 if (showTranslationControl) {
                     val totalParts = state.parts.size
@@ -2145,10 +2782,8 @@ private fun PdfControlsHeader(
                             .minimumInteractiveComponentSize()
                             .height(32.dp)
                             .testTag("reader_translation_collapse_toggle"),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = palette.activeBg,
-                            selectedLabelColor = palette.ink,
-                        ),
+                        colors = chipColors,
+                        border = if (translationPanelExpanded) selectedChipBorder else chipBorder,
                     )
                 }
                 ReaderContentDisplay.entries.forEach { mode ->
@@ -2161,10 +2796,8 @@ private fun PdfControlsHeader(
                             .minimumInteractiveComponentSize()
                             .height(32.dp)
                             .testTag("reader_display_${mode.name.lowercase()}"),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = palette.activeBg,
-                            selectedLabelColor = palette.ink,
-                        ),
+                        colors = chipColors,
+                        border = if (selected) selectedChipBorder else chipBorder,
                     )
                 }
             }
@@ -2260,15 +2893,7 @@ private fun PdfControlsHeader(
                             .ifBlank { preferences.preferredTranslationLanguageCode.orEmpty() }
                             .ifBlank { activeLanguageCode }
                     val selectedLang = getTargetLanguage(selectedLangCode)
-                    val missingAlignment = remember(state.parts, preferences.chromocodeEnabled) {
-                        preferences.chromocodeEnabled && state.parts.any { part ->
-                            part.isTranslated && (
-                                part.translatedWordAlignments == null ||
-                                    part.translatedWordAlignments.size != part.segments.size ||
-                                    part.translatedWordAlignments.any { it == null }
-                                )
-                        }
-                    }
+                    val missingAlignment = hasMissingChromocodeAlignment
 
                     Surface(
                         onClick = onOpenLanguagePicker,
@@ -2308,6 +2933,60 @@ private fun PdfControlsHeader(
                             Icon(
                                 Icons.Default.KeyboardArrowDown,
                                 contentDescription = "Selecionar idioma de tradução",
+                                tint = palette.muted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    val resolvedLangVoice = remember(selectedLangCode, savedKokoroVoiceIds, kokoroVoices) {
+                        KokoroHelpers.resolveStrictLanguageVoice(
+                            languageCode = selectedLangCode,
+                            savedVoiceId = savedKokoroVoiceIds[selectedLangCode],
+                            availableVoices = kokoroVoices,
+                        )
+                    }
+                    Surface(
+                        onClick = { onOpenVoicePicker(selectedLangCode) },
+                        color = palette.stageBg,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_panel_voice_selector"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = null,
+                                tint = ChispaSpark,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Voz:",
+                                style = MaterialTheme.typography.labelMedium.copy(color = palette.muted),
+                            )
+                            Text(
+                                text = resolvedLangVoice ?: "Escolher voz (${selectedLang.name})",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = if (resolvedLangVoice != null) MonoFontFamily else FontFamily.Default,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Selecionar voz do idioma",
                                 tint = palette.muted,
                                 modifier = Modifier.size(18.dp),
                             )
@@ -2448,6 +3127,7 @@ private fun PdfControlsHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReaderLineBlock(
     segment: ReaderSegment,
@@ -2457,13 +3137,22 @@ private fun ReaderLineBlock(
     isActive: Boolean,
     isTtsActive: Boolean,
     wordStudyEnabled: Boolean,
-    readerState: ReaderUiState,
+    blockDurationMs: Long?,
+    activeWordStudyState: ReaderUiState?,
+    isTtsPlayingOnThisBlock: Boolean,
+    ttsTarget: ReaderTtsTarget,
+    ttsActiveWordIndex: Int?,
+    ttsActiveSentenceWordRange: IntRange?,
+    ttsFollowStateFlow: StateFlow<ReaderTtsFollowState>? = null,
+    wordTimerStateFlow: StateFlow<ReaderWordTimerState>? = null,
     preferences: ReaderPreferences,
     fontFamily: FontFamily,
     fontSizeSp: Float,
     wordSpacingDp: Float,
     palette: ReaderPalette,
     onSelectWord: (Int) -> Unit,
+    onWordTranslationTap: (sourceWordIndex: Int, sourceWord: String, targetIndices: List<Int>, hasAlignment: Boolean) -> Unit,
+    onSentenceTranslationTap: () -> Unit,
     onClick: () -> Unit,
 ) {
     val highlight = isActive || isTtsActive
@@ -2482,14 +3171,29 @@ private fun ReaderLineBlock(
     val extraSpaceSp = remember(wordSpacingDp) {
         ReaderWordEngine.computeExtraSpaceSp(wordSpacingDp)
     }
+    val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnSentenceTap by rememberUpdatedState(onSentenceTranslationTap)
+    val latestSentenceToggle by rememberUpdatedState(preferences.showSentenceTranslationOnClick)
 
+    val defaultUncoloredBgColor = remember(preferences.chromocodeDefaultBgHex) {
+        Color(parseChromocodeBgArgb(preferences.chromocodeDefaultBgHex))
+    }
     Surface(
         color = bgColor,
         shape = RoundedCornerShape(10.dp),
         border = border,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .pointerInput(segment.globalIndex, latestSentenceToggle) {
+                detectTapGestures(
+                    onTap = { latestOnClick() },
+                    onDoubleTap = if (latestSentenceToggle) {
+                        { latestOnSentenceTap() }
+                    } else {
+                        null
+                    },
+                )
+            }
             .testTag("reader_line_${segment.globalIndex}"),
     ) {
         Column(
@@ -2525,6 +3229,20 @@ private fun ReaderLineBlock(
             val showOriginalBlock = visibility.showOriginal
             val showTranslatedBlock = visibility.showTranslated
 
+            val liveFollow = if (isTtsPlayingOnThisBlock && ttsFollowStateFlow != null) {
+                ttsFollowStateFlow.collectAsStateWithLifecycle().value
+            } else {
+                null
+            }
+            val effectiveTtsWordIdx = liveFollow?.wordIndex ?: ttsActiveWordIndex
+            val effectiveTtsSentenceRange = liveFollow?.sentenceWordRange ?: ttsActiveSentenceWordRange
+            val highlightOriginal = isTtsPlayingOnThisBlock && ttsTarget == ReaderTtsTarget.ORIGINAL
+            val highlightTranslated = isTtsPlayingOnThisBlock && ttsTarget == ReaderTtsTarget.TRANSLATED
+            val origTtsWordIdx = if (highlightOriginal) effectiveTtsWordIdx else null
+            val origTtsSentenceRange = if (highlightOriginal) effectiveTtsSentenceRange else null
+            val transTtsWordIdx = if (highlightTranslated) effectiveTtsWordIdx else null
+            val transTtsSentenceRange = if (highlightTranslated) effectiveTtsSentenceRange else null
+
             if (showOriginalBlock) {
                 val words = if (isActive && wordStudyEnabled) {
                     remember(segment.globalIndex, segment.text) {
@@ -2533,12 +3251,19 @@ private fun ReaderLineBlock(
                 } else {
                     emptyList()
                 }
-                if (isActive && wordStudyEnabled && words.isNotEmpty()) {
-                    val safeWordIdx = readerState.activeWordIndex.coerceIn(0, words.lastIndex)
+                val activeStudyState = activeWordStudyState
+                if (isActive && wordStudyEnabled && activeStudyState != null && words.isNotEmpty()) {
+                    val safeWordIdx = activeStudyState.activeWordIndex.coerceIn(0, words.lastIndex)
+                    val targetWordsCount = remember(translation) {
+                        translation?.let { ReaderWordEngine.splitIntoWords(it).size } ?: 0
+                    }
+                    val hasValidAlign = remember(wordAlignment, words.size, targetWordsCount, translation) {
+                        translation != null && ReaderChromocodeEngine.isValidAlignment(wordAlignment, words.size, targetWordsCount)
+                    }
                     ReaderInteractiveWordFlow(
                         words = words,
                         safeWordIdx = safeWordIdx,
-                        state = readerState,
+                        state = activeStudyState,
                         preferences = preferences,
                         palette = palette,
                         fontFamily = fontFamily,
@@ -2546,11 +3271,18 @@ private fun ReaderLineBlock(
                         chromocodeTranslation = translation,
                         wordAlignment = wordAlignment,
                         chromocodeMode = preferences.chromocodeMode,
+                        ttsHighlightedWordIndex = origTtsWordIdx,
+                        ttsHighlightedSentenceRange = origTtsSentenceRange,
+                        onWordTranslationClick = { wordIdx, word, targetIndices ->
+                            onWordTranslationTap(wordIdx, word, targetIndices, hasValidAlign)
+                        },
+                        wordTimerStateFlow = wordTimerStateFlow,
                     )
                 } else {
-                    val sourceCount = remember(segment.text) {
-                        ReaderWordEngine.splitIntoWords(segment.text).size
+                    val sourceWordsList = remember(segment.text) {
+                        ReaderWordEngine.splitIntoWords(segment.text)
                     }
+                    val sourceCount = sourceWordsList.size
                     val targetCount = remember(translation) {
                         translation?.let { ReaderWordEngine.splitIntoWords(it).size } ?: 0
                     }
@@ -2575,20 +3307,27 @@ private fun ReaderLineBlock(
                         validAlignment == null -> "Cromocode indisponível neste trecho (sem alinhamento válido)."
                         else -> null
                     }
-                    val dotColor = if (palette.isDark) Color.White else Color.Black
-
+                    val wordGapDp = remember(wordSpacingDp) {
+                        ReaderWordEngine.computeWordGapDp(wordSpacingDp)
+                    }
                     val isTitleHeading = segment.globalIndex == 0 && segment.text.length <= 90
                     val blockFontSizeSp = if (isTitleHeading) fontSizeSp + 2f else fontSizeSp
                     val blockFontWeight = if (isTitleHeading) FontWeight.SemiBold else FontWeight.Normal
+
+                    val wordDoubleTapCallback: ((Int, String, List<Int>) -> Unit)? =
+                        if (preferences.showWordTranslationOnClick) {
+                            { wordIdx, word, targetIndices ->
+                                onWordTranslationTap(wordIdx, word, targetIndices, validAlignment != null)
+                            }
+                        } else {
+                            null
+                        }
 
                     if (
                         validAlignment != null &&
                         translation != null &&
                         preferences.chromocodeColorStyle == ReaderChromocodeColorStyle.COLOR_BACKGROUND
                     ) {
-                        val wordGapDp = remember(wordSpacingDp) {
-                            ReaderWordEngine.computeWordGapDp(wordSpacingDp)
-                        }
                         ReaderChromocodeParagraphCells(
                             sourceText = segment.text,
                             translatedText = translation,
@@ -2599,38 +3338,116 @@ private fun ReaderLineBlock(
                             wordGapDp = wordGapDp,
                             palette = palette,
                             fontWeight = blockFontWeight,
+                            showOrderNumbers = preferences.chromocodeShowOrderNumbers,
+                            useDefaultBgForUncolored = preferences.chromocodeUseDefaultBgForUncolored,
+                            defaultUncoloredBgColor = defaultUncoloredBgColor,
+                            highlightedWordIndex = origTtsWordIdx,
+                            highlightedSentenceRange = origTtsSentenceRange,
+                            onWordClick = if (wordDoubleTapCallback != null) ({ _, _, _ -> onClick() }) else null,
+                            onWordDoubleClick = wordDoubleTapCallback,
                         )
-                    } else {
-                        val originalAnnotated = remember(
-                            segment.text,
-                            extraSpaceSp,
-                            translation,
-                            validAlignment,
-                            preferences.chromocodeEnabled,
-                            preferences.chromocodeMode,
-                            preferences.chromocodeColorStyle,
-                            blockFontSizeSp,
-                            palette.activeBorder,
-                            palette.isDark,
-                        ) {
-                            if (validAlignment != null && translation != null) {
-                                buildChromocodeAnnotatedText(
-                                    sourceText = segment.text,
-                                    translatedText = translation,
-                                    alignment = validAlignment,
-                                    mode = preferences.chromocodeMode,
-                                    fontSizeSp = blockFontSizeSp,
-                                    orderColor = palette.activeBorder,
-                                    extraSpaceSp = extraSpaceSp,
-                                    dotColor = dotColor,
-                                    colorStyle = preferences.chromocodeColorStyle,
-                                )
+                    } else if (
+                        validAlignment != null &&
+                        translation != null
+                    ) {
+                        ReaderChromocodeLettersParagraph(
+                            sourceText = segment.text,
+                            translatedText = translation,
+                            alignment = validAlignment,
+                            mode = preferences.chromocodeMode,
+                            fontFamily = fontFamily,
+                            fontSizeSp = blockFontSizeSp,
+                            wordGapDp = wordGapDp,
+                            palette = palette,
+                            fontWeight = blockFontWeight,
+                            showOrderNumbers = preferences.chromocodeShowOrderNumbers,
+                            highlightedWordIndex = origTtsWordIdx,
+                            highlightedSentenceRange = origTtsSentenceRange,
+                            onWordClick = if (wordDoubleTapCallback != null) ({ _, _, _ -> onClick() }) else null,
+                            onWordDoubleClick = wordDoubleTapCallback,
+                        )
+                    } else if (
+                        preferences.chromocodeEnabled &&
+                        preferences.chromocodeColorStyle == ReaderChromocodeColorStyle.COLOR_BACKGROUND &&
+                        preferences.chromocodeUseDefaultBgForUncolored
+                    ) {
+                        ReaderUnalignedGrayParagraph(
+                            sourceText = segment.text,
+                            fontFamily = fontFamily,
+                            fontSizeSp = blockFontSizeSp,
+                            wordGapDp = wordGapDp,
+                            palette = palette,
+                            fontWeight = blockFontWeight,
+                            showOrderNumbers = preferences.chromocodeShowOrderNumbers,
+                            useDefaultBgForUncolored = true,
+                            defaultUncoloredBgColor = defaultUncoloredBgColor,
+                            highlightedWordIndex = origTtsWordIdx,
+                            highlightedSentenceRange = origTtsSentenceRange,
+                            onWordClick = if (preferences.showWordTranslationOnClick) ({ _, _ -> onClick() }) else null,
+                            onWordDoubleClick = if (preferences.showWordTranslationOnClick) {
+                                { wordIdx, word ->
+                                    onWordTranslationTap(wordIdx, word, emptyList(), false)
+                                }
                             } else {
-                                buildWordSpacedText(segment.text, extraSpaceSp)
+                                null
+                            },
+                        )
+                    } else if (preferences.showWordTranslationOnClick && sourceWordsList.isNotEmpty()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(wordGapDp.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            sourceWordsList.forEachIndexed { idx, word ->
+                                val isWordHit = idx == origTtsWordIdx
+                                val isSentenceHit = origTtsSentenceRange != null && idx in origTtsSentenceRange
+                                val wordHighlightMod = when {
+                                    isWordHit -> Modifier
+                                        .background(palette.activeBorder.copy(alpha = 0.24f), RoundedCornerShape(4.dp))
+                                        .border(1.5.dp, palette.activeBorder, RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 2.dp)
+                                    isSentenceHit -> Modifier
+                                        .background(palette.activeBorder.copy(alpha = 0.16f), RoundedCornerShape(4.dp))
+                                    else -> Modifier
+                                }
+                                Text(
+                                    text = word,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = fontFamily,
+                                        fontSize = blockFontSizeSp.sp,
+                                        lineHeight = (blockFontSizeSp * 1.38f).sp,
+                                        fontWeight = blockFontWeight,
+                                        color = palette.ink,
+                                    ),
+                                    modifier = wordHighlightMod.pointerInput(segment.globalIndex, idx, word) {
+                                        detectTapGestures(
+                                            onTap = { latestOnClick() },
+                                            onDoubleTap = {
+                                                onWordTranslationTap(idx, word, emptyList(), false)
+                                            },
+                                        )
+                                    },
+                                )
                             }
                         }
+                    } else {
+                        val plainAnnotated = remember(
+                            segment.text,
+                            extraSpaceSp,
+                            origTtsWordIdx,
+                            origTtsSentenceRange,
+                            palette.activeBorder,
+                        ) {
+                            buildTtsHighlightedText(
+                                text = segment.text,
+                                extraSpaceSp = extraSpaceSp,
+                                highlightedWordIndex = origTtsWordIdx,
+                                highlightedSentenceRange = origTtsSentenceRange,
+                                highlightColor = palette.activeBorder,
+                            )
+                        }
                         Text(
-                            text = originalAnnotated,
+                            text = plainAnnotated,
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 fontFamily = fontFamily,
                                 fontSize = blockFontSizeSp.sp,
@@ -2655,8 +3472,20 @@ private fun ReaderLineBlock(
                 val isTitleHeading = segment.globalIndex == 0 && segment.text.length <= 90
                 val translatedFontSizeSp = if (isTitleHeading) fontSizeSp + 1.5f else fontSizeSp * 0.96f
                 val translatedRaw = translation ?: "Aguardando tradução desta parte…"
-                val translatedAnnotated = remember(translatedRaw, extraSpaceSp) {
-                    buildWordSpacedText(translatedRaw, extraSpaceSp)
+                val translatedAnnotated = remember(
+                    translatedRaw,
+                    extraSpaceSp,
+                    transTtsWordIdx,
+                    transTtsSentenceRange,
+                    palette.activeBorder,
+                ) {
+                    buildTtsHighlightedText(
+                        text = translatedRaw,
+                        extraSpaceSp = extraSpaceSp,
+                        highlightedWordIndex = transTtsWordIdx,
+                        highlightedSentenceRange = transTtsSentenceRange,
+                        highlightColor = palette.activeBorder,
+                    )
                 }
                 Text(
                     text = translatedAnnotated,
@@ -2673,11 +3502,7 @@ private fun ReaderLineBlock(
                     ),
                 )
             }
-            val blockKey = remember(readerState.fileName, segment.globalIndex, segment.text) {
-                ReaderWordEngine.buildBlockKey(readerState.fileName, segment.globalIndex, segment.text)
-            }
-            val blockStats = readerState.blockStatsMap[blockKey]
-            val readDurationMs = blockStats?.lastAttemptMs ?: blockStats?.bestRecordMs
+            val readDurationMs = blockDurationMs
             if (readDurationMs != null && readDurationMs >= 500L) {
                 Row(
                     modifier = Modifier
@@ -2710,6 +3535,85 @@ private fun buildWordSpacedText(text: String, extraSpaceSp: Float) = buildAnnota
                 addStyle(style, index, index + 1)
             }
         }
+    }
+}
+
+private val READER_WORD_REGEX = Regex("\\S+")
+
+@Composable
+private fun ReaderAudioScrubber(
+    positionFlow: StateFlow<Long>,
+    durationMs: Long,
+    enabled: Boolean,
+    palette: ReaderPalette,
+    onSeekAudio: (Long) -> Unit,
+) {
+    val positionMs by positionFlow.collectAsStateWithLifecycle()
+    val safeDuration = durationMs.coerceAtLeast(1L).toFloat()
+    Slider(
+        value = positionMs.toFloat().coerceIn(0f, safeDuration),
+        onValueChange = { onSeekAudio(it.toLong()) },
+        valueRange = 0f..safeDuration,
+        enabled = enabled,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("reader_audio_slider"),
+        colors = SliderDefaults.colors(thumbColor = ChispaSpark, activeTrackColor = ChispaSpark),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            formatDuration(positionMs),
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = palette.muted),
+        )
+        Text(
+            formatDuration(durationMs),
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, color = palette.muted),
+        )
+    }
+}
+
+private fun buildTtsHighlightedText(
+    text: String,
+    extraSpaceSp: Float,
+    highlightedWordIndex: Int?,
+    highlightedSentenceRange: IntRange?,
+    highlightColor: Color,
+) = buildAnnotatedString {
+    append(text)
+    if (extraSpaceSp > 0f) {
+        val spaceStyle = SpanStyle(letterSpacing = extraSpaceSp.sp)
+        text.forEachIndexed { index, ch ->
+            if (ch == ' ') {
+                addStyle(spaceStyle, index, index + 1)
+            }
+        }
+    }
+    if (highlightedWordIndex == null && highlightedSentenceRange == null) return@buildAnnotatedString
+    val matches = READER_WORD_REGEX.findAll(text).toList()
+    if (highlightedWordIndex != null && highlightedWordIndex in matches.indices) {
+        val range = matches[highlightedWordIndex].range
+        addStyle(
+            SpanStyle(
+                background = highlightColor.copy(alpha = 0.30f),
+                textDecoration = TextDecoration.Underline,
+            ),
+            start = range.first,
+            end = range.last + 1,
+        )
+    } else if (highlightedSentenceRange != null && !highlightedSentenceRange.isEmpty() && matches.isNotEmpty()) {
+        val startIdx = highlightedSentenceRange.first.coerceIn(0, matches.lastIndex)
+        val endIdx = highlightedSentenceRange.last.coerceIn(startIdx, matches.lastIndex)
+        addStyle(
+            SpanStyle(
+                background = highlightColor.copy(alpha = 0.20f),
+                textDecoration = TextDecoration.Underline,
+            ),
+            start = matches[startIdx].range.first,
+            end = matches[endIdx].range.last + 1,
+        )
     }
 }
 
@@ -2840,11 +3744,14 @@ private fun setSystemBarsVisible(context: Context, view: android.view.View, visi
 @Composable
 private fun ReaderTranslationLanguageDialog(
     selectedCode: String,
+    selectedVoiceId: String?,
     palette: ReaderPalette,
+    onOpenVoicePicker: () -> Unit,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
+    val selectedLang = remember(selectedCode) { getTargetLanguage(selectedCode) }
     val filtered = remember(query) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) {
@@ -2892,6 +3799,56 @@ private fun ReaderTranslationLanguageDialog(
                             Icons.Default.Close,
                             contentDescription = "Fechar seletor de idioma",
                             tint = palette.ink,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = onOpenVoicePicker,
+                    color = palette.stageBg,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .heightIn(min = 48.dp)
+                        .testTag("reader_modal_voice_selector"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = ChispaSpark,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Voz do idioma (${selectedLang.flagEmoji} ${selectedLang.name})",
+                                style = MaterialTheme.typography.labelSmall.copy(color = palette.muted),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = selectedVoiceId ?: "Escolher voz Kokoro",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = if (selectedVoiceId != null) MonoFontFamily else FontFamily.Default,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Abrir seletor de voz",
+                            tint = palette.muted,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }

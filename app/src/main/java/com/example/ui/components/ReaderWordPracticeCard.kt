@@ -3,7 +3,9 @@ package com.example.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,18 +34,23 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.ReaderBlockStats
 import com.example.data.model.ReaderChromocodeColorStyle
 import com.example.data.model.ReaderChromocodeMode
@@ -50,10 +58,12 @@ import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSegment
 import com.example.data.model.ReaderUiState
 import com.example.data.model.ReaderWordAlignment
+import com.example.data.model.ReaderWordTimerState
 import com.example.data.reader.ChromocodeGlyph
 import com.example.data.reader.ReaderChromocodeEngine
 import com.example.data.reader.ReaderWordEngine
 import com.example.ui.theme.MonoFontFamily
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Interactive word flow with per-word timing labels above the active and already-read words.
@@ -73,6 +83,10 @@ fun ReaderInteractiveWordFlow(
     chromocodeTranslation: String? = null,
     wordAlignment: ReaderWordAlignment? = null,
     chromocodeMode: ReaderChromocodeMode = ReaderChromocodeMode.CODE_3,
+    ttsHighlightedWordIndex: Int? = null,
+    ttsHighlightedSentenceRange: IntRange? = null,
+    onWordTranslationClick: ((sourceWordIndex: Int, sourceWord: String, targetIndices: List<Int>) -> Unit)? = null,
+    wordTimerStateFlow: StateFlow<ReaderWordTimerState>? = null,
 ) {
     if (words.isEmpty()) return
     val wordGapDp = remember(preferences.wordSpacingDp) {
@@ -167,14 +181,39 @@ fun ReaderInteractiveWordFlow(
                     recordedMs != null -> ReaderWordEngine.formatWordSeconds(recordedMs).replace(" s", "s")
                     else -> null
                 }
+                val targetIndices = validAlignment
+                    ?.sourceWordToTargetWordIndices
+                    ?.getOrNull(idx)
+                    ?.filter { it in targetWords.indices }
+                    ?.distinct()
+                    ?.sorted()
+                    .orEmpty()
+                val latestOnSelectWord by rememberUpdatedState(onSelectWord)
+                val latestOnWordTranslationClick by rememberUpdatedState(onWordTranslationClick)
+                val latestTargetIndices by rememberUpdatedState(targetIndices)
+                val doubleTapEnabled = preferences.showWordTranslationOnClick && onWordTranslationClick != null
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable { onSelectWord(idx) }
+                        .pointerInput(idx, word, doubleTapEnabled) {
+                            detectTapGestures(
+                                onTap = { latestOnSelectWord(idx) },
+                                onDoubleTap = if (doubleTapEnabled) {
+                                    { latestOnWordTranslationClick?.invoke(idx, word, latestTargetIndices) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
                         .testTag("reader_word_$idx"),
                 ) {
-                    if (timerLabel != null) {
+                    if (isCurrent && wordTimerStateFlow != null) {
+                        CurrentWordTimerLabel(
+                            timerFlow = wordTimerStateFlow,
+                            color = palette.activeBorder,
+                        )
+                    } else if (timerLabel != null) {
                         Text(
                             text = timerLabel,
                             style = MaterialTheme.typography.labelSmall.copy(
@@ -190,20 +229,25 @@ fun ReaderInteractiveWordFlow(
                     } else {
                         Spacer(modifier = Modifier.height(10.dp))
                     }
+                    val isTtsWord = idx == ttsHighlightedWordIndex
+                    val isTtsSentence = ttsHighlightedSentenceRange != null && idx in ttsHighlightedSentenceRange
                     Surface(
-                        color = if (isCurrent) palette.activeBg else Color.Transparent,
+                        color = when {
+                            isTtsWord -> palette.activeBorder.copy(alpha = 0.24f)
+                            isCurrent -> palette.activeBg
+                            isTtsSentence -> palette.activeBorder.copy(alpha = 0.16f)
+                            else -> Color.Transparent
+                        },
                         shape = RoundedCornerShape(5.dp),
-                        border = if (isCurrent) BorderStroke(1.5.dp, palette.activeBorder) else null,
+                        border = when {
+                            isTtsWord -> BorderStroke(2.dp, palette.activeBorder)
+                            isCurrent -> BorderStroke(1.5.dp, palette.activeBorder)
+                            isTtsSentence -> BorderStroke(1.dp, palette.activeBorder.copy(alpha = 0.55f))
+                            else -> null
+                        },
                     ) {
-                        val targetIndices = validAlignment
-                            ?.sourceWordToTargetWordIndices
-                            ?.getOrNull(idx)
-                            ?.filter { it in targetWords.indices }
-                            ?.distinct()
-                            ?.sorted()
-                            .orEmpty()
-                        if (validAlignment != null && useBackgroundCells) {
-                            val encoded = if (targetIndices.isNotEmpty()) {
+                        if (preferences.chromocodeEnabled && useBackgroundCells) {
+                            val encoded = if (validAlignment != null && targetIndices.isNotEmpty()) {
                                 ReaderChromocodeEngine.encodeWord(
                                     sourceWord = word,
                                     targetWords = targetIndices.map(targetWords::get),
@@ -222,14 +266,29 @@ fun ReaderInteractiveWordFlow(
                                 orderColor = palette.activeBorder,
                                 separatorColor = separatorColor,
                                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                showOrderBadge = preferences.chromocodeShowOrderNumbers,
+                                orderNumber = idx + 1,
+                                useDefaultBgForUncolored = preferences.chromocodeUseDefaultBgForUncolored,
+                                defaultUncoloredBgColor = Color(
+                                    com.example.data.model.parseChromocodeBgArgb(preferences.chromocodeDefaultBgHex),
+                                ),
                                 modifier = Modifier.padding(
                                     horizontal = if (isCurrent) 3.dp else 0.dp,
                                     vertical = 1.dp,
                                 ),
                             )
-                        } else {
-                            val wordText = if (validAlignment != null) {
-                                buildChromocodeAnnotatedWord(
+                        } else if (validAlignment != null) {
+                            val encoded = if (targetIndices.isNotEmpty()) {
+                                ReaderChromocodeEngine.encodeWord(
+                                    sourceWord = word,
+                                    targetWords = targetIndices.map(targetWords::get),
+                                    mode = chromocodeMode,
+                                )
+                            } else {
+                                null
+                            }
+                            val wordText = if (encoded != null) {
+                                val colored = buildChromocodeAnnotatedWord(
                                     sourceWord = word,
                                     targetIndices = targetIndices,
                                     targetWords = targetWords,
@@ -239,11 +298,49 @@ fun ReaderInteractiveWordFlow(
                                     dotColor = dotColor,
                                     colorStyle = preferences.chromocodeColorStyle,
                                 )
+                                val sepIdx = colored.text.indexOf('\u2009')
+                                if (sepIdx >= 0 && targetIndices.isNotEmpty()) {
+                                    colored.subSequence(sepIdx + 1, colored.length)
+                                } else {
+                                    colored
+                                }
                             } else {
                                 buildAnnotatedString { append(word) }
                             }
+                            val showSup = preferences.chromocodeEnabled && preferences.chromocodeShowOrderNumbers
+                            val topReserveDp = if (showSup) (fontSizeSp * 0.44f).coerceIn(7f, 11f) else 0f
+                            Box(
+                                modifier = Modifier
+                                    .padding(
+                                        horizontal = if (isCurrent) 3.dp else 0.dp,
+                                        vertical = 1.dp,
+                                    )
+                                    .padding(top = topReserveDp.dp),
+                            ) {
+                                Text(
+                                    text = wordText,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = fontFamily,
+                                        fontSize = fontSizeSp.sp,
+                                        lineHeight = (fontSizeSp * 1.24f).sp,
+                                        color = if (isCurrent) palette.ink else palette.ink.copy(alpha = 0.90f),
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                    ),
+                                )
+                                if (showSup) {
+                                    ChromocodeSuperscriptNumber(
+                                        text = (idx + 1).toString(),
+                                        fontSizeSp = fontSizeSp,
+                                        color = palette.activeBorder,
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .offset(x = 0.5.dp, y = (-topReserveDp).dp),
+                                    )
+                                }
+                            }
+                        } else {
                             Text(
-                                text = wordText,
+                                text = buildAnnotatedString { append(word) },
                                 style = MaterialTheme.typography.bodyLarge.copy(
                                     fontFamily = fontFamily,
                                     fontSize = fontSizeSp.sp,
@@ -331,6 +428,7 @@ fun ReaderWordControlsBar(
     onTogglePause: () -> Unit,
     onRepeatBlock: () -> Unit,
     modifier: Modifier = Modifier,
+    wordTimerStateFlow: StateFlow<ReaderWordTimerState>? = null,
 ) {
     val words = remember(segment.globalIndex, segment.text) {
         ReaderWordEngine.splitIntoWords(segment.text)
@@ -419,22 +517,32 @@ fun ReaderWordControlsBar(
                         .padding(horizontal = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    val primary = if (state.blockCompleted) {
-                        "Fim · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
-                    } else {
-                        "${safeWordIdx + 1}/${words.size} · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
-                    }
-                    Text(
-                        text = primary,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = MonoFontFamily,
-                            fontSize = 10.sp,
+                    if (wordTimerStateFlow != null) {
+                        BlockTimerSummaryText(
+                            timerFlow = wordTimerStateFlow,
+                            blockCompleted = state.blockCompleted,
+                            safeWordIdx = safeWordIdx,
+                            wordCount = words.size,
                             color = palette.ink,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                        )
+                    } else {
+                        val primary = if (state.blockCompleted) {
+                            "Fim · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
+                        } else {
+                            "${safeWordIdx + 1}/${words.size} · ${ReaderWordEngine.formatBlockSeconds(state.blockElapsedMs)}"
+                        }
+                        Text(
+                            text = primary,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontSize = 10.sp,
+                                color = palette.ink,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (stats.bestRecordMs != null || stats.repetitions > 0) {
                         Text(
                             text = ReaderWordEngine.formatBlockStatsSummary(stats),
@@ -490,19 +598,95 @@ fun ReaderWordControlsBar(
             }
 
             AnimatedVisibility(visible = preferences.autoAdvanceEnabled && !state.blockCompleted) {
-                val frac = (state.wordElapsedMs.toFloat() / limitMs.toFloat()).coerceIn(0f, 1f)
-                LinearProgressIndicator(
-                    progress = { frac },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .testTag("reader_word_pacing_progress"),
-                    color = if (state.isWordStudyPaused) palette.muted else greenAccent,
-                    trackColor = palette.border,
-                )
+                if (wordTimerStateFlow != null) {
+                    WordPacingProgressBar(
+                        timerFlow = wordTimerStateFlow,
+                        limitMs = limitMs,
+                        color = if (state.isWordStudyPaused) palette.muted else greenAccent,
+                        trackColor = palette.border,
+                    )
+                } else {
+                    val frac = (state.wordElapsedMs.toFloat() / limitMs.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .testTag("reader_word_pacing_progress"),
+                        color = if (state.isWordStudyPaused) palette.muted else greenAccent,
+                        trackColor = palette.border,
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun CurrentWordTimerLabel(
+    timerFlow: StateFlow<ReaderWordTimerState>,
+    color: Color,
+) {
+    val timer by timerFlow.collectAsStateWithLifecycle()
+    Text(
+        text = ReaderWordEngine.formatWordSeconds(timer.wordElapsedMs).replace(" s", "s"),
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontFamily = MonoFontFamily,
+            fontSize = 8.sp,
+            lineHeight = 10.sp,
+            color = color,
+            fontWeight = FontWeight.Bold,
+        ),
+        maxLines = 1,
+        softWrap = false,
+    )
+}
+
+@Composable
+private fun BlockTimerSummaryText(
+    timerFlow: StateFlow<ReaderWordTimerState>,
+    blockCompleted: Boolean,
+    safeWordIdx: Int,
+    wordCount: Int,
+    color: Color,
+) {
+    val timer by timerFlow.collectAsStateWithLifecycle()
+    val primary = if (blockCompleted) {
+        "Fim · ${ReaderWordEngine.formatBlockSeconds(timer.blockElapsedMs)}"
+    } else {
+        "${safeWordIdx + 1}/$wordCount · ${ReaderWordEngine.formatBlockSeconds(timer.blockElapsedMs)}"
+    }
+    Text(
+        text = primary,
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontFamily = MonoFontFamily,
+            fontSize = 10.sp,
+            color = color,
+            fontWeight = FontWeight.SemiBold,
+        ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun WordPacingProgressBar(
+    timerFlow: StateFlow<ReaderWordTimerState>,
+    limitMs: Long,
+    color: Color,
+    trackColor: Color,
+) {
+    val timer by timerFlow.collectAsStateWithLifecycle()
+    val frac = (timer.wordElapsedMs.toFloat() / limitMs.toFloat()).coerceIn(0f, 1f)
+    LinearProgressIndicator(
+        progress = { frac },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(3.dp)
+            .testTag("reader_word_pacing_progress"),
+        color = color,
+        trackColor = trackColor,
+    )
 }
 
 @Composable

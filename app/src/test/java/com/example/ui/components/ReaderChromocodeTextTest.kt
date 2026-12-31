@@ -122,4 +122,9 @@ class ReaderChromocodeTextTest {
         assertEquals(Color(0xFF0A0A0A), lightInk)
         assertEquals(Color(0xFFFAFAFA), darkInk)
     }
+
+    @Test
+    fun `default uncolored word background is neutral medium gray 5A5A5A`() {
+        assertEquals(Color(0xFF5A5A5A), CHROMOCODE_DEFAULT_UNCOLORED_BG)
+    }
 }

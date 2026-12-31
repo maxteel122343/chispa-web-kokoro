@@ -187,6 +187,48 @@ object ReaderChromocodeEngine {
         }
     }
 
+    /**
+     * Organizes consonants into a 5-column legend grid so colors remain consistent per column
+     * (aligning with the 5 vowel columns A=Red, E=Blue, I=Green, O=Yellow, U=Purple) without
+     * altering any letter color mapping.
+     */
+    fun consonantLegendGrid(mode: ReaderChromocodeMode): List<List<ChromocodeLegendEntry?>> {
+        fun entry(ch: Char): ChromocodeLegendEntry? =
+            styleForLetter(ch.lowercaseChar(), mode)?.let { ChromocodeLegendEntry(ch, it) }
+
+        val rows: List<List<Char?>> = when (mode) {
+            // 5 upper-tone columns: R, B, G, Y, P; 4 lower-tone rows: R, B, G, Y
+            ReaderChromocodeMode.CODE_1 -> listOf(
+                listOf('B', 'G', 'M', 'R', 'W'),
+                listOf('C', 'H', 'N', 'S', 'X'),
+                listOf('D', 'J', 'P', 'T', 'Y'),
+                listOf('F', 'L', 'Q', 'V', 'Z'),
+            )
+            // 4 upper-tone families (R, B, G, Y), 5 entries each
+            ReaderChromocodeMode.CODE_2 -> listOf(
+                listOf('B', 'G', 'H', 'J', 'L'),
+                listOf('C', 'M', 'N', 'P', 'Q'),
+                listOf('D', 'R', 'S', 'T', 'V'),
+                listOf('F', 'W', 'X', 'Y', 'Z'),
+            )
+            // Columns: Red (B,G,M), Blue (C,H,N), Green (D,J,P), Yellow (F,L,R), Purple+extra (V,X,S,T)
+            ReaderChromocodeMode.CODE_3 -> listOf(
+                listOf('B', 'C', 'D', 'F', 'V'),
+                listOf('G', 'H', 'J', 'L', 'X'),
+                listOf('M', 'N', 'P', 'R', 'S'),
+                listOf(null, null, null, null, 'T'),
+            )
+            // Columns: Red (B,C,D), Blue (F,G,H), Green (J,L,M), Yellow (N,P,R), Purple+S (T,V,X,S)
+            ReaderChromocodeMode.CODE_4 -> listOf(
+                listOf('B', 'F', 'J', 'N', 'T'),
+                listOf('C', 'G', 'L', 'P', 'V'),
+                listOf('D', 'H', 'M', 'R', 'X'),
+                listOf(null, null, null, null, 'S'),
+            )
+        }
+        return rows.map { row -> row.map { ch -> ch?.let(::entry) } }
+    }
+
     fun encodeWord(
         sourceWord: String,
         targetWords: List<String>,

@@ -43,7 +43,7 @@ object ReaderDocumentProcessor {
     const val LONG_CONTENT_CHAR_THRESHOLD: Int = 2_000
     private const val MIN_EXTRACTABLE_PDF_CHARS = 20
     private const val COPY_BUFFER_BYTES = 64 * 1024
-    private const val PROGRESS_THROTTLE_MS = 120L
+    private const val PROGRESS_THROTTLE_MS = 180L
 
     private val horizontalWhitespaceRegex = Regex("[ \t]+")
     private val blankLinesRegex = Regex("\n{2,}")

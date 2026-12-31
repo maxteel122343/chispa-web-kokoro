@@ -159,4 +159,38 @@ class ReaderChromocodeEngineTest {
             ),
         )
     }
+
+    @Test
+    fun `consonantLegendGrid uses 5 columns and preserves every consonant for all modes`() {
+        ReaderChromocodeMode.entries.forEach { mode ->
+            val grid = ReaderChromocodeEngine.consonantLegendGrid(mode)
+            assertTrue("Expected non-empty grid for $mode", grid.isNotEmpty())
+            assertTrue("Expected exactly 5 columns in every row for $mode", grid.all { it.size == 5 })
+
+            val flatGridLetters = grid.flatten().filterNotNull().map { it.letter }.sorted()
+            val expectedLetters = ReaderChromocodeEngine.legendEntries(mode).drop(5).map { it.letter }.sorted()
+            assertEquals("Grid must contain exact consonants for $mode", expectedLetters, flatGridLetters)
+        }
+
+        // CODE_1: every column keeps identical upper tone (RED, BLUE, GREEN, YELLOW, PURPLE)
+        val grid1 = ReaderChromocodeEngine.consonantLegendGrid(ReaderChromocodeMode.CODE_1)
+        val expectedUpper1 = listOf(
+            ChromocodeTone.RED,
+            ChromocodeTone.BLUE,
+            ChromocodeTone.GREEN,
+            ChromocodeTone.YELLOW,
+            ChromocodeTone.PURPLE,
+        )
+        for (col in 0 until 5) {
+            val tonesInCol = grid1.mapNotNull { it[col]?.style?.upperTone }.toSet()
+            assertEquals(setOf(expectedUpper1[col]), tonesInCol)
+        }
+
+        // CODE_4: first 3 rows align Red, Blue, Green, Yellow, Purple across columns 0..4
+        val grid4 = ReaderChromocodeEngine.consonantLegendGrid(ReaderChromocodeMode.CODE_4)
+        assertEquals(listOf('B', 'F', 'J', 'N', 'T'), grid4[0].map { it?.letter })
+        assertEquals(listOf('C', 'G', 'L', 'P', 'V'), grid4[1].map { it?.letter })
+        assertEquals(listOf('D', 'H', 'M', 'R', 'X'), grid4[2].map { it?.letter })
+        assertEquals('S', grid4[3][4]?.letter)
+    }
 }

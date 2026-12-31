@@ -132,8 +132,14 @@ data class ReaderPreferences(
     val autoFollowPlayback: Boolean = true,
     /** When ON, vertical mode glides gently to follow the reader's gaze instead of snapping blocks to the top. */
     val smoothFollowReadingEnabled: Boolean = false,
-    /** When ON, read-aloud repeats only the active block until the reader moves to another block. */
+    /** When ON, read-aloud repeats only the active block until the reader moves to another block. Defaults ON when Cromocode is active. */
     val loopBlockAudioEnabled: Boolean = false,
+    /** Fine-grained speech rate for Reader block audio (0.20x..2.00x in 0.05x steps). */
+    val readerSpeechSpeed: Float = DEFAULT_READER_SPEECH_SPEED,
+    /** When ON, starts voice playback and advances visual highlight word-by-word proportionally. */
+    val followByWordEnabled: Boolean = false,
+    /** When ON, starts voice playback and advances visual highlight sentence-by-sentence proportionally. */
+    val followBySentenceEnabled: Boolean = false,
     /** Separate word pacing & scoring mode (never tied to audio TTS follow). */
     val autoAdvanceEnabled: Boolean = false,
     val wordTimeLimitSec: Float = 2.5f,
@@ -151,6 +157,28 @@ data class ReaderPreferences(
     val showOriginalWhenChromocodeEnabled: Boolean = true,
     val chromocodeMode: ReaderChromocodeMode = ReaderChromocodeMode.CODE_4,
     val chromocodeColorStyle: ReaderChromocodeColorStyle = ReaderChromocodeColorStyle.COLOR_BACKGROUND,
+    /** When ON (default), renders superscript original-text word order (1, 2, 3...) above the first letter. */
+    val chromocodeShowOrderNumbers: Boolean = true,
+    /** When ON (default), uncolored words/letters use the customized default background color so all words have a background. */
+    val chromocodeUseDefaultBgForUncolored: Boolean = true,
+    /** Customizable single background color hex (#RRGGBB) used for uncolored words/letters. Defaults to neutral gray #5A5A5A. */
+    val chromocodeDefaultBgHex: String = DEFAULT_UNCOLORED_BG_HEX,
+    /** When ON (default), pins the floating Chromocode legend card in its chosen position and size. */
+    val chromocodeLegendPinned: Boolean = true,
+    /** When ON, docks the Chromocode legend card fixed inside the reading page above the page header. */
+    val chromocodeLegendDocked: Boolean = false,
+    /** When ON, collapses the Chromocode legend card to a compact pill/bar. */
+    val chromocodeLegendMinimized: Boolean = false,
+    /** Saved width in dp for the resizable Chromocode legend card. */
+    val chromocodeLegendWidthDp: Float = DEFAULT_LEGEND_WIDTH_DP,
+    /** Saved horizontal position fraction (0..1) inside the reader container. */
+    val chromocodeLegendOffsetXFraction: Float = 0.04f,
+    /** Saved vertical position fraction (0..1) inside the reader container. */
+    val chromocodeLegendOffsetYFraction: Float = 0.16f,
+    /** When ON, double-tapping a word opens a popup with its translation/meaning (single tap starts word timer). OFF by default. */
+    val showWordTranslationOnClick: Boolean = false,
+    /** When ON, double-tapping a sentence/paragraph opens a popup with its full translation (single tap selects block). OFF by default. */
+    val showSentenceTranslationOnClick: Boolean = false,
     /** Optional Reader-specific target language code selected in the translation panel (null = follow active study language). */
     val preferredTranslationLanguageCode: String? = null,
     /** Character limit per part used to divide uploaded PDFs proportionally. */
@@ -161,6 +189,9 @@ data class ReaderPreferences(
     fun clampedFontSizeSp(): Float = fontSizeSp.coerceIn(MIN_FONT_SP, MAX_FONT_SP)
     fun clampedWordSpacingDp(): Float = wordSpacingDp.coerceIn(MIN_WORD_SPACING_DP, MAX_WORD_SPACING_DP)
     fun clampedWordTimeLimitSec(): Float = wordTimeLimitSec.coerceIn(MIN_WORD_TIME_SEC, MAX_WORD_TIME_SEC)
+    fun clampedLegendWidthDp(): Float = chromocodeLegendWidthDp.coerceIn(MIN_LEGEND_WIDTH_DP, MAX_LEGEND_WIDTH_DP)
+    fun clampedReaderSpeechSpeed(): Float = sanitizeReaderSpeechSpeed(readerSpeechSpeed)
+    fun sanitizedDefaultBgHex(): String = sanitizeChromocodeBgHex(chromocodeDefaultBgHex)
     fun clampedCharsPerPartLimit(): Int =
         charsPerPartLimit.coerceIn(MIN_CHARS_PER_PART_LIMIT, MAX_CHARS_PER_PART_LIMIT)
 
@@ -172,12 +203,55 @@ data class ReaderPreferences(
         const val MAX_WORD_SPACING_DP = 16f
         const val MIN_WORD_TIME_SEC = 0.5f
         const val MAX_WORD_TIME_SEC = 10.0f
+        const val MIN_LEGEND_WIDTH_DP = 212f
+        const val DEFAULT_LEGEND_WIDTH_DP = 256f
+        const val MAX_LEGEND_WIDTH_DP = 420f
         const val MIN_CHARS_PER_PART_LIMIT = 1_000
         const val DEFAULT_CHARS_PER_PART_LIMIT = 2_500
         const val MAX_CHARS_PER_PART_LIMIT = 15_000
         const val CHARS_PER_PART_STEP = 500
+        const val DEFAULT_UNCOLORED_BG_HEX = "#5A5A5A"
     }
 }
+
+private val HEX_COLOR_REGEX = Regex("^#[0-9A-F]{6}$")
+
+/** Validates and normalizes a #RRGGBB hex string, returning [fallback] when invalid. */
+fun sanitizeChromocodeBgHex(
+    raw: String,
+    fallback: String = ReaderPreferences.DEFAULT_UNCOLORED_BG_HEX,
+): String {
+    val trimmed = raw.trim().uppercase()
+    val withHash = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
+    return if (HEX_COLOR_REGEX.matches(withHash)) withHash else fallback
+}
+
+/** Parses a #RRGGBB hex string into an opaque ARGB Long (e.g., 0xFF5A5A5A). */
+fun parseChromocodeBgArgb(hex: String): Long {
+    val normalized = sanitizeChromocodeBgHex(hex)
+    val rgb = normalized.removePrefix("#").toLong(16)
+    return 0xFF000000L or rgb
+}
+
+const val MIN_READER_SPEECH_SPEED = 0.2f
+const val DEFAULT_READER_SPEECH_SPEED = 1.0f
+const val MAX_READER_SPEECH_SPEED = 2.0f
+const val READER_SPEECH_SPEED_STEP = 0.05f
+
+fun sanitizeReaderSpeechSpeed(
+    raw: Float,
+    fallback: Float = DEFAULT_READER_SPEECH_SPEED,
+): Float {
+    if (!raw.isFinite() || raw <= 0f) return fallback.coerceIn(MIN_READER_SPEECH_SPEED, MAX_READER_SPEECH_SPEED)
+    val clamped = raw.coerceIn(MIN_READER_SPEECH_SPEED, MAX_READER_SPEECH_SPEED)
+    val steps = kotlin.math.round((clamped - MIN_READER_SPEECH_SPEED) / READER_SPEECH_SPEED_STEP)
+    val snapped = MIN_READER_SPEECH_SPEED + steps * READER_SPEECH_SPEED_STEP
+    return (kotlin.math.round(snapped * 100f) / 100f)
+        .coerceIn(MIN_READER_SPEECH_SPEED, MAX_READER_SPEECH_SPEED)
+}
+
+fun formatReaderSpeechSpeed(speed: Float): String =
+    String.format(java.util.Locale.US, "%.2fx", sanitizeReaderSpeechSpeed(speed))
 
 @Serializable
 data class ReaderSegment(
@@ -294,8 +368,11 @@ data class ReaderUiState(
     val audioDurationMs: Long = 0L,
     // PDF TTS playback state (reuses KokoroTtsClient)
     val ttsPlaying: Boolean = false,
+    val ttsLoading: Boolean = false,
     val ttsTarget: ReaderTtsTarget = ReaderTtsTarget.TRANSLATED,
     val ttsActiveSegmentIndex: Int? = null,
+    val ttsActiveWordIndex: Int? = null,
+    val ttsActiveSentenceWordRange: IntRange? = null,
     val ttsStatusNotice: String? = null,
     // Local PDF & translation history + manual Supabase backup state
     val activeDocumentKey: String? = null,
@@ -346,3 +423,14 @@ data class ReaderUiState(
         return null
     }
 }
+
+data class ReaderTtsFollowState(
+    val wordIndex: Int? = null,
+    val sentenceWordRange: IntRange? = null,
+)
+
+data class ReaderWordTimerState(
+    val wordElapsedMs: Long = 0L,
+    val blockElapsedMs: Long = 0L,
+)
+

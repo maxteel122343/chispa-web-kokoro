@@ -566,6 +566,7 @@ internal fun decodeReaderPreferences(
         val hasBackgroundTheme = obj.containsKey("backgroundTheme")
         val hasShowOnlyTranslation = obj.containsKey("showOnlyTranslation")
         val hasContentDisplay = obj.containsKey("contentDisplay")
+        val hasLoopBlockAudio = obj.containsKey("loopBlockAudioEnabled")
         val resolvedShowOnlyTranslation = if (hasShowOnlyTranslation) decoded.showOnlyTranslation else false
         val resolvedContentDisplay = if (hasContentDisplay) {
             decoded.contentDisplay
@@ -574,10 +575,21 @@ internal fun decodeReaderPreferences(
         } else {
             ReaderContentDisplay.BOTH
         }
+        val resolvedLoopBlockAudio = if (hasLoopBlockAudio) {
+            decoded.loopBlockAudioEnabled
+        } else {
+            decoded.chromocodeEnabled
+        }
+        val resolvedFollowByWord = decoded.followByWordEnabled
+        val resolvedFollowBySentence = if (resolvedFollowByWord) false else decoded.followBySentenceEnabled
         decoded.copy(
             backgroundTheme = if (hasBackgroundTheme) decoded.backgroundTheme else ReaderBackgroundTheme.PAPER,
             showOnlyTranslation = resolvedShowOnlyTranslation,
             contentDisplay = resolvedContentDisplay,
+            loopBlockAudioEnabled = resolvedLoopBlockAudio,
+            readerSpeechSpeed = com.example.data.model.sanitizeReaderSpeechSpeed(decoded.readerSpeechSpeed),
+            followByWordEnabled = resolvedFollowByWord,
+            followBySentenceEnabled = resolvedFollowBySentence,
         )
     }.getOrDefault(ReaderPreferences())
 }

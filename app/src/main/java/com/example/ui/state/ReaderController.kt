@@ -16,9 +16,11 @@ import com.example.data.model.ReaderPageAlignment
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderSegment
 import com.example.data.model.ReaderSourceKind
+import com.example.data.model.ReaderTtsFollowState
 import com.example.data.model.ReaderTtsTarget
 import com.example.data.model.ReaderUiState
 import com.example.data.model.ReaderViewMode
+import com.example.data.model.ReaderWordTimerState
 import com.example.data.model.TtsVoiceMode
 import com.example.data.model.getTargetLanguage
 import com.example.data.reader.EyeGestureEvent
@@ -27,6 +29,10 @@ import com.example.data.reader.EyeTrackingUiStatus
 import com.example.data.reader.ReaderAudioPlayer
 import com.example.data.reader.ReaderChromocodeEngine
 import com.example.data.reader.ReaderDocumentProcessor
+import com.example.data.model.MIN_READER_SPEECH_SPEED
+import com.example.data.model.formatReaderSpeechSpeed
+import com.example.data.model.sanitizeReaderSpeechSpeed
+import com.example.data.reader.ReaderFollowEstimator
 import com.example.data.reader.ReaderHistoryCodec
 import com.example.data.reader.ReaderTranslationValidator
 import com.example.data.reader.ReaderTtsPayloadBuilder
@@ -67,11 +73,22 @@ class ReaderController(
     private val originalLanguageCode: () -> String = activeTargetLanguageCode,
     private val ttsVoiceSpeed: () -> Float = { com.example.data.model.DEFAULT_VOICE_SPEED },
 ) {
-    val preferences: StateFlow<ReaderPreferences> = preferencesStore.readerPreferencesFlow
-        .stateIn(scope, SharingStarted.Eagerly, ReaderPreferences())
+    private val _preferences = MutableStateFlow(ReaderPreferences())
+    val preferences: StateFlow<ReaderPreferences> = _preferences.asStateFlow()
 
     private val _state = MutableStateFlow(ReaderUiState())
     val state: StateFlow<ReaderUiState> = _state.asStateFlow()
+
+    // Dedicated high-frequency leaf flows so word/sentence highlights, timers, and audio position
+    // never trigger full-screen recompositions of menus, buttons, or inactive paragraphs.
+    private val _ttsFollowState = MutableStateFlow(ReaderTtsFollowState())
+    val ttsFollowState: StateFlow<ReaderTtsFollowState> = _ttsFollowState.asStateFlow()
+
+    private val _wordTimerState = MutableStateFlow(ReaderWordTimerState())
+    val wordTimerState: StateFlow<ReaderWordTimerState> = _wordTimerState.asStateFlow()
+
+    private val _audioPositionMs = MutableStateFlow(0L)
+    val audioPositionMs: StateFlow<Long> = _audioPositionMs.asStateFlow()
 
     private val audioPlayer = ReaderAudioPlayer()
     private var loadedSegments: List<ReaderSegment> = emptyList()
@@ -79,8 +96,14 @@ class ReaderController(
     private var audioPollJob: Job? = null
     private var wordTimerJob: Job? = null
     private var positionSaveJob: Job? = null
+    private var ttsFollowJob: Job? = null
+    private var ttsSpeedRestartJob: Job? = null
+    private var activeSpokenSegmentText: String? = null
+    private var activeSpokenSegmentStartedAtMs: Long = 0L
     private var lastTickAtMs: Long = 0L
     private var isReaderActive: Boolean = false
+    private var prefsPersistSeq: Long = 0L
+    private var lastHydratedPersistSeq: Long = 0L
 
     init {
         scope.launch {
@@ -105,6 +128,10 @@ class ReaderController(
         }
         scope.launch {
             preferencesStore.readerPreferencesFlow.collect { prefs ->
+                // Avoid overwriting newer optimistic in-memory edits with an older DataStore snapshot.
+                if (prefsPersistSeq == lastHydratedPersistSeq) {
+                    _preferences.value = prefs
+                }
                 _state.update { prev ->
                     if (!hasAppliedInitialDisplay) {
                         hasAppliedInitialDisplay = true
@@ -116,6 +143,19 @@ class ReaderController(
             }
         }
         refreshCloudAvailability()
+    }
+
+    private fun updatePrefsOptimistic(transform: (ReaderPreferences) -> ReaderPreferences) {
+        val next = transform(_preferences.value)
+        if (next == _preferences.value) return
+        _preferences.value = next
+        val seq = ++prefsPersistSeq
+        scope.launch(Dispatchers.IO) {
+            preferencesStore.updateReaderPreferences(transform)
+            if (seq > lastHydratedPersistSeq) {
+                lastHydratedPersistSeq = seq
+            }
+        }
     }
 
     private var hasAppliedInitialDisplay: Boolean = false
@@ -144,20 +184,20 @@ class ReaderController(
     }
 
     fun setViewMode(mode: ReaderViewMode) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(viewMode = mode) } }
+        updatePrefsOptimistic { it.copy(viewMode = mode) }
     }
 
     fun setPageAlignment(alignment: ReaderPageAlignment) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(pageAlignment = alignment) } }
+        updatePrefsOptimistic { it.copy(pageAlignment = alignment) }
     }
 
     fun setFontChoice(font: ReaderFontChoice) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(fontChoice = font) } }
+        updatePrefsOptimistic { it.copy(fontChoice = font) }
     }
 
     fun setFontSizeSp(sizeSp: Float) {
         val clamped = sizeSp.coerceIn(ReaderPreferences.MIN_FONT_SP, ReaderPreferences.MAX_FONT_SP)
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(fontSizeSp = clamped) } }
+        updatePrefsOptimistic { it.copy(fontSizeSp = clamped) }
     }
 
     fun setWordSpacingDp(spacingDp: Float) {
@@ -165,48 +205,107 @@ class ReaderController(
             ReaderPreferences.MIN_WORD_SPACING_DP,
             ReaderPreferences.MAX_WORD_SPACING_DP,
         )
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(wordSpacingDp = clamped) } }
+        updatePrefsOptimistic { it.copy(wordSpacingDp = clamped) }
     }
 
     fun resetWordSpacing() {
-        scope.launch {
-            preferencesStore.updateReaderPreferences {
-                it.copy(wordSpacingDp = ReaderPreferences.DEFAULT_WORD_SPACING_DP)
-            }
+        updatePrefsOptimistic {
+            it.copy(wordSpacingDp = ReaderPreferences.DEFAULT_WORD_SPACING_DP)
         }
     }
 
     fun setChromocodeEnabled(enabled: Boolean) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(chromocodeEnabled = enabled) } }
+        val snap = _state.value
+        val wasLooping = preferences.value.loopBlockAudioEnabled
+        updatePrefsOptimistic {
+            if (enabled) {
+                // When Cromocode is enabled, block audio loop defaults ON (user can still turn it OFF manually).
+                it.copy(chromocodeEnabled = true, loopBlockAudioEnabled = true)
+            } else {
+                it.copy(chromocodeEnabled = false)
+            }
+        }
+        if (enabled && !wasLooping && snap.ttsPlaying && snap.sourceKind == ReaderSourceKind.PDF) {
+            startPdfTtsInternal(target = snap.ttsTarget, loopCurrentBlock = true)
+        }
     }
 
     fun setShowOriginalWhenChromocodeEnabled(enabled: Boolean) {
-        scope.launch {
-            preferencesStore.updateReaderPreferences {
-                it.copy(showOriginalWhenChromocodeEnabled = enabled)
-            }
+        updatePrefsOptimistic {
+            it.copy(showOriginalWhenChromocodeEnabled = enabled)
         }
     }
 
     fun setChromocodeMode(mode: ReaderChromocodeMode) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(chromocodeMode = mode) } }
+        updatePrefsOptimistic { it.copy(chromocodeMode = mode) }
     }
 
     fun setChromocodeColorStyle(style: ReaderChromocodeColorStyle) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(chromocodeColorStyle = style) } }
+        updatePrefsOptimistic { it.copy(chromocodeColorStyle = style) }
+    }
+
+    fun setChromocodeShowOrderNumbers(enabled: Boolean) {
+        updatePrefsOptimistic { it.copy(chromocodeShowOrderNumbers = enabled) }
+    }
+
+    fun setChromocodeUseDefaultBgForUncolored(enabled: Boolean) {
+        updatePrefsOptimistic { it.copy(chromocodeUseDefaultBgForUncolored = enabled) }
+    }
+
+    fun setChromocodeDefaultBgHex(hex: String) {
+        val sanitized = com.example.data.model.sanitizeChromocodeBgHex(hex)
+        updatePrefsOptimistic { it.copy(chromocodeDefaultBgHex = sanitized) }
+    }
+
+    fun setChromocodeLegendPinned(pinned: Boolean) {
+        updatePrefsOptimistic { it.copy(chromocodeLegendPinned = pinned) }
+    }
+
+    fun setChromocodeLegendDocked(docked: Boolean) {
+        updatePrefsOptimistic { it.copy(chromocodeLegendDocked = docked) }
+    }
+
+    fun setChromocodeLegendMinimized(minimized: Boolean) {
+        updatePrefsOptimistic { it.copy(chromocodeLegendMinimized = minimized) }
+    }
+
+    fun setChromocodeLegendGeometry(
+        widthDp: Float,
+        offsetXFraction: Float,
+        offsetYFraction: Float,
+    ) {
+        val clampedWidth = widthDp.coerceIn(
+            ReaderPreferences.MIN_LEGEND_WIDTH_DP,
+            ReaderPreferences.MAX_LEGEND_WIDTH_DP,
+        )
+        val clampedX = offsetXFraction.coerceIn(0f, 1f)
+        val clampedY = offsetYFraction.coerceIn(0f, 1f)
+        updatePrefsOptimistic {
+            it.copy(
+                chromocodeLegendWidthDp = clampedWidth,
+                chromocodeLegendOffsetXFraction = clampedX,
+                chromocodeLegendOffsetYFraction = clampedY,
+            )
+        }
+    }
+
+    fun setShowWordTranslationOnClick(enabled: Boolean) {
+        updatePrefsOptimistic { it.copy(showWordTranslationOnClick = enabled) }
+    }
+
+    fun setShowSentenceTranslationOnClick(enabled: Boolean) {
+        updatePrefsOptimistic { it.copy(showSentenceTranslationOnClick = enabled) }
     }
 
     fun setShowOnlyTranslation(enabled: Boolean) {
         hasAppliedInitialDisplay = true
         val nextDisplay = if (enabled) ReaderContentDisplay.TRANSLATED else ReaderContentDisplay.BOTH
         _state.update { it.copy(contentDisplay = nextDisplay) }
-        scope.launch {
-            preferencesStore.updateReaderPreferences {
-                it.copy(
-                    showOnlyTranslation = enabled,
-                    contentDisplay = nextDisplay,
-                )
-            }
+        updatePrefsOptimistic {
+            it.copy(
+                showOnlyTranslation = enabled,
+                contentDisplay = nextDisplay,
+            )
         }
     }
 
@@ -239,18 +338,16 @@ class ReaderController(
     }
 
     fun setAutoTranslateFirstPartEnabled(enabled: Boolean) {
-        scope.launch {
-            preferencesStore.updateReaderPreferences { it.copy(autoTranslateFirstPartEnabled = enabled) }
-        }
+        updatePrefsOptimistic { it.copy(autoTranslateFirstPartEnabled = enabled) }
     }
 
     fun setBackgroundTheme(theme: ReaderBackgroundTheme) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(backgroundTheme = theme) } }
+        updatePrefsOptimistic { it.copy(backgroundTheme = theme) }
     }
 
     /** Toggles auto-scroll/auto-page-turn without starting audio playback. */
     fun setAutoFollowPlayback(enabled: Boolean) {
-        scope.launch { preferencesStore.updateReaderPreferences { it.copy(autoFollowPlayback = enabled) } }
+        updatePrefsOptimistic { it.copy(autoFollowPlayback = enabled) }
         if (enabled) {
             _state.update { prev ->
                 val spokenIdx = prev.ttsActiveSegmentIndex
@@ -264,24 +361,180 @@ class ReaderController(
     }
 
     fun setSmoothFollowReadingEnabled(enabled: Boolean) {
-        scope.launch {
-            preferencesStore.updateReaderPreferences { it.copy(smoothFollowReadingEnabled = enabled) }
-        }
+        updatePrefsOptimistic { it.copy(smoothFollowReadingEnabled = enabled) }
     }
 
     fun setLoopBlockAudioEnabled(enabled: Boolean) {
         val snap = _state.value
-        scope.launch {
-            preferencesStore.updateReaderPreferences { it.copy(loopBlockAudioEnabled = enabled) }
-        }
+        updatePrefsOptimistic { it.copy(loopBlockAudioEnabled = enabled) }
         if (snap.ttsPlaying && snap.sourceKind == ReaderSourceKind.PDF) {
             startPdfTtsInternal(target = snap.ttsTarget, loopCurrentBlock = enabled)
+        }
+    }
+
+    /**
+     * Adjusts Reader block audio speed smoothly across 0.20x..2.00x (0.05x steps).
+     * For Kokoro playback, applies the speed instantaneously on the active MediaPlayer without
+     * re-requesting audio over HTTP (restarting the block from 0ms in loop mode, or continuing from
+     * the current position in continuous mode). Offline system TTS restarts locally with a short debounce.
+     */
+    fun setReaderSpeechSpeed(speed: Float, restartImmediately: Boolean = false) {
+        val sanitized = sanitizeReaderSpeechSpeed(speed)
+        updatePrefsOptimistic { it.copy(readerSpeechSpeed = sanitized) }
+        val snap = _state.value
+        if ((snap.ttsPlaying || snap.ttsLoading) && snap.sourceKind == ReaderSourceKind.PDF) {
+            ttsSpeedRestartJob?.cancel()
+            val newSpeedTag = formatReaderSpeechSpeed(sanitized)
+            val updatedNotice = snap.ttsStatusNotice?.let { notice ->
+                notice.replace(Regex("\\d+\\.\\d{2}x"), newSpeedTag)
+            }
+            if (updatedNotice != null && updatedNotice != snap.ttsStatusNotice) {
+                _state.update { it.copy(ttsStatusNotice = updatedNotice) }
+            }
+            val restartBlock = preferences.value.loopBlockAudioEnabled
+            val handledLive = ttsClient.updateLiveSpeechSpeed(
+                newSpeed = sanitized,
+                restartCurrentSegment = restartBlock,
+                onSpeedApplied = { effectiveDurationMs, effectiveElapsedMs ->
+                    val spokenText = activeSpokenSegmentText
+                    if (!spokenText.isNullOrBlank()) {
+                        activeSpokenSegmentStartedAtMs = System.currentTimeMillis() - effectiveElapsedMs
+                        startVisualFollowJob(
+                            text = spokenText,
+                            speechSpeed = sanitized,
+                            exactDurationMs = effectiveDurationMs.takeIf { it > 0L },
+                            elapsedAlreadyMs = effectiveElapsedMs,
+                        )
+                    }
+                },
+            )
+            if (!handledLive) {
+                ttsSpeedRestartJob = scope.launch {
+                    if (!restartImmediately) {
+                        delay(120L)
+                    }
+                    val latest = _state.value
+                    if ((latest.ttsPlaying || latest.ttsLoading) && latest.sourceKind == ReaderSourceKind.PDF) {
+                        startPdfTtsInternal(
+                            target = latest.ttsTarget,
+                            loopCurrentBlock = preferences.value.loopBlockAudioEnabled,
+                            overrideSpeechSpeed = sanitized,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Toggles word-by-word visual reading follow (mutually exclusive with sentence follow).
+     * When turned ON with a PDF loaded, automatically starts audio playback if idle.
+     */
+    fun setFollowByWordEnabled(enabled: Boolean) {
+        updatePrefsOptimistic {
+            it.copy(
+                followByWordEnabled = enabled,
+                followBySentenceEnabled = if (enabled) false else it.followBySentenceEnabled,
+            )
+        }
+        if (enabled) {
+            val snap = _state.value
+            if (snap.sourceKind == ReaderSourceKind.PDF && loadedSegments.isNotEmpty()) {
+                if (snap.ttsPlaying) {
+                    val text = activeSpokenSegmentText ?: resolveActiveSegmentTextForTarget(snap.ttsTarget)
+                    if (!text.isNullOrBlank()) {
+                        startVisualFollowJob(
+                            text = text,
+                            speechSpeed = preferences.value.clampedReaderSpeechSpeed(),
+                            forceWord = true,
+                            forceSentence = false,
+                        )
+                    }
+                } else {
+                    startPdfTtsInternal(
+                        target = resolveDefaultFollowTarget(),
+                        loopCurrentBlock = preferences.value.loopBlockAudioEnabled,
+                        overrideFollowByWord = true,
+                        overrideFollowBySentence = false,
+                    )
+                }
+            }
+        } else {
+            stopVisualFollowJob()
+            _ttsFollowState.value = ReaderTtsFollowState()
+            _state.update { it.copy(ttsActiveWordIndex = null, ttsActiveSentenceWordRange = null) }
+        }
+    }
+
+    /**
+     * Toggles sentence-by-sentence visual reading follow (mutually exclusive with word follow).
+     * When turned ON with a PDF loaded, automatically starts audio playback if idle.
+     */
+    fun setFollowBySentenceEnabled(enabled: Boolean) {
+        updatePrefsOptimistic {
+            it.copy(
+                followBySentenceEnabled = enabled,
+                followByWordEnabled = if (enabled) false else it.followByWordEnabled,
+            )
+        }
+        if (enabled) {
+            val snap = _state.value
+            if (snap.sourceKind == ReaderSourceKind.PDF && loadedSegments.isNotEmpty()) {
+                if (snap.ttsPlaying) {
+                    val text = activeSpokenSegmentText ?: resolveActiveSegmentTextForTarget(snap.ttsTarget)
+                    if (!text.isNullOrBlank()) {
+                        startVisualFollowJob(
+                            text = text,
+                            speechSpeed = preferences.value.clampedReaderSpeechSpeed(),
+                            forceWord = false,
+                            forceSentence = true,
+                        )
+                    }
+                } else {
+                    startPdfTtsInternal(
+                        target = resolveDefaultFollowTarget(),
+                        loopCurrentBlock = preferences.value.loopBlockAudioEnabled,
+                        overrideFollowByWord = false,
+                        overrideFollowBySentence = true,
+                    )
+                }
+            }
+        } else {
+            stopVisualFollowJob()
+            _ttsFollowState.value = ReaderTtsFollowState()
+            _state.update { it.copy(ttsActiveWordIndex = null, ttsActiveSentenceWordRange = null) }
+        }
+    }
+
+    private fun resolveDefaultFollowTarget(): ReaderTtsTarget {
+        val snap = _state.value
+        val prefs = preferences.value
+        val visibility = com.example.data.model.resolveReaderBlockVisibility(
+            display = snap.contentDisplay,
+            chromocodeEnabled = prefs.chromocodeEnabled,
+            showOriginalWhenChromocodeEnabled = prefs.showOriginalWhenChromocodeEnabled,
+        )
+        return when {
+            visibility.showOriginal && !visibility.showTranslated -> ReaderTtsTarget.ORIGINAL
+            visibility.showTranslated && snap.translationForSegment(snap.activeLineIndex) != null ->
+                ReaderTtsTarget.TRANSLATED
+            else -> ReaderTtsTarget.ORIGINAL
+        }
+    }
+
+    private fun resolveActiveSegmentTextForTarget(target: ReaderTtsTarget): String? {
+        val snap = _state.value
+        val segIdx = snap.ttsActiveSegmentIndex ?: snap.activeLineIndex
+        return when (target) {
+            ReaderTtsTarget.ORIGINAL -> snap.allSegments.firstOrNull { it.globalIndex == segIdx }?.text
+            ReaderTtsTarget.TRANSLATED -> snap.translationForSegment(segIdx)
         }
     }
 
     fun setAutoAdvanceEnabled(enabled: Boolean) {
         scope.launch { preferencesStore.updateReaderPreferences { it.copy(autoAdvanceEnabled = enabled) } }
         if (enabled && _state.value.sourceKind == ReaderSourceKind.PDF) {
+            _wordTimerState.value = _wordTimerState.value.copy(wordElapsedMs = 0L)
             _state.update { it.copy(wordElapsedMs = 0L, isWordStudyPaused = false) }
             ensureWordTimerRunning()
         }
@@ -530,9 +783,10 @@ class ReaderController(
         val clamped = index.coerceIn(0, maxIdx)
         val prevSnap = _state.value
         val changed = clamped != prevSnap.activeLineIndex
-        if (changed && !prevSnap.blockCompleted && prevSnap.blockElapsedMs >= 1000L) {
+        val prevBlockElapsed = _wordTimerState.value.blockElapsedMs.coerceAtLeast(prevSnap.blockElapsedMs)
+        if (changed && !prevSnap.blockCompleted && prevBlockElapsed >= 1000L) {
             val prevKey = currentBlockKey(prevSnap)
-            val elapsed = prevSnap.blockElapsedMs
+            val elapsed = prevBlockElapsed
             if (prevKey.isNotBlank()) {
                 scope.launch {
                     preferencesStore.updateReaderBlockStats(prevKey) { existing ->
@@ -540,6 +794,9 @@ class ReaderController(
                     }
                 }
             }
+        }
+        if (changed) {
+            _wordTimerState.value = ReaderWordTimerState()
         }
         _state.update { prev ->
             if (changed) {
@@ -613,9 +870,10 @@ class ReaderController(
         lastTickAtMs = System.currentTimeMillis()
         wordTimerJob = scope.launch {
             while (true) {
-                delay(100L)
+                val tickDelayMs = if (preferences.value.autoAdvanceEnabled) 120L else 500L
+                delay(tickDelayMs)
                 val now = System.currentTimeMillis()
-                val delta = (now - lastTickAtMs).coerceIn(0L, 500L)
+                val delta = (now - lastTickAtMs).coerceIn(0L, 1_000L)
                 lastTickAtMs = now
                 val current = _state.value
                 if (!isReaderActive ||
@@ -629,8 +887,9 @@ class ReaderController(
                 val words = currentBlockWords(current)
                 if (words.isEmpty()) break
 
-                val nextWordElapsed = current.wordElapsedMs + delta
-                val nextBlockElapsed = current.blockElapsedMs + delta
+                val timerNow = _wordTimerState.value
+                val nextWordElapsed = timerNow.wordElapsedMs + delta
+                val nextBlockElapsed = timerNow.blockElapsedMs + delta
                 val prefs = preferences.value
                 val limitMs = (prefs.clampedWordTimeLimitSec() * 1000f).toLong()
 
@@ -643,12 +902,10 @@ class ReaderController(
                         timedOut = true,
                     )
                 } else {
-                    _state.update {
-                        it.copy(
-                            wordElapsedMs = nextWordElapsed,
-                            blockElapsedMs = nextBlockElapsed,
-                        )
-                    }
+                    _wordTimerState.value = ReaderWordTimerState(
+                        wordElapsedMs = nextWordElapsed,
+                        blockElapsedMs = nextBlockElapsed,
+                    )
                 }
             }
         }
@@ -674,10 +931,11 @@ class ReaderController(
         val snap = _state.value
         val words = currentBlockWords(snap)
         if (words.isEmpty() || snap.blockCompleted) return
+        val timerNow = _wordTimerState.value
         applyAdvanceWord(
             words = words,
-            recordedWordMs = snap.wordElapsedMs,
-            blockElapsedAtEvent = snap.blockElapsedMs,
+            recordedWordMs = timerNow.wordElapsedMs,
+            blockElapsedAtEvent = timerNow.blockElapsedMs,
             intentional = intentional,
             timedOut = false,
         )
@@ -686,6 +944,7 @@ class ReaderController(
     fun previousWord() {
         val snap = _state.value
         if (snap.activeWordIndex <= 0) return
+        _wordTimerState.value = _wordTimerState.value.copy(wordElapsedMs = 0L)
         _state.update { prev ->
             prev.copy(
                 activeWordIndex = (prev.activeWordIndex - 1).coerceAtLeast(0),
@@ -706,6 +965,7 @@ class ReaderController(
             advanceWord(intentional = true)
             return
         }
+        _wordTimerState.value = _wordTimerState.value.copy(wordElapsedMs = 0L)
         _state.update { prev ->
             prev.copy(
                 activeWordIndex = clamped,
@@ -739,6 +999,10 @@ class ReaderController(
         val nextEventId = if (scoreDelta != 0) snap.lastScoreEventId + 1 else snap.lastScoreEventId
         val nextDelta = if (scoreDelta != 0) scoreDelta else snap.lastScoreDelta
 
+        _wordTimerState.value = ReaderWordTimerState(
+            wordElapsedMs = 0L,
+            blockElapsedMs = blockElapsedAtEvent,
+        )
         if (isLastWord) {
             stopWordTimer()
             val key = currentBlockKey(snap)
@@ -791,6 +1055,7 @@ class ReaderController(
                 }
             }
         }
+        _wordTimerState.value = ReaderWordTimerState()
         _state.update { prev ->
             prev.copy(
                 activeWordIndex = 0,
@@ -855,10 +1120,12 @@ class ReaderController(
                     loadedSegments = pdf.segments
                     val currentPrefs = preferences.value
                     val charsLimit = currentPrefs.clampedCharsPerPartLimit()
-                    val parts = ReaderDocumentProcessor.splitIntoPartsByCharLimit(
-                        segments = pdf.segments,
-                        maxCharsPerPart = charsLimit,
-                    )
+                    val parts = withContext(Dispatchers.Default) {
+                        ReaderDocumentProcessor.splitIntoPartsByCharLimit(
+                            segments = pdf.segments,
+                            maxCharsPerPart = charsLimit,
+                        )
+                    }
                     val docKey = ReaderHistoryCodec.newDocumentKey()
                     val preserved = _state.value
                     _state.value = ReaderUiState(
@@ -884,12 +1151,16 @@ class ReaderController(
                         backupStatusMessage = preserved.backupStatusMessage,
                         backupStatusIsError = preserved.backupStatusIsError,
                     )
-                    persistCurrentDocument(markUnsynced = true, overrideCharsPerPart = charsLimit)
-                    // Auto-translate Part 1 when enabled (ON by default).
-                    if (currentPrefs.autoTranslateFirstPartEnabled && parts.isNotEmpty()) {
-                        translateNextPartInternal(targetSnapshot)
+                    scope.launch(Dispatchers.IO) {
+                        persistCurrentDocument(markUnsynced = true, overrideCharsPerPart = charsLimit)
                     }
                     ensureWordTimerRunning()
+                    // Give the reader a brief breath to render page 1 smoothly before starting background translation.
+                    if (currentPrefs.autoTranslateFirstPartEnabled && parts.isNotEmpty()) {
+                        delay(250L)
+                        ensureActive()
+                        translateNextPartInternal(targetSnapshot)
+                    }
                 }.onFailure { err ->
                     _state.value = basePreservedState(
                         isBusy = false,
@@ -965,8 +1236,10 @@ class ReaderController(
                         },
                         onCompletion = {
                             stopAudioPolling()
+                            val dur = _state.value.audioDurationMs
+                            _audioPositionMs.value = dur
                             _state.update {
-                                it.copy(audioPlaying = false, audioPositionMs = it.audioDurationMs)
+                                it.copy(audioPlaying = false, audioPositionMs = dur)
                             }
                         },
                         onError = { message ->
@@ -1061,30 +1334,33 @@ class ReaderController(
     fun alignMissingChromocodeParts() {
         val snap = _state.value
         if (snap.isBusy || snap.sourceKind != ReaderSourceKind.PDF) return
-        val pendingTargets = mutableListOf<Triple<Int, Int, Pair<String, String>>>()
-        snap.parts.forEachIndexed { partIdx, part ->
-            if (!part.isTranslated) return@forEachIndexed
-            val translations = part.translatedSegments ?: return@forEachIndexed
-            val alignments = part.translatedWordAlignments
-            part.segments.forEachIndexed { segIdx, seg ->
-                val tr = translations.getOrNull(segIdx)?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
-                val existing = alignments?.getOrNull(segIdx)
-                val valid = ReaderChromocodeEngine.isValidAlignment(
-                    existing,
-                    ReaderWordEngine.splitIntoWords(seg.text).size,
-                    ReaderWordEngine.splitIntoWords(tr).size,
-                )
-                if (!valid) {
-                    pendingTargets += Triple(partIdx, segIdx, seg.text to tr)
-                }
-            }
-        }
-        if (pendingTargets.isEmpty()) return
-
         val targetCode = snap.targetLanguageCodeUsed.ifBlank { effectiveTargetLanguageCode() }
         val targetLang = getTargetLanguage(targetCode)
+        val partsSnapshot = snap.parts
         taskJob?.cancel()
         taskJob = scope.launch {
+            val pendingTargets = withContext(Dispatchers.Default) {
+                buildList {
+                    partsSnapshot.forEachIndexed { partIdx, part ->
+                        if (!part.isTranslated) return@forEachIndexed
+                        val translations = part.translatedSegments ?: return@forEachIndexed
+                        val alignments = part.translatedWordAlignments
+                        part.segments.forEachIndexed { segIdx, seg ->
+                            val tr = translations.getOrNull(segIdx)?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+                            val existing = alignments?.getOrNull(segIdx)
+                            val valid = ReaderChromocodeEngine.isValidAlignment(
+                                existing,
+                                ReaderWordEngine.splitIntoWords(seg.text).size,
+                                ReaderWordEngine.splitIntoWords(tr).size,
+                            )
+                            if (!valid) {
+                                add(Triple(partIdx, segIdx, seg.text to tr))
+                            }
+                        }
+                    }
+                }
+            }
+            if (pendingTargets.isEmpty()) return@launch
             _state.update {
                 it.copy(
                     isBusy = true,
@@ -1189,31 +1465,39 @@ class ReaderController(
         }
 
         try {
+            var lastProgressEmitMs = 0L
             val result = apiClient.translateSegments(
                 segments = part.segments.map { it.text },
                 targetLanguageCode = targetLang.code,
                 targetLanguageName = targetLang.nameEn,
                 onProgress = { completed, total ->
-                    val fraction = if (total > 0) completed.toFloat() / total.toFloat() else null
-                    val detail = if (total > 0) " · $completed/$total trechos" else ""
-                    _state.update {
-                        it.copy(
-                            progressLabel = "Traduzindo parte ${nextIdx + 1} de ${snap.parts.size}$detail…",
-                            progressFraction = fraction,
-                        )
+                    val nowMs = System.currentTimeMillis()
+                    if (completed == 0 || completed == total || nowMs - lastProgressEmitMs >= 200L) {
+                        lastProgressEmitMs = nowMs
+                        val fraction = if (total > 0) completed.toFloat() / total.toFloat() else null
+                        val detail = if (total > 0) " · $completed/$total trechos" else ""
+                        _state.update {
+                            it.copy(
+                                progressLabel = "Traduzindo parte ${nextIdx + 1} de ${snap.parts.size}$detail…",
+                                progressFraction = fraction,
+                            )
+                        }
                     }
                 },
             )
             result.onSuccess { translated ->
-                val translatedTexts = translated.map { it.text }
-                val wordAlignments = translated.map { it.wordAlignment }
-                val applied = ReaderTranslationValidator.applyValidatedPartTranslation(
-                    parts = _state.value.parts,
-                    partIndex = nextIdx,
-                    translatedSegments = translatedTexts,
-                    targetLanguageCode = targetLang.code,
-                    wordAlignments = wordAlignments,
-                )
+                val currentParts = _state.value.parts
+                val applied = withContext(Dispatchers.Default) {
+                    val translatedTexts = translated.map { it.text }
+                    val wordAlignments = translated.map { it.wordAlignment }
+                    ReaderTranslationValidator.applyValidatedPartTranslation(
+                        parts = currentParts,
+                        partIndex = nextIdx,
+                        translatedSegments = translatedTexts,
+                        targetLanguageCode = targetLang.code,
+                        wordAlignments = wordAlignments,
+                    )
+                }
                 if (applied == null) {
                     _state.update {
                         it.copy(
@@ -1237,7 +1521,9 @@ class ReaderController(
                         errorMessage = null,
                     )
                 }
-                persistCurrentDocument(markUnsynced = true)
+                scope.launch(Dispatchers.IO) {
+                    persistCurrentDocument(markUnsynced = true)
+                }
                 if (snap.parts.size > 1) {
                     val done = nextIdx + 1
                     onBanner("Parte $done de ${snap.parts.size} traduzida para ${targetLang.name}.")
@@ -1286,8 +1572,9 @@ class ReaderController(
             pauseAudioPlayback()
         } else {
             stopPdfTts()
-            if (snap.audioDurationMs > 0L && snap.audioPositionMs >= snap.audioDurationMs - 250L) {
+            if (snap.audioDurationMs > 0L && _audioPositionMs.value >= snap.audioDurationMs - 250L) {
                 audioPlayer.seekTo(0L)
+                _audioPositionMs.value = 0L
             }
             if (audioPlayer.play()) {
                 _state.update { it.copy(audioPlaying = true, errorMessage = null) }
@@ -1299,13 +1586,15 @@ class ReaderController(
     fun pauseAudioPlayback() {
         stopAudioPolling()
         audioPlayer.pause()
-        _state.update { it.copy(audioPlaying = false, audioPositionMs = audioPlayer.currentPositionMs()) }
+        val pos = audioPlayer.currentPositionMs()
+        _audioPositionMs.value = pos
+        _state.update { it.copy(audioPlaying = false, audioPositionMs = pos) }
     }
 
     fun seekAudioTo(positionMs: Long) {
         val clamped = positionMs.coerceIn(0L, _state.value.audioDurationMs.coerceAtLeast(0L))
         audioPlayer.seekTo(clamped)
-        _state.update { it.copy(audioPositionMs = clamped) }
+        _audioPositionMs.value = clamped
     }
 
     private fun startAudioPolling() {
@@ -1314,8 +1603,11 @@ class ReaderController(
             while (true) {
                 val pos = audioPlayer.currentPositionMs()
                 val playing = audioPlayer.isPlaying()
-                _state.update { it.copy(audioPositionMs = pos, audioPlaying = playing) }
-                if (!playing) break
+                _audioPositionMs.value = pos
+                if (!playing) {
+                    _state.update { it.copy(audioPositionMs = pos, audioPlaying = false) }
+                    break
+                }
                 delay(200L)
             }
         }
@@ -1331,7 +1623,7 @@ class ReaderController(
     fun playPdfTts(target: ReaderTtsTarget) {
         val snap = _state.value
         if (snap.sourceKind != ReaderSourceKind.PDF || loadedSegments.isEmpty()) return
-        if (snap.ttsPlaying && snap.ttsTarget == target) {
+        if ((snap.ttsPlaying || snap.ttsLoading) && snap.ttsTarget == target) {
             stopPdfTts()
             return
         }
@@ -1344,11 +1636,21 @@ class ReaderController(
     private fun startPdfTtsInternal(
         target: ReaderTtsTarget,
         loopCurrentBlock: Boolean,
+        overrideSpeechSpeed: Float? = null,
+        overrideFollowByWord: Boolean? = null,
+        overrideFollowBySentence: Boolean? = null,
     ) {
         val snap = _state.value
         if (snap.sourceKind != ReaderSourceKind.PDF || loadedSegments.isEmpty()) return
-        pauseAudioPlayback()
+        ttsSpeedRestartJob?.cancel()
+        stopVisualFollowJob()
+        if (snap.audioPlaying) {
+            pauseAudioPlayback()
+        }
 
+        val activeSpeechSpeed = sanitizeReaderSpeechSpeed(
+            overrideSpeechSpeed ?: preferences.value.clampedReaderSpeechSpeed(),
+        )
         val startFrom = snap.activeLineIndex.coerceIn(0, loadedSegments.lastIndex)
         val fallbackTargetLang = snap.targetLanguageCodeUsed.ifBlank { activeTargetLanguageCode() }
         val origLang = originalLanguageCode().ifBlank { fallbackTargetLang }
@@ -1407,19 +1709,28 @@ class ReaderController(
                 val missingLang = getTargetLanguage(segmentLanguageCodes[missingIndex])
                 val targetLabel = if (target == ReaderTtsTarget.ORIGINAL) "texto original" else "tradução"
                 val msg = "O Kokoro não possui voz compatível para o $targetLabel (${missingLang.name}). Para evitar leitura com sotaque errado, configure uma voz ou selecione Voz do sistema em Configurações."
-                _state.update { it.copy(ttsPlaying = false, ttsActiveSegmentIndex = null, errorMessage = msg) }
+                _state.update {
+                    it.copy(
+                        ttsPlaying = false,
+                        ttsActiveSegmentIndex = null,
+                        ttsActiveWordIndex = null,
+                        ttsActiveSentenceWordRange = null,
+                        errorMessage = msg,
+                    )
+                }
                 onBanner(msg)
                 return
             }
         }
 
+        val speedTag = com.example.data.model.formatReaderSpeechSpeed(activeSpeechSpeed)
         val firstVoice = segmentVoices.firstOrNull()
         val voiceNoticeSuffix = if (voiceMode == TtsVoiceMode.KOKORO_FASTAPI && !firstVoice.isNullOrBlank()) {
             val langTag = if (target == ReaderTtsTarget.ORIGINAL) "Original" else "Tradução"
-            " · $langTag · voz $firstVoice (${KokoroHelpers.kokoroLanguageName(firstVoice)})"
+            " · $langTag · $speedTag · voz $firstVoice (${KokoroHelpers.kokoroLanguageName(firstVoice)})"
         } else {
             val langTag = if (target == ReaderTtsTarget.ORIGINAL) "Original" else "Tradução"
-            " · $langTag · voz do sistema (${getTargetLanguage(defaultLangCode).name})"
+            " · $langTag · $speedTag · voz do sistema (${getTargetLanguage(defaultLangCode).name})"
         }
         val initialNotice = if (loopCurrentBlock) {
             "Loop · Bloco ${startFrom + 1}$voiceNoticeSuffix"
@@ -1427,11 +1738,15 @@ class ReaderController(
             "Bloco 1 de ${playableEntries.size}$voiceNoticeSuffix"
         }
 
+        _ttsFollowState.value = ReaderTtsFollowState()
         _state.update {
             it.copy(
                 ttsPlaying = true,
+                ttsLoading = false,
                 ttsTarget = target,
                 ttsActiveSegmentIndex = playableEntries.first().globalIndex,
+                ttsActiveWordIndex = null,
+                ttsActiveSentenceWordRange = null,
                 ttsStatusNotice = initialNotice,
                 errorMessage = null,
             )
@@ -1445,21 +1760,27 @@ class ReaderController(
             kokoroVoiceId = firstVoice,
             segmentKokoroVoices = segmentVoices,
             segmentLanguageCodes = segmentLanguageCodes,
-            speechSpeed = ttsVoiceSpeed(),
+            speechSpeed = activeSpeechSpeed,
+            minSpeechSpeed = MIN_READER_SPEECH_SPEED,
             loopSingleSegment = loopCurrentBlock,
+            onLoadingChanged = { loading ->
+                _state.update { it.copy(ttsLoading = loading) }
+            },
             onStarted = {
-                _state.update { it.copy(ttsPlaying = true) }
+                _state.update { it.copy(ttsPlaying = true, ttsLoading = false) }
             },
             onSegmentStarted = { localIdx ->
                 val entry = playableEntries.getOrNull(localIdx) ?: return@speakSegments
                 val globalIdx = entry.globalIndex
                 val segVoice = segmentVoices.getOrNull(localIdx)
+                val liveSpeechSpeed = preferences.value.clampedReaderSpeechSpeed()
+                val liveSpeedTag = formatReaderSpeechSpeed(liveSpeechSpeed)
                 val segNoticeSuffix = if (voiceMode == TtsVoiceMode.KOKORO_FASTAPI && !segVoice.isNullOrBlank()) {
                     val langTag = if (target == ReaderTtsTarget.ORIGINAL) "Original" else "Tradução"
-                    " · $langTag · voz $segVoice (${KokoroHelpers.kokoroLanguageName(segVoice)})"
+                    " · $langTag · $liveSpeedTag · voz $segVoice (${KokoroHelpers.kokoroLanguageName(segVoice)})"
                 } else {
                     val langTag = if (target == ReaderTtsTarget.ORIGINAL) "Original" else "Tradução"
-                    " · $langTag · voz do sistema (${getTargetLanguage(entry.languageCode).name})"
+                    " · $langTag · $liveSpeedTag · voz do sistema (${getTargetLanguage(entry.languageCode).name})"
                 }
                 val notice = if (loopCurrentBlock) {
                     "Loop · Bloco ${startFrom + 1}$segNoticeSuffix"
@@ -1467,8 +1788,11 @@ class ReaderController(
                     "Bloco ${localIdx + 1} de ${playableEntries.size}$segNoticeSuffix"
                 }
                 val autoFollow = preferences.value.autoFollowPlayback && !loopCurrentBlock
+                activeSpokenSegmentText = entry.text
+                activeSpokenSegmentStartedAtMs = System.currentTimeMillis()
                 _state.update { prev ->
                     prev.copy(
+                        ttsLoading = false,
                         // Always keep the spoken paragraph highlighted so the user never loses their place.
                         ttsActiveSegmentIndex = globalIdx,
                         ttsStatusNotice = notice,
@@ -1476,17 +1800,52 @@ class ReaderController(
                         activeLineIndex = if (autoFollow) globalIdx else prev.activeLineIndex,
                     )
                 }
+                startVisualFollowJob(
+                    text = entry.text,
+                    speechSpeed = liveSpeechSpeed,
+                    forceWord = overrideFollowByWord,
+                    forceSentence = overrideFollowBySentence,
+                )
             },
-            onFinished = {
-                _state.update {
-                    it.copy(ttsPlaying = false, ttsActiveSegmentIndex = null)
+            onSegmentDurationMs = { localIdx, durationMs ->
+                val entry = playableEntries.getOrNull(localIdx) ?: return@speakSegments
+                if (durationMs > 0L && activeSpokenSegmentText == entry.text) {
+                    val liveSpeechSpeed = preferences.value.clampedReaderSpeechSpeed()
+                    startVisualFollowJob(
+                        text = entry.text,
+                        speechSpeed = liveSpeechSpeed,
+                        exactDurationMs = durationMs,
+                        elapsedAlreadyMs = (System.currentTimeMillis() - activeSpokenSegmentStartedAtMs).coerceAtLeast(0L),
+                        forceWord = overrideFollowByWord,
+                        forceSentence = overrideFollowBySentence,
+                    )
                 }
             },
-            onError = { msg ->
+            onFinished = {
+                stopVisualFollowJob()
+                activeSpokenSegmentText = null
+                _ttsFollowState.value = ReaderTtsFollowState()
                 _state.update {
                     it.copy(
                         ttsPlaying = false,
+                        ttsLoading = false,
                         ttsActiveSegmentIndex = null,
+                        ttsActiveWordIndex = null,
+                        ttsActiveSentenceWordRange = null,
+                    )
+                }
+            },
+            onError = { msg ->
+                stopVisualFollowJob()
+                activeSpokenSegmentText = null
+                _ttsFollowState.value = ReaderTtsFollowState()
+                _state.update {
+                    it.copy(
+                        ttsPlaying = false,
+                        ttsLoading = false,
+                        ttsActiveSegmentIndex = null,
+                        ttsActiveWordIndex = null,
+                        ttsActiveSentenceWordRange = null,
                         errorMessage = msg,
                     )
                 }
@@ -1495,10 +1854,105 @@ class ReaderController(
         )
     }
 
+    private fun startVisualFollowJob(
+        text: String,
+        speechSpeed: Float,
+        exactDurationMs: Long? = null,
+        elapsedAlreadyMs: Long = 0L,
+        forceWord: Boolean? = null,
+        forceSentence: Boolean? = null,
+    ) {
+        ttsFollowJob?.cancel()
+        val prefs = preferences.value
+        val byWord = forceWord ?: prefs.followByWordEnabled
+        val bySentence = forceSentence ?: (!byWord && prefs.followBySentenceEnabled)
+        if (!byWord && !bySentence) {
+            _ttsFollowState.value = ReaderTtsFollowState()
+            return
+        }
+
+        val totalDurationMs = exactDurationMs?.takeIf { it > 0L }
+            ?: ReaderFollowEstimator.estimateSegmentDurationMs(text, speechSpeed)
+        if (totalDurationMs <= 0L) return
+
+        val startTimeRef = System.currentTimeMillis() - elapsedAlreadyMs.coerceAtLeast(0L)
+        // Run follow-timing math on Dispatchers.Default and emit only on _ttsFollowState so
+        // UI buttons, menus, headers, and inactive paragraphs never recompose during playback.
+        ttsFollowJob = scope.launch(Dispatchers.Default) {
+            if (byWord) {
+                val words = ReaderFollowEstimator.splitWords(text)
+                if (words.isEmpty()) return@launch
+                val offsets = ReaderFollowEstimator.computeWordStartOffsetsMs(words, totalDurationMs)
+                var lastIdx = -1
+                while (true) {
+                    val elapsed = (System.currentTimeMillis() - startTimeRef).coerceAtLeast(0L)
+                    val activeIdx = ReaderFollowEstimator.activeIndexAt(offsets, elapsed)
+                    if (activeIdx != lastIdx) {
+                        lastIdx = activeIdx
+                        _ttsFollowState.value = ReaderTtsFollowState(
+                            wordIndex = activeIdx,
+                            sentenceWordRange = null,
+                        )
+                    }
+                    if (activeIdx >= offsets.lastIndex) break
+                    val nextOffset = offsets[activeIdx + 1]
+                    val waitMs = (nextOffset - elapsed).coerceIn(25L, 250L)
+                    delay(waitMs)
+                }
+            } else {
+                val sentences = ReaderFollowEstimator.splitSentenceRanges(text)
+                if (sentences.isEmpty()) return@launch
+                val offsets = ReaderFollowEstimator.computeSentenceStartOffsetsMs(sentences, totalDurationMs)
+                var lastIdx = -1
+                while (true) {
+                    val elapsed = (System.currentTimeMillis() - startTimeRef).coerceAtLeast(0L)
+                    val activeIdx = ReaderFollowEstimator.activeIndexAt(offsets, elapsed)
+                    if (activeIdx != lastIdx) {
+                        lastIdx = activeIdx
+                        val range = sentences[activeIdx].wordRange
+                        _ttsFollowState.value = ReaderTtsFollowState(
+                            wordIndex = null,
+                            sentenceWordRange = range,
+                        )
+                    }
+                    if (activeIdx >= offsets.lastIndex) break
+                    val nextOffset = offsets[activeIdx + 1]
+                    val waitMs = (nextOffset - elapsed).coerceIn(40L, 400L)
+                    delay(waitMs)
+                }
+            }
+        }
+    }
+
+    private fun stopVisualFollowJob() {
+        ttsFollowJob?.cancel()
+        ttsFollowJob = null
+    }
+
     fun stopPdfTts() {
-        if (_state.value.ttsPlaying || _state.value.ttsActiveSegmentIndex != null) {
+        ttsSpeedRestartJob?.cancel()
+        stopVisualFollowJob()
+        activeSpokenSegmentText = null
+        val hadFollow = _ttsFollowState.value.wordIndex != null ||
+            _ttsFollowState.value.sentenceWordRange != null
+        _ttsFollowState.value = ReaderTtsFollowState()
+        if (_state.value.ttsPlaying ||
+            _state.value.ttsLoading ||
+            hadFollow ||
+            _state.value.ttsActiveSegmentIndex != null ||
+            _state.value.ttsActiveWordIndex != null ||
+            _state.value.ttsActiveSentenceWordRange != null
+        ) {
             ttsClient.stopAll()
-            _state.update { it.copy(ttsPlaying = false, ttsActiveSegmentIndex = null) }
+            _state.update {
+                it.copy(
+                    ttsPlaying = false,
+                    ttsLoading = false,
+                    ttsActiveSegmentIndex = null,
+                    ttsActiveWordIndex = null,
+                    ttsActiveSentenceWordRange = null,
+                )
+            }
         }
     }
 
@@ -1512,6 +1966,9 @@ class ReaderController(
     }
 
     private fun stopAllPlayback(deleteTempAudio: Boolean) {
+        ttsSpeedRestartJob?.cancel()
+        stopVisualFollowJob()
+        activeSpokenSegmentText = null
         stopWordTimer()
         stopAudioPolling()
         audioPlayer.release(deleteFile = deleteTempAudio)

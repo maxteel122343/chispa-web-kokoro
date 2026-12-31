@@ -34,11 +34,17 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.Modifier
@@ -57,6 +63,8 @@ import com.example.data.model.ReaderFontChoice
 import com.example.data.model.ReaderPageAlignment
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.ReaderViewMode
+import com.example.data.model.parseChromocodeBgArgb
+import com.example.data.model.sanitizeChromocodeBgHex
 import com.example.data.reader.ReaderChromocodeEngine
 import com.example.ui.theme.ChispaBorder
 import com.example.ui.theme.ChispaInk
@@ -150,6 +158,11 @@ fun ReaderSettingsSheet(
     onSetShowOriginalWhenChromocodeEnabled: (Boolean) -> Unit,
     onSetChromocodeMode: (ReaderChromocodeMode) -> Unit,
     onSetChromocodeColorStyle: (ReaderChromocodeColorStyle) -> Unit,
+    onSetChromocodeShowOrderNumbers: (Boolean) -> Unit,
+    onSetChromocodeUseDefaultBgForUncolored: (Boolean) -> Unit,
+    onSetChromocodeDefaultBgHex: (String) -> Unit,
+    onSetShowWordTranslationOnClick: (Boolean) -> Unit,
+    onSetShowSentenceTranslationOnClick: (Boolean) -> Unit,
     onSetShowOnlyTranslation: (Boolean) -> Unit,
     onSetCharsPerPartLimit: (Int) -> Unit,
     onSetAutoTranslateFirstPartEnabled: (Boolean) -> Unit,
@@ -157,6 +170,8 @@ fun ReaderSettingsSheet(
     onSetAutoFollowPlayback: (Boolean) -> Unit,
     onSetSmoothFollowReadingEnabled: (Boolean) -> Unit,
     onSetLoopBlockAudioEnabled: (Boolean) -> Unit,
+    onSetFollowByWordEnabled: (Boolean) -> Unit,
+    onSetFollowBySentenceEnabled: (Boolean) -> Unit,
     onSetAutoAdvanceEnabled: (Boolean) -> Unit,
     onSetWordTimeLimitSec: (Float) -> Unit,
     eyeTrackingEnabled: Boolean,
@@ -336,11 +351,29 @@ fun ReaderSettingsSheet(
 
             GestureOptionRow(
                 title = "Áudio do bloco repetido (loop)",
-                subtitle = "Lê em voz alta apenas o bloco atual e repete até você avançar para outro bloco.",
+                subtitle = "Lê em voz alta apenas o bloco atual e repete até você avançar para outro bloco. Vem ligado por padrão quando o Cromocode está ativado.",
                 checked = preferences.loopBlockAudioEnabled,
                 enabled = true,
                 onCheckedChange = onSetLoopBlockAudioEnabled,
                 testTag = "reader_loop_block_audio_toggle",
+            )
+
+            GestureOptionRow(
+                title = "Acompanhar por palavra",
+                subtitle = "Inicia a voz e avança o destaque em cada palavra conforme o áudio toca, sem travar a rolagem.",
+                checked = preferences.followByWordEnabled,
+                enabled = true,
+                onCheckedChange = onSetFollowByWordEnabled,
+                testTag = "reader_follow_by_word_toggle",
+            )
+
+            GestureOptionRow(
+                title = "Acompanhar por frase",
+                subtitle = "Inicia a voz e avança o destaque frase por frase em vez de palavra por palavra, sem travar a rolagem.",
+                checked = preferences.followBySentenceEnabled,
+                enabled = true,
+                onCheckedChange = onSetFollowBySentenceEnabled,
+                testTag = "reader_follow_by_sentence_toggle",
             )
 
             // Proportional PDF chunking limit & opt-in auto-translate Part 1 after upload
@@ -905,11 +938,61 @@ fun ReaderSettingsSheet(
                     }
                 }
 
+                val activeDefaultBgHex = preferences.sanitizedDefaultBgHex()
+                val activeDefaultBgColor = remember(activeDefaultBgHex) {
+                    Color(parseChromocodeBgArgb(activeDefaultBgHex))
+                }
                 ChromocodeStylePreview(
                     mode = preferences.chromocodeMode,
                     colorStyle = preferences.chromocodeColorStyle,
                     fontFamily = readerFontFamilyFor(preferences.fontChoice),
                     palette = readerPaletteFor(preferences.backgroundTheme),
+                    showOrderNumbers = preferences.chromocodeShowOrderNumbers,
+                    useDefaultBgForUncolored = preferences.chromocodeUseDefaultBgForUncolored,
+                    defaultUncoloredBgColor = activeDefaultBgColor,
+                )
+
+                GestureOptionRow(
+                    title = "Mostrar numeração de ordem",
+                    subtitle = "Exibe um número pequeno sobrescrito em cima da primeira letra de cada palavra, seguindo a ordem do texto original (1, 2, 3…).",
+                    checked = preferences.chromocodeShowOrderNumbers,
+                    enabled = true,
+                    onCheckedChange = onSetChromocodeShowOrderNumbers,
+                    testTag = "reader_chromocode_order_numbers_toggle",
+                )
+
+                GestureOptionRow(
+                    title = "Usar fundo padrão em palavras sem cor",
+                    subtitle = "Aplica uma cor única ($activeDefaultBgHex) às palavras e letras sem código de cor para que todas tenham fundo contrastado.",
+                    checked = preferences.chromocodeUseDefaultBgForUncolored,
+                    enabled = true,
+                    onCheckedChange = onSetChromocodeUseDefaultBgForUncolored,
+                    testTag = "reader_chromocode_default_bg_toggle",
+                )
+
+                if (preferences.chromocodeUseDefaultBgForUncolored) {
+                    ChromocodeDefaultBgColorPicker(
+                        selectedHex = activeDefaultBgHex,
+                        onSelectHex = onSetChromocodeDefaultBgHex,
+                    )
+                }
+
+                GestureOptionRow(
+                    title = "Mostrar tradução da palavra ao clicar 2x",
+                    subtitle = "Um clique inicia/seleciona o cronômetro da palavra. Dê dois cliques na palavra para abrir o popup de tradução.",
+                    checked = preferences.showWordTranslationOnClick,
+                    enabled = true,
+                    onCheckedChange = onSetShowWordTranslationOnClick,
+                    testTag = "reader_word_translation_click_toggle",
+                )
+
+                GestureOptionRow(
+                    title = "Mostrar tradução da frase ao clicar 2x",
+                    subtitle = "Dê dois cliques na frase para abrir o popup com a tradução completa. Um clique apenas seleciona o trecho.",
+                    checked = preferences.showSentenceTranslationOnClick,
+                    enabled = true,
+                    onCheckedChange = onSetShowSentenceTranslationOnClick,
+                    testTag = "reader_sentence_translation_click_toggle",
                 )
 
                 Text(
@@ -1016,3 +1099,143 @@ private fun GestureOptionRow(
         }
     }
 }
+
+private val DEFAULT_BG_SWATCHES = listOf(
+    "#5A5A5A" to "Cinza",
+    "#3F3F46" to "Grafite",
+    "#737373" to "Claro",
+    "#2E3A46" to "Ardósia",
+    "#4B3F36" to "Sépia",
+    "#1F4D3F" to "Musgo",
+    "#4A355C" to "Ameixa",
+    "#1F2937" to "Carvão",
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChromocodeDefaultBgColorPicker(
+    selectedHex: String,
+    onSelectHex: (String) -> Unit,
+) {
+    var hexInput by remember(selectedHex) { mutableStateOf(selectedHex) }
+    LaunchedEffect(selectedHex) {
+        hexInput = selectedHex
+    }
+    val parsedCandidate = remember(hexInput) {
+        val candidate = sanitizeChromocodeBgHex(hexInput, fallback = "")
+        candidate.takeIf { it.isNotEmpty() }
+    }
+    val isDefault = selectedHex.equals(ReaderPreferences.DEFAULT_UNCOLORED_BG_HEX, ignoreCase = true)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("reader_chromocode_default_bg_picker"),
+        shape = RoundedCornerShape(12.dp),
+        color = ChispaSparkSoft.copy(alpha = 0.20f),
+        border = BorderStroke(1.dp, ChispaBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Cor padrão personalizada",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+                TextButton(
+                    onClick = { onSelectHex(ReaderPreferences.DEFAULT_UNCOLORED_BG_HEX) },
+                    enabled = !isDefault,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("reader_chromocode_default_bg_reset"),
+                ) {
+                    Text(
+                        text = "Restaurar padrão",
+                        color = if (isDefault) ChispaInkMuted else ChispaSparkDark,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DEFAULT_BG_SWATCHES.forEach { (hex, label) ->
+                    val swatchColor = remember(hex) { Color(parseChromocodeBgArgb(hex)) }
+                    val isSelected = selectedHex.equals(hex, ignoreCase = true)
+                    Surface(
+                        onClick = { onSelectHex(hex) },
+                        shape = CircleShape,
+                        color = swatchColor,
+                        border = BorderStroke(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) ChispaSpark else ChispaBorder,
+                        ),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("reader_chromocode_bg_swatch_${hex.removePrefix("#").lowercase()}"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "$label selecionado",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .background(
+                            color = Color(parseChromocodeBgArgb(parsedCandidate ?: selectedHex)),
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .border(1.dp, ChispaBorder, RoundedCornerShape(8.dp)),
+                )
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = { raw ->
+                        hexInput = raw.take(7).uppercase()
+                    },
+                    label = { Text("Código Hex (#RRGGBB)") },
+                    singleLine = true,
+                    isError = hexInput.isNotBlank() && parsedCandidate == null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("reader_chromocode_default_bg_hex_input"),
+                )
+                OutlinedButton(
+                    onClick = { parsedCandidate?.let(onSelectHex) },
+                    enabled = parsedCandidate != null && !parsedCandidate.equals(selectedHex, ignoreCase = true),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("reader_chromocode_default_bg_apply_button"),
+                ) {
+                    Text("Aplicar")
+                }
+            }
+        }
+    }
+}
+
