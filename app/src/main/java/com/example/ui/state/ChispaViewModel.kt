@@ -1190,6 +1190,11 @@ class ChispaViewModel(
         viewModelScope.launch { repository.preferencesStore.setKokoroVoiceId(languageCode, voiceId) }
     }
 
+    fun applyReaderKokoroVoice(languageCode: String, voiceId: String) {
+        viewModelScope.launch { repository.preferencesStore.setKokoroVoiceId(languageCode, voiceId) }
+        readerController.applyVoiceToActiveReading(languageCode, voiceId)
+    }
+
     fun setTutorKokoroVoiceId(voiceId: String) {
         viewModelScope.launch { repository.preferencesStore.setTutorKokoroVoiceId(voiceId) }
     }

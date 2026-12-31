@@ -1291,11 +1291,69 @@ fun ChromocodeLegendCard(
     }
 }
 
+/**
+ * Ultra-compact horizontal "Chave das letras" strip for docked mode inside the reading page.
+ * Renders vowels and consonants side-by-side at the reading text size (or smaller) so it occupies
+ * minimal vertical space while preserving every exact Chromocode color and dot indicator.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ChromocodeLegendInlineStrip(
+    mode: ReaderChromocodeMode,
+    palette: ReaderPalette,
+    readingFontSizeSp: Float = 17f,
+    modifier: Modifier = Modifier,
+) {
+    val entries = remember(mode) { ReaderChromocodeEngine.legendEntries(mode) }
+    val vowels = remember(entries) { entries.take(5) }
+    val consonants = remember(entries) { entries.drop(5) }
+    val tileSizeDp = (readingFontSizeSp * 1.12f).coerceIn(16f, 22f).dp
+    val glyphFontSp = (readingFontSizeSp * 0.72f).coerceIn(9.5f, 13f)
+    val fontScale = (glyphFontSp / 13f).coerceIn(0.65f, 1.0f)
+    val dividerColor = if (palette.isDark) Color(0xFF454A56) else palette.border
+
+    FlowRow(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("chromocode_legend_inline_strip"),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        vowels.forEach { entry ->
+            ChromocodeLegendTile(
+                letter = entry.letter,
+                style = entry.style,
+                fontScale = fontScale,
+                compact = true,
+                modifier = Modifier.size(tileSizeDp),
+            )
+        }
+        Spacer(
+            modifier = Modifier
+                .padding(horizontal = 2.dp)
+                .width(1.dp)
+                .height((tileSizeDp.value * 0.75f).dp)
+                .background(dividerColor),
+        )
+        consonants.forEach { entry ->
+            ChromocodeLegendTile(
+                letter = entry.letter,
+                style = entry.style,
+                fontScale = fontScale,
+                compact = true,
+                modifier = Modifier.size(tileSizeDp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun ChromocodeLegendTile(
     letter: Char,
     style: ChromocodeLetterStyle,
     fontScale: Float = 1f,
+    compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val upper = Color(style.upperTone.argb)
@@ -1305,17 +1363,33 @@ private fun ChromocodeLegendTile(
     } else {
         Modifier.background(Brush.verticalGradient(listOf(upper, lower)))
     }
+    val fontSize = if (compact) {
+        (13f * fontScale).coerceIn(9.5f, 13f).sp
+    } else {
+        (13f * fontScale).coerceIn(10f, 19f).sp
+    }
+    val lineHeight = if (compact) {
+        (13.5f * fontScale).coerceIn(10f, 13.5f).sp
+    } else {
+        (14f * fontScale).coerceIn(11f, 20f).sp
+    }
+    val borderWidth = if (compact) 0.5.dp else 0.75.dp
+    val dotSize = if (compact) {
+        (3.2f * fontScale).coerceIn(2.6f, 3.6f).dp
+    } else {
+        (4f * fontScale).coerceIn(3.5f, 6.5f).dp
+    }
     Box(
         modifier = modifier
             .then(bgModifier)
-            .border(0.75.dp, Color.Black.copy(alpha = 0.7f)),
+            .border(borderWidth, Color.Black.copy(alpha = 0.7f)),
         contentAlignment = Alignment.Center,
     ) {
         ChromocodeOutlinedGlyph(
             character = letter.toString(),
             style = TextStyle(
-                fontSize = (13f * fontScale).coerceIn(10f, 19f).sp,
-                lineHeight = (14f * fontScale).coerceIn(11f, 20f).sp,
+                fontSize = fontSize,
+                lineHeight = lineHeight,
                 fontWeight = FontWeight.Bold,
             ),
         )
@@ -1323,10 +1397,10 @@ private fun ChromocodeLegendTile(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 0.75.dp)
-                    .size((4f * fontScale).coerceIn(3.5f, 6.5f).dp)
+                    .padding(top = if (compact) 0.5.dp else 0.75.dp)
+                    .size(dotSize)
                     .background(Color.Black, CircleShape)
-                    .border(0.6.dp, Color.White, CircleShape),
+                    .border(0.5.dp, Color.White, CircleShape),
             )
         }
     }

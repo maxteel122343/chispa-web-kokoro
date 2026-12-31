@@ -471,8 +471,9 @@ fun ChromocodeLegendOverlay(
 }
 
 /**
- * Compact docked "Chave das letras" bar embedded directly inside the reading page card
+ * Ultra-compact docked "Chave das letras" bar embedded directly inside the reading page card
  * (fixed above the page header in both Vertical and Paged modes so it stays visible while scrolling).
+ * Displays letters side-by-side at the reading text size or smaller so it never crowds the page.
  */
 @Composable
 fun ChromocodeLegendDockedBar(
@@ -482,13 +483,14 @@ fun ChromocodeLegendDockedBar(
     onSetMinimized: (Boolean) -> Unit,
     onUndockToFloating: () -> Unit,
     onHide: () -> Unit,
+    readingFontSizeSp: Float = 17f,
     modifier: Modifier = Modifier,
 ) {
     val cardBg = if (palette.isDark) Color(0xFF0E0E10) else palette.stageBg
     val cardBorder = if (palette.isDark) Color(0xFF343740) else palette.border
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = cardBg,
         border = BorderStroke(1.dp, cardBorder),
         modifier = modifier
@@ -498,7 +500,7 @@ fun ChromocodeLegendDockedBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 2.dp),
+                .padding(start = 8.dp, end = 2.dp, top = 0.dp, bottom = if (minimized) 0.dp else 6.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -507,20 +509,21 @@ fun ChromocodeLegendDockedBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = "Chave das letras",
-                        style = MaterialTheme.typography.labelLarge.copy(
+                        text = "Chave",
+                        style = MaterialTheme.typography.labelSmall.copy(
                             color = palette.ink,
                             fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "Encaixada",
+                        text = "· Fixada",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = palette.muted,
                             fontSize = 10.sp,
@@ -537,7 +540,7 @@ fun ChromocodeLegendDockedBar(
                             imageVector = Icons.Default.OpenInNew,
                             contentDescription = "Soltar chave de cores flutuante",
                             tint = ChispaSpark,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                     IconButton(
@@ -548,7 +551,7 @@ fun ChromocodeLegendDockedBar(
                             imageVector = if (minimized) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
                             contentDescription = if (minimized) "Expandir legenda" else "Minimizar legenda",
                             tint = palette.ink,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                     IconButton(
@@ -559,7 +562,7 @@ fun ChromocodeLegendDockedBar(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Ocultar legenda",
                             tint = palette.muted,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -570,22 +573,17 @@ fun ChromocodeLegendDockedBar(
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically(),
             ) {
-                Box(
+                ChromocodeLegendInlineStrip(
+                    mode = mode,
+                    palette = palette,
+                    readingFontSizeSp = readingFontSizeSp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp),
-                ) {
-                    ChromocodeLegendCard(
-                        mode = mode,
-                        palette = palette,
-                        showContainerChrome = false,
-                        responsiveTiles = true,
-                        legendScale = 0.88f,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                        .padding(end = 6.dp),
+                )
             }
         }
     }
 }
+
 

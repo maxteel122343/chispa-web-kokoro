@@ -388,7 +388,7 @@ fun ChispaApp(
                         isLoadingKokoroVoices = isLoadingKokoroVoices,
                         kokoroVoicesError = kokoroVoicesError,
                         savedKokoroVoiceIds = preferences.kokoroVoiceIds,
-                        onSelectKokoroVoice = viewModel::setKokoroVoiceId,
+                        onSelectKokoroVoice = viewModel::applyReaderKokoroVoice,
                         onLoadKokoroVoices = viewModel::loadKokoroVoices,
                         ttsFollowStateFlow = viewModel.readerController.ttsFollowState,
                         wordTimerStateFlow = viewModel.readerController.wordTimerState,

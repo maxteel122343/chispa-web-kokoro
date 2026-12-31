@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class ReaderController(
     private val scope: CoroutineScope,
@@ -104,6 +105,7 @@ class ReaderController(
     private var isReaderActive: Boolean = false
     private var prefsPersistSeq: Long = 0L
     private var lastHydratedPersistSeq: Long = 0L
+    private val appliedVoicesByLang = ConcurrentHashMap<String, String>()
 
     init {
         scope.launch {
@@ -1633,12 +1635,63 @@ class ReaderController(
         )
     }
 
+    fun applyVoiceToActiveReading(languageCode: String, voiceId: String) {
+        val cleanLang = languageCode.trim()
+        val cleanVoice = voiceId.trim()
+        if (cleanLang.isEmpty() || cleanVoice.isEmpty()) return
+        appliedVoicesByLang[cleanLang.lowercase()] = cleanVoice
+        val origLang = originalLanguageCode().trim()
+        if (origLang.isNotEmpty() &&
+            (origLang.equals(cleanLang, ignoreCase = true) ||
+                KokoroHelpers.isVoiceMatchingLanguage(cleanVoice, origLang))
+        ) {
+            appliedVoicesByLang[origLang.lowercase()] = cleanVoice
+        }
+
+        val langName = getTargetLanguage(cleanLang).name
+        val snap = _state.value
+        val appliedNotice = "Voz aplicada à leitura: $cleanVoice ($langName)"
+        onBanner(appliedNotice)
+
+        if ((snap.ttsPlaying || snap.ttsLoading) && snap.sourceKind == ReaderSourceKind.PDF) {
+            val loopCurrent = preferences.value.loopBlockAudioEnabled
+            when (snap.ttsTarget) {
+                ReaderTtsTarget.TRANSLATED -> {
+                    startPdfTtsInternal(
+                        target = ReaderTtsTarget.TRANSLATED,
+                        loopCurrentBlock = loopCurrent,
+                        overrideTargetVoiceId = cleanVoice,
+                        overrideTargetVoiceLang = cleanLang,
+                    )
+                }
+                ReaderTtsTarget.ORIGINAL -> {
+                    if (origLang.equals(cleanLang, ignoreCase = true) ||
+                        KokoroHelpers.isVoiceMatchingLanguage(cleanVoice, origLang)
+                    ) {
+                        startPdfTtsInternal(
+                            target = ReaderTtsTarget.ORIGINAL,
+                            loopCurrentBlock = loopCurrent,
+                            overrideOriginalVoiceId = cleanVoice,
+                        )
+                    } else {
+                        _state.update { it.copy(ttsStatusNotice = appliedNotice) }
+                    }
+                }
+            }
+        } else {
+            _state.update { it.copy(ttsStatusNotice = appliedNotice) }
+        }
+    }
+
     private fun startPdfTtsInternal(
         target: ReaderTtsTarget,
         loopCurrentBlock: Boolean,
         overrideSpeechSpeed: Float? = null,
         overrideFollowByWord: Boolean? = null,
         overrideFollowBySentence: Boolean? = null,
+        overrideTargetVoiceId: String? = null,
+        overrideTargetVoiceLang: String? = null,
+        overrideOriginalVoiceId: String? = null,
     ) {
         val snap = _state.value
         if (snap.sourceKind != ReaderSourceKind.PDF || loadedSegments.isEmpty()) return
@@ -1684,7 +1737,15 @@ class ReaderController(
         val segmentLanguageCodes = playableEntries.map { it.languageCode }
         val segmentVoices: List<String?> = if (target == ReaderTtsTarget.TRANSLATED) {
             playableEntries.map { entry ->
-                val resolved = resolveTargetVoice(entry.languageCode)
+                val overrideMatch = overrideTargetVoiceId?.takeIf { candidate ->
+                    val sameLang = overrideTargetVoiceLang?.equals(entry.languageCode, ignoreCase = true) == true
+                    (sameLang || KokoroHelpers.isVoiceMatchingLanguage(candidate, entry.languageCode)) &&
+                        KokoroHelpers.isVoiceMatchingLanguage(candidate, entry.languageCode)
+                }
+                val appliedMatch = appliedVoicesByLang[entry.languageCode.lowercase()]?.takeIf { candidate ->
+                    KokoroHelpers.isVoiceMatchingLanguage(candidate, entry.languageCode)
+                }
+                val resolved = overrideMatch ?: appliedMatch ?: resolveTargetVoice(entry.languageCode)
                 if (resolved != null && KokoroHelpers.isVoiceMatchingLanguage(resolved, entry.languageCode)) {
                     resolved
                 } else {
@@ -1692,7 +1753,12 @@ class ReaderController(
                 }
             }
         } else {
-            val resolvedOriginal = resolveOriginalVoice()
+            val appliedOriginal = overrideOriginalVoiceId?.takeIf { candidate ->
+                KokoroHelpers.isVoiceMatchingLanguage(candidate, origLang)
+            } ?: appliedVoicesByLang[origLang.lowercase()]?.takeIf { candidate ->
+                KokoroHelpers.isVoiceMatchingLanguage(candidate, origLang)
+            }
+            val resolvedOriginal = appliedOriginal ?: resolveOriginalVoice()
             val validOriginal = if (resolvedOriginal != null &&
                 KokoroHelpers.isVoiceMatchingLanguage(resolvedOriginal, origLang)
             ) {

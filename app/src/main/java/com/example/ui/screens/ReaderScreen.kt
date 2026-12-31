@@ -113,6 +113,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -341,6 +342,7 @@ fun ReaderScreen(
     var translationPanelExpanded by remember(state.fileName) { mutableStateOf(false) }
     var showChromocodeLegend by remember { mutableStateOf(false) }
     var voicePickerLangCode by remember { mutableStateOf<String?>(null) }
+    val pendingReaderVoices = remember { mutableStateMapOf<String, String>() }
     var wordPopupData by remember { mutableStateOf<ReaderWordPopupData?>(null) }
     var sentencePopupData by remember { mutableStateOf<ReaderSentencePopupData?>(null) }
     val customDefaultUncoloredBgColor = remember(preferences.chromocodeDefaultBgHex) {
@@ -1134,7 +1136,12 @@ fun ReaderScreen(
                             voicePickerLangCode = langCode
                         },
                         savedKokoroVoiceIds = savedKokoroVoiceIds,
+                        pendingKokoroVoiceIds = pendingReaderVoices,
                         kokoroVoices = kokoroVoices,
+                        onApplyKokoroVoice = { langCode, voiceId ->
+                            pendingReaderVoices.remove(langCode)
+                            onSelectKokoroVoice(langCode, voiceId)
+                        },
                         onRetranslateInLanguage = onRetranslateInLanguage,
                         onAlignMissingChromocode = onAlignMissingChromocode,
                         hasMissingChromocodeAlignment = hasMissingChromocodeAlignment,
@@ -1364,6 +1371,7 @@ fun ReaderScreen(
                                             onSetMinimized = onSetChromocodeLegendMinimized,
                                             onUndockToFloating = { onSetChromocodeLegendDocked(false) },
                                             onHide = { showChromocodeLegend = false },
+                                            readingFontSizeSp = preferences.clampedFontSizeSp(),
                                         )
                                     }
                                     val pdfPageNum = pageSegments.firstOrNull()?.pageNumber
@@ -1455,7 +1463,8 @@ fun ReaderScreen(
                                     onSetMinimized = onSetChromocodeLegendMinimized,
                                     onUndockToFloating = { onSetChromocodeLegendDocked(false) },
                                     onHide = { showChromocodeLegend = false },
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    readingFontSizeSp = preferences.clampedFontSizeSp(),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
                             }
                             LazyColumn(
@@ -2299,15 +2308,21 @@ fun ReaderScreen(
             savedVoiceId = savedKokoroVoiceIds[currentLanguageCode],
             availableVoices = kokoroVoices,
         )
+        val pendingVoiceId = pendingReaderVoices[currentLanguageCode]
         ReaderTranslationLanguageDialog(
             selectedCode = currentLanguageCode,
             selectedVoiceId = currentVoiceId,
+            pendingVoiceId = pendingVoiceId,
             palette = palette,
             onOpenVoicePicker = {
                 if (kokoroVoices.isEmpty() && !isLoadingKokoroVoices) {
                     onLoadKokoroVoices()
                 }
                 voicePickerLangCode = currentLanguageCode
+            },
+            onApplyVoice = { voiceId ->
+                pendingReaderVoices.remove(currentLanguageCode)
+                onSelectKokoroVoice(currentLanguageCode, voiceId)
             },
             onSelect = { code ->
                 showLanguagePickerDialog = false
@@ -2321,16 +2336,21 @@ fun ReaderScreen(
     if (activeVoicePickerLang != null) {
         val targetLang = getTargetLanguage(activeVoicePickerLang)
         val savedVoice = savedKokoroVoiceIds[activeVoicePickerLang].orEmpty()
+        val stagedVoice = pendingReaderVoices[activeVoicePickerLang] ?: savedVoice
         KokoroVoicePickerSheet(
             title = "Voz · ${targetLang.flagEmoji} ${targetLang.name}",
-            subtitle = "Escolha a voz usada ao ouvir a tradução em ${targetLang.name}.",
+            subtitle = "Escolha a voz para ${targetLang.name}. Depois toque em \"Aplicar voz\" para usar na leitura.",
             voices = kokoroVoices,
-            selectedVoiceId = savedVoice,
+            selectedVoiceId = stagedVoice,
             preferredLanguageCode = activeVoicePickerLang,
             isLoading = isLoadingKokoroVoices,
             errorMessage = kokoroVoicesError,
             onSelectVoice = { voice ->
-                onSelectKokoroVoice(activeVoicePickerLang, voice.id)
+                if (voice.id.equals(savedVoice, ignoreCase = true)) {
+                    pendingReaderVoices.remove(activeVoicePickerLang)
+                } else {
+                    pendingReaderVoices[activeVoicePickerLang] = voice.id
+                }
                 voicePickerLangCode = null
             },
             onRefresh = onLoadKokoroVoices,
@@ -2597,7 +2617,9 @@ private fun PdfControlsHeader(
     onOpenLanguagePicker: () -> Unit,
     onOpenVoicePicker: (String) -> Unit,
     savedKokoroVoiceIds: Map<String, String>,
+    pendingKokoroVoiceIds: Map<String, String>,
     kokoroVoices: List<KokoroVoice>,
+    onApplyKokoroVoice: (languageCode: String, voiceId: String) -> Unit,
     onRetranslateInLanguage: (String) -> Unit,
     onAlignMissingChromocode: () -> Unit,
     hasMissingChromocodeAlignment: Boolean,
@@ -2946,50 +2968,123 @@ private fun PdfControlsHeader(
                             availableVoices = kokoroVoices,
                         )
                     }
-                    Surface(
-                        onClick = { onOpenVoicePicker(selectedLangCode) },
-                        color = palette.stageBg,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, palette.border),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("reader_panel_voice_selector"),
-                    ) {
-                        Row(
+                    val pendingLangVoice = pendingKokoroVoiceIds[selectedLangCode]
+                    val displayedLangVoice = pendingLangVoice ?: resolvedLangVoice
+                    val hasPendingVoice = pendingLangVoice != null
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            onClick = { onOpenVoicePicker(selectedLangCode) },
+                            color = palette.stageBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (hasPendingVoice) 1.5.dp else 1.dp,
+                                color = if (hasPendingVoice) ChispaSpark else palette.border,
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                .heightIn(min = 48.dp)
+                                .testTag("reader_panel_voice_selector"),
                         ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.VolumeUp,
-                                contentDescription = null,
-                                tint = ChispaSpark,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "Voz:",
-                                style = MaterialTheme.typography.labelMedium.copy(color = palette.muted),
-                            )
-                            Text(
-                                text = resolvedLangVoice ?: "Escolher voz (${selectedLang.name})",
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    color = palette.ink,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = if (resolvedLangVoice != null) MonoFontFamily else FontFamily.Default,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                Icons.Default.KeyboardArrowDown,
-                                contentDescription = "Selecionar voz do idioma",
-                                tint = palette.muted,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = null,
+                                    tint = ChispaSpark,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Voz:",
+                                    style = MaterialTheme.typography.labelMedium.copy(color = palette.muted),
+                                )
+                                Text(
+                                    text = displayedLangVoice ?: "Escolher voz (${selectedLang.name})",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = palette.ink,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = if (displayedLangVoice != null) MonoFontFamily else FontFamily.Default,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (hasPendingVoice) {
+                                    Surface(
+                                        color = ChispaSpark.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "Nova",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = ChispaSpark,
+                                                fontWeight = FontWeight.Bold,
+                                            ),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Selecionar voz do idioma",
+                                    tint = palette.muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        if (hasPendingVoice && displayedLangVoice != null) {
+                            Button(
+                                onClick = { onApplyKokoroVoice(selectedLangCode, displayedLangVoice) },
+                                colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reader_apply_voice_button"),
+                            ) {
+                                Icon(
+                                    Icons.Default.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    "Aplicar voz na leitura (sem retraduzir)",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        } else if (displayedLangVoice != null) {
+                            OutlinedButton(
+                                onClick = { onApplyKokoroVoice(selectedLangCode, displayedLangVoice) },
+                                border = BorderStroke(1.dp, palette.border),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reader_apply_voice_button"),
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = null,
+                                    tint = ChispaSpark,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    "Aplicar voz na leitura",
+                                    style = MaterialTheme.typography.labelMedium.copy(color = palette.ink),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
 
@@ -3745,8 +3840,10 @@ private fun setSystemBarsVisible(context: Context, view: android.view.View, visi
 private fun ReaderTranslationLanguageDialog(
     selectedCode: String,
     selectedVoiceId: String?,
+    pendingVoiceId: String?,
     palette: ReaderPalette,
     onOpenVoicePicker: () -> Unit,
+    onApplyVoice: (String) -> Unit,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -3802,11 +3899,16 @@ private fun ReaderTranslationLanguageDialog(
                         )
                     }
                 }
+                val displayedVoiceId = pendingVoiceId ?: selectedVoiceId
+                val hasPendingVoice = pendingVoiceId != null
                 Surface(
                     onClick = onOpenVoicePicker,
                     color = palette.stageBg,
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, palette.border),
+                    border = BorderStroke(
+                        width = if (hasPendingVoice) 1.5.dp else 1.dp,
+                        color = if (hasPendingVoice) ChispaSpark else palette.border,
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 6.dp)
@@ -3834,21 +3936,88 @@ private fun ReaderTranslationLanguageDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = selectedVoiceId ?: "Escolher voz Kokoro",
+                                text = displayedVoiceId ?: "Escolher voz Kokoro",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     color = palette.ink,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontFamily = if (selectedVoiceId != null) MonoFontFamily else FontFamily.Default,
+                                    fontFamily = if (displayedVoiceId != null) MonoFontFamily else FontFamily.Default,
                                 ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                        if (hasPendingVoice) {
+                            Surface(
+                                color = ChispaSpark.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = "Nova",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = ChispaSpark,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                         Icon(
                             Icons.Default.KeyboardArrowDown,
                             contentDescription = "Abrir seletor de voz",
                             tint = palette.muted,
                             modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                if (hasPendingVoice && displayedVoiceId != null) {
+                    Button(
+                        onClick = { onApplyVoice(displayedVoiceId) },
+                        colors = ButtonDefaults.buttonColors(containerColor = ChispaSpark),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_modal_apply_voice_button"),
+                    ) {
+                        Icon(
+                            Icons.Default.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            "Aplicar voz na leitura (sem retraduzir)",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else if (displayedVoiceId != null) {
+                    OutlinedButton(
+                        onClick = { onApplyVoice(displayedVoiceId) },
+                        border = BorderStroke(1.dp, palette.border),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 48.dp)
+                            .testTag("reader_modal_apply_voice_button"),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = ChispaSpark,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            "Aplicar voz na leitura",
+                            style = MaterialTheme.typography.labelMedium.copy(color = palette.ink),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
